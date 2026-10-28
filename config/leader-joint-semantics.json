@@ -1,0 +1,100 @@
+{
+  "1": {
+    "id": "shoulder_swing",
+    "name": "肩部前后摆",
+    "endpoint_a": {
+      "id": "rearward",
+      "label": "后摆"
+    },
+    "endpoint_b": {
+      "id": "forward_raise",
+      "label": "前抬"
+    },
+    "zero_label": "中立位",
+    "note": "手臂向身体后方摆动 / 向身体前方抬起"
+  },
+  "2": {
+    "id": "shoulder_open_close",
+    "name": "肩部开合",
+    "endpoint_a": {
+      "id": "adducted",
+      "label": "内收夹紧"
+    },
+    "endpoint_b": {
+      "id": "abducted",
+      "label": "外展抬起"
+    },
+    "zero_label": "中立位",
+    "note": "手臂向身体夹紧 / 从身体侧面打开抬起"
+  },
+  "3": {
+    "id": "upper_arm_roll",
+    "name": "大臂内外旋",
+    "endpoint_a": {
+      "id": "internal_rotation",
+      "label": "内旋"
+    },
+    "endpoint_b": {
+      "id": "external_rotation",
+      "label": "外旋"
+    },
+    "zero_label": "中立位",
+    "note": "以大臂自身轴线为中心，朝身体内侧 / 外侧旋转"
+  },
+  "4": {
+    "id": "elbow_bidirectional_bend",
+    "name": "肘部正反曲",
+    "endpoint_a": {
+      "id": "reverse_bend",
+      "label": "反曲"
+    },
+    "endpoint_b": {
+      "id": "forward_bend",
+      "label": "正曲"
+    },
+    "zero_label": "伸直零位",
+    "note": "以伸直为零位；向机器人前方弯曲为正曲，反方向为反曲"
+  },
+  "5": {
+    "id": "forearm_roll",
+    "name": "小臂内外旋",
+    "endpoint_a": {
+      "id": "internal_rotation",
+      "label": "内旋"
+    },
+    "endpoint_b": {
+      "id": "external_rotation",
+      "label": "外旋"
+    },
+    "zero_label": "中立位",
+    "note": "以小臂自身轴线和标准标定姿态为准，朝身体中线为内旋，远离为外旋"
+  },
+  "6": {
+    "id": "wrist_pitch",
+    "name": "腕部前后曲",
+    "endpoint_a": {
+      "id": "rearward_bend",
+      "label": "后曲"
+    },
+    "endpoint_b": {
+      "id": "forward_bend",
+      "label": "前曲"
+    },
+    "zero_label": "平直零位",
+    "note": "以腕部平直为零位；向机器人前方为前曲，反方向为后曲"
+  },
+  "7": {
+    "id": "wrist_roll",
+    "name": "腕部内外旋",
+    "endpoint_a": {
+      "id": "internal_rotation",
+      "label": "内旋"
+    },
+    "endpoint_b": {
+      "id": "external_rotation",
+      "label": "外旋"
+    },
+    "zero_label": "中立位",
+    "note": "以腕部自身轴线和标准标定姿态为准，朝身体中线为内旋，远离为外旋"
+  }
+}

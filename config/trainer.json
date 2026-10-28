@@ -1,0 +1,14 @@
+{
+  "role": "trainer",
+  "name": "H1 PC 训练端",
+  "host": "192.168.5.41",
+  "port": 8092,
+  "console_url": null,
+  "min_free_bytes": 2147483648,
+  "peer_port": 8094,
+  "allow_hardware_execution": false,
+  "ml_device": "auto",
+  "leader_layout": "vendor-handheld-v1",
+  "ros_teleop_enabled": true,
+  "ros_teleop_domain": 81
+}

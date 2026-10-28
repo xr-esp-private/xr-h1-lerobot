@@ -1,0 +1,167 @@
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from .core import SCHEMA, atomic_json, digest, safe_file, safe_id, utc, validate_manifest
+
+
+def worker(p, job, argv):
+    folder = p.var / "jobs" / job["id"]
+    folder.mkdir(exist_ok=True)
+    atomic_json(folder / "request.json", {"spec": job["spec"], "argv": argv, "at": utc()})
+    with (folder / "output.log").open("w") as log:
+        log.write(json.dumps({"phase": "starting", "message": "正在启动 worker / 加载环境与数据", "at": utc()}, ensure_ascii=False) + "\n")
+        log.flush()
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "WANDB_MODE": "disabled", "HF_HUB_DISABLE_TELEMETRY": "1", "HF_HOME": str(p.var / "hf-cache"), "TOKENIZERS_PARALLELISM": "false"}
+        env["XR_ML_DEVICE"]=os.environ.get("XR_ML_DEVICE",p.config.get("ml_device","auto"))
+        if p.config.get("ml_threads") is not None:env.setdefault("XR_ML_THREADS",str(p.config["ml_threads"]))
+        proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, cwd=p.root, env=env, start_new_session=True)
+        p.processes[job["id"]] = proc
+        p.update_job(job["id"], state="RUNNING", pid=proc.pid)
+        while proc.poll() is None:
+            if p.stops[job["id"]].is_set():
+                import signal
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                p.update_job(job["id"], state="INTERRUPTED" if p.closing.is_set() else "CANCELLED")
+                return False
+            time.sleep(.5)
+        if proc.returncode:
+            if p.closing.is_set() or p.stops[job["id"]].is_set():
+                p.update_job(job["id"], state="INTERRUPTED" if p.closing.is_set() else "CANCELLED")
+                return False
+            if proc.returncode == -15:
+                # systemd KillMode=control-group may terminate the worker before
+                # uvicorn reaches lifespan shutdown and sets the closing flag.
+                p.update_job(job["id"], state="INTERRUPTED", error="worker 收到 SIGTERM；保留 checkpoint，不自动重启训练")
+                return False
+            message = (folder / "output.log").read_text(errors="replace")[-1500:]
+            raise ValueError(f"worker exit {proc.returncode}: {message}")
+    return True
+
+
+def seal(folder, eid, metadata):
+    manifest = {"schema": SCHEMA, "episode_id": eid, "state": "SEALED", "category": "trainable", "created_at": utc(), **metadata,
+        "files": [{"path": str(f.relative_to(folder)), "size": f.stat().st_size, "sha256": digest(f)} for f in sorted(folder.rglob("*")) if f.is_file() and f.name != "manifest.json"]}
+    atomic_json(folder / "manifest.json", manifest)
+    return manifest
+
+
+def create_sample(p, job):
+    p.free_check(200 * 1024**2)
+    folder = p.var / "datasets" / job["id"]
+    folder.mkdir()
+    vla = job["spec"].get("preset") == "smolvla"
+    script = "smolvla_worker.py" if vla else "ml_worker.py"
+    if worker(p, job, [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools" / script), "sample", str(folder / "lerobot")]):
+        seal(folder, job["id"], {"kind": "dataset", "device_id": p.device_id, "provenance": "deterministic synthetic VLA acceptance sample, not H1 demonstration" if vla else "deterministic synthetic ACT acceptance sample, not H1 demonstration",
+            "robot_model": "synthetic-vla-smoke" if vla else "synthetic-smoke", "task": "synthetic language conditioned joints" if vla else "synthetic reach", "fps": 5, "samples": 48})
+        p.update_job(job["id"], state="SUCCEEDED", progress=100, dataset_id=job["id"])
+
+
+def train(p, job):
+    p.free_check(1024**3)
+    spec = job["spec"]
+    dataset = p.var / "datasets" / safe_id(spec["dataset_id"])
+    manifest = json.loads((dataset / "manifest.json").read_text())
+    info = json.loads((dataset / "lerobot/meta/info.json").read_text())
+    if manifest["category"] != "trainable" or "action" not in info["features"]:
+        raise ValueError("数据不可训练")
+    for file in manifest["files"]:
+        if digest(safe_file(dataset, file["path"])) != file["sha256"]:
+            raise ValueError("训练前数据哈希校验失败")
+    output = p.var / "jobs" / job["id"] / "checkpoints"
+    argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools/ml_worker.py"), "train", str(dataset / "lerobot"), str(output), spec["preset"], str(spec["steps"]), str(spec["batch_size"])]
+    if not worker(p, job, argv):
+        return
+    if spec["preset"] == "smolvla":
+        status_path = p.var / "ml-status.json"
+        status = json.loads(status_path.read_text()) if status_path.exists() else {}
+        status.update(vla_weights_validated=True, vla_inference_validated=True, vla_validation_job=job["id"],
+            vla_validation_scope="pretrained fine-tuning + offline synthetic inference; not H1 task success")
+        atomic_json(status_path, status)
+    model = p.var / "models" / job["id"]
+    model.mkdir()
+    shutil.copytree(output, model / "checkpoint")
+    environment = model / "environment"
+    environment.mkdir()
+    reload_info=json.loads((output/"reload.json").read_text())
+    actual_device=reload_info.get("device","cuda")
+    lock = p.root / ("config/locks/trainer-cpu-ml.txt" if "+cpu" in reload_info.get("torch","") else "config/locks/trainer-ml.txt")
+    if lock.exists():
+        shutil.copyfile(lock, environment / "requirements.txt")
+    shutil.copyfile(p.root / "config/source.json", environment / "lerobot-source.json")
+    from .policy_schema import validate_model
+    validate_model(model,{'action_schema':info['features']['action'],'observation_schema':info['features']})
+    runtime_environment=json.loads((p.var/"ml-status.json").read_text()) if (p.var/"ml-status.json").exists() else {}
+    runtime_environment.update(device=actual_device,torch=reload_info.get("torch"),requirements_lock=lock.name)
+    if actual_device=="cpu":runtime_environment["gpu"]=None
+    seal(model, job["id"], {"kind": "model", "device_id": p.device_id, "dataset_id": spec["dataset_id"], "dataset_manifest_sha256": digest(dataset / "manifest.json"),
+        "robot_model": manifest.get("robot_model", "unverified"), "calibration_version": manifest.get("calibration_version", "unverified"),
+        "policy": spec["preset"], "training": {**spec,"device":actual_device}, "action_contract": manifest.get("action_contract"), "execution_authorized": False, "architecture": "pytorch-portable", "provenance": manifest.get("provenance"), "installation": "STAGED",
+        "observation_schema": {k: v for k, v in info["features"].items() if k.startswith("observation.")}, "action_schema": info["features"]["action"],
+        "lerobot_revision": "5e0d14b4244264187964f39540823d46d4014f72", "environment": runtime_environment})
+    p.update_job(job["id"], state="SUCCEEDED", progress=100, model_id=job["id"])
+
+
+def infer(p, job):
+    """One offline inference task, never sends motion commands."""
+    spec = job["spec"]
+    model = p.var / "models" / safe_id(spec["model_id"])
+    manifest = json.loads((model / "manifest.json").read_text())
+    if manifest.get("policy") != "smolvla":
+        raise ValueError("该推理入口需要 SmolVLA 模型")
+    for file in manifest["files"]:
+        if digest(safe_file(model, file["path"])) != file["sha256"]:
+            raise ValueError("推理模型哈希校验失败")
+    dataset = p.var / "datasets" / safe_id(manifest["dataset_id"]) / "lerobot"
+    output = p.var / "jobs" / job["id"] / "inference.json"
+    argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools/smolvla_worker.py"), "infer",
+        str(model / "checkpoint/policy"), str(dataset), str(output), spec["task"]]
+    if worker(p, job, argv):
+        result = json.loads(output.read_text())
+        if not result.get("ok") or not result.get("actions_postprocessed"):
+            raise ValueError("推理结果未通过校验")
+        p.update_job(job["id"], state="SUCCEEDED", progress=100, result=result)
+
+
+def install_model(p, body):
+    mid = safe_id(body["model_id"])
+    folder = p.var / "models" / mid
+    manifest = json.loads((folder / "manifest.json").read_text())
+    validate_manifest(manifest)
+    if manifest.get("kind") != "model":
+        raise ValueError("不是模型包")
+    for f in manifest["files"]:
+        if digest(safe_file(folder, f["path"])) != f["sha256"]:
+            raise ValueError("模型哈希错误")
+    expected = p.config.get("robot_model")
+    from .policy_schema import validate_model,POLICY_NAMES
+    calibration = p.config.get("calibration_version")
+    if not expected or not calibration or calibration == "unverified" or manifest.get("robot_model") != expected or manifest.get("calibration_version") != calibration:
+        raise ValueError("模型/标定绑定未验证或不兼容，保留 STAGED，禁止激活")
+    dim=validate_model(folder,manifest)
+    import copy
+    expected_obs=copy.deepcopy(p.config.get('observation_schema'));expected_action=copy.deepcopy(p.config.get('action_schema'))
+    if dim==16 and expected_obs and expected_action:
+        from .action_adapter import JOINT_NAMES
+        if expected_action.get('names')==JOINT_NAMES and expected_obs.get('observation.state',{}).get('names')==JOINT_NAMES:
+            expected_action.update(shape=[16],names=POLICY_NAMES)
+            expected_obs['observation.state'].update(shape=[16],names=POLICY_NAMES)
+    if not expected_obs or not expected_action or manifest.get("observation_schema") != expected_obs or manifest.get("action_schema") != expected_action or manifest.get("architecture") != "pytorch-portable":
+        raise ValueError("观测/动作 schema 或运行架构不兼容")
+    # Installation only, no inference service and no motion. Immutable bundles retained.
+    prior = p.db.get("installation", "current")
+    value = {"model_id": mid, "state": "INSTALLED", "at": utc(), "previous_model_id": prior.get("model_id") if prior else None, "execution_authorized": False}
+    p.db.put("installation", "current", value)
+    p.db.put("installation-history", str(time.time_ns()), value)
+    return value

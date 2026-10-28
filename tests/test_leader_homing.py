@@ -1,0 +1,374 @@
+import copy
+import math
+import threading
+import time
+from types import SimpleNamespace
+import pytest
+from fastapi.testclient import TestClient
+from xr_lerobot.app import create_app
+from xr_lerobot.core import Platform
+from xr_lerobot.leader.native import Core
+from xr_lerobot.leader.transport import SerialTransport
+from xr_lerobot.leader.homing import Homing
+from xr_lerobot.leader.calibration import NAMES
+from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+
+
+class Transport:
+    def __init__(self,side,leader,clock):self.side=side;self.leader=leader;self.clock=clock;self.calls=[];self.token=None;self.release_works=True;self.enable_works=True;self.follows=True
+    def begin_home(self,token):self.token=token
+    def home_command(self,i,token,position=None,kp=0,kd=0):
+        assert i<=6 and token is self.token
+        self.calls.append(('enable' if position is None else 'position',i,position,kp,kd))
+        j=self.leader.samples[f'{self.side}_joint_{i}']
+        if position is None:
+            if self.enable_works:j['status']=1
+        elif self.follows and kp>0:j['raw_rad']=position
+    def disable(self,i):
+        assert i<=6;self.calls.append(('disable',i))
+        if self.release_works:self.leader.samples[f'{self.side}_joint_{i}']['status']=0
+    def end_home(self,token):assert token is self.token;self.token=None
+
+
+@pytest.fixture
+def controller(tmp_path):
+    p=Platform(tmp_path,{'role':'trainer','name':'test','host':'127.0.0.1','port':8092,'min_free_bytes':0})
+    clock=[10.]
+    profile={'id':'saved-profile','source_layout':HANDHELD_LAYOUT,'devices':{'left':'left-usb','right':'right-usb'},
+        'joints':{n:{'motor_reference_rad':.1,'direction':1,'joint_reference_rad':0,'joint_rad_per_motor_rad':1} for n in NAMES}}
+    l=SimpleNamespace(mapping={'id':'identity','joints':[{'source':n,'target':n} for n in NAMES]},p=p,lock=threading.RLock(),layout=HANDHELD_LAYOUT,calibration=SimpleNamespace(active=profile),arms={},samples={})
+    for s in ('left','right'):
+        l.arms[s]={'device_id':s+'-usb','connected':True,'confirmed':True,'passive_only':False}
+        l.arms[s]['transport']=Transport(s,l,clock)
+        for i in range(1,7):l.samples[f'{s}_joint_{i}']=dict(raw_rad=0.,status=0,received_monotonic=clock[0],velocity_rad_s=0.,torque_nm=0.,mos_c=30,rotor_c=30)
+    m=Homing(l,lambda:clock[0]);l.home=m
+    def busy():
+        if m.active:raise ValueError('busy')
+    l.busy=busy
+    return m,l,clock
+
+
+def spec(m,side='both',speed=3):
+    v=m.preview(side,speed);return {k:v[k] for k in ('side','speed_deg_s','profile_version','device_ids')}|{'confirm':True,'supported':True}
+
+
+def test_fast_home_default_estimate_and_slew(controller):
+    m,l,t=controller
+    for j in l.calibration.active['joints'].values():j['motor_reference_rad']=math.pi/2
+    fast=m.preview('left');slow=m.preview('left',5)
+    assert fast['speed_deg_s']==10 and fast['estimated_s']==11 and slow['estimated_s']==20
+    body=spec(m,'left',10);body.pop('speed_deg_s')
+    assert m.start(body)['spec']['speed_deg_s']==10
+    for _ in range(650):
+        step(m,l,t)
+        if not m.active:break
+    assert m.public()['state']=='SUCCEEDED'
+    positions=[c[2] for c in l.arms['left']['transport'].calls if c[0]=='position' and c[1]==1]
+    assert all(abs(b-a)<=math.radians(10)*.02001 for a,b in zip(positions,positions[1:]))
+    assert l.arms['right']['transport'].calls==[]
+
+
+@pytest.mark.parametrize('speed',[0,10.01,20,True,float('nan')])
+def test_fast_home_limit_rejects_without_tx(controller,speed):
+    m,l,t=controller
+    with pytest.raises(ValueError):m.preview('left',speed)
+    body=spec(m,'left');body['speed_deg_s']=speed
+    with pytest.raises(ValueError):m.start(body)
+    assert not l.arms['left']['transport'].calls
+
+
+def step(m,l,t,n=1):
+    for _ in range(n):
+        t[0]+=.02
+        for j in l.samples.values():j['received_monotonic']=t[0]
+        for s in ('left','right'):m.tick(s,t[0])
+
+
+def test_start_only_queues_no_tx_and_success_requires_disabled_feedback(controller):
+    m,l,t=controller;s=m.start(spec(m),'same')
+    assert s['state']=='RETURNING' and all(not a['transport'].calls for a in l.arms.values())
+    assert m.start(spec(m),'same')['id']==s['id']
+    for _ in range(250):
+        step(m,l,t)
+        if not m.active:break
+    r=m.public();assert r['state']=='SUCCEEDED' and all(a['release_confirmed'] for a in r['arms'].values())
+    for a in l.arms.values():
+        assert sum(c[0]=='enable' for c in a['transport'].calls)==6
+        assert any(c[0]=='disable' for c in a['transport'].calls)
+        assert all(c[1]<=6 for c in a['transport'].calls)
+    assert r['manual_j7'] is True
+
+
+@pytest.mark.parametrize('change',['no_profile','wrong_usb','stale','enabled','torque','far','bad_layout'])
+def test_invalid_preflight_sends_nothing(controller,change):
+    m,l,t=controller
+    if change=='no_profile':l.calibration.active=None
+    elif change=='wrong_usb':l.arms['left']['device_id']='replacement'
+    elif change=='stale':l.samples[NAMES[0]]['received_monotonic']-=1
+    elif change=='enabled':l.samples[NAMES[0]]['status']=1
+    elif change=='torque':l.samples[NAMES[4]]['torque_nm']=2
+    elif change=='far':l.calibration.active['joints'][NAMES[0]]['motor_reference_rad']=4.
+    else:l.layout='damiao-7-v1'
+    assert not m.preview()['available']
+    with pytest.raises(ValueError):m.start(spec(m))
+    assert all(not a['transport'].calls for a in l.arms.values())
+
+
+@pytest.mark.parametrize('patch',[{'confirm':False},{'supported':False},{'profile_version':'old'},{'device_ids':{}},{'speed_deg_s':20},{'position_rad':[0]*6}])
+def test_explicit_scope_and_frozen_reference_required(controller,patch):
+    m,l,t=controller;b=spec(m);b.update(patch)
+    with pytest.raises(ValueError):m.start(b)
+    assert all(not a['transport'].calls for a in l.arms.values())
+
+
+def test_stop_pending_never_enables_and_busy_prevents_second_session(controller):
+    m,l,t=controller;s=m.start(spec(m))
+    with pytest.raises(ValueError):m.start(spec(m))
+    m.stop(s['id']);step(m,l,t)
+    assert m.public()['state']=='CANCELLED'
+    assert all(not a['transport'].calls for a in l.arms.values())
+
+
+def test_stop_active_requests_disable_and_verifies_it(controller):
+    m,l,t=controller;s=m.start(spec(m));step(m,l,t,4);m.stop(s['id']);step(m,l,t,3)
+    assert m.public()['state']=='CANCELLED'
+    assert all(a['release_confirmed'] for a in m.public()['arms'].values())
+
+
+def test_disable_failure_is_never_reported_success(controller):
+    m,l,t=controller;s=m.start(spec(m));step(m,l,t,4)
+    l.arms['left']['transport'].release_works=False
+    m.stop(s['id']);step(m,l,t,115)
+    assert m.public()['state']=='FAILED' and not m.public()['arms']['left']['release_confirmed']
+
+
+@pytest.mark.parametrize('change',['stale','torque','profile','position'])
+def test_failure_during_motion_stops_both_sides(controller,change):
+    m,l,t=controller;m.start(spec(m));step(m,l,t,4)
+    if change=='stale':l.samples[NAMES[0]]['received_monotonic']-=1
+    elif change=='torque':l.samples[NAMES[0]]['torque_nm']=6
+    elif change=='profile':l.calibration.active['id']='different'
+    else:l.samples[NAMES[0]]['raw_rad']+=1.
+    m.tick('left',t[0]);step(m,l,t,4)
+    assert m.public()['state']=='FAILED'
+    assert all(a['release_confirmed'] for a in m.public()['arms'].values())
+
+
+def test_never_moves_opposite_arm_on_single_side_return(controller):
+    m,l,t=controller;m.start(spec(m,'left'));step(m,l,t,250)
+    assert m.public()['state']=='SUCCEEDED' and l.arms['right']['transport'].calls==[]
+
+
+def test_slow_path_slew_and_lookahead_are_bounded(controller):
+    m,l,t=controller;m.start(spec(m,'left'));step(m,l,t,150)
+    positions=[c[2] for c in l.arms['left']['transport'].calls if c[0]=='position' and c[1]==1]
+    assert all(abs(b-a)<=.05236*.02001+1e-8 for a,b in zip(positions,positions[1:]))
+
+
+def test_restart_does_not_resume_motion(controller):
+    m,l,t=controller;m.start(spec(m));new=Homing(l,lambda:t[0])
+    assert new.public()['state']=='INTERRUPTED' and not new.active
+    new.tick('left');assert l.arms['left']['transport'].calls==[]
+
+
+def test_native_and_transport_never_allow_j7_or_without_lease():
+    c=Core()
+    for i in range(1,7):
+        cid,p=c.home_payload(i);assert cid==i and p==b'\xff'*7+b'\xfc'
+        cid,p=c.home_payload(i,.1,40 if i<=4 else 12,1 if i<=4 else .3);assert cid==i and len(p)==8
+    for i in (0,7,8,True):
+        with pytest.raises(ValueError):c.home_payload(i)
+    for args in [(1,13,1,1),(1,0,41,1),(5,0,13,.3),(5,0,1,.4),(1,float('nan'),1,1)]:
+        with pytest.raises(ValueError):c.home_payload(*args)
+    class Serial:
+        def __init__(self):self.frames=[]
+        def write(self,data):self.frames.append(bytes(data));return len(data)
+    t=SerialTransport.__new__(SerialTransport);t.core=c;t.confirmed=True;t.handheld_enabled=True;t.serial=Serial();t.tx_counts={}
+    token=object()
+    with pytest.raises(ValueError):t.home_command(1,token)
+    assert t.serial.frames==[]
+    t.begin_home(token);t.home_command(1,token)
+    with pytest.raises(ValueError):t.home_command(7,token)
+    with pytest.raises(ValueError):t.home_command(1,object())
+    t.end_home(token)
+    with pytest.raises(ValueError):t.home_command(1,token)
+    assert len(t.serial.frames)==1
+
+
+def test_collector_cannot_start_master_motion(tmp_path):
+    p=Platform(tmp_path,{'role':'collector','name':'test','host':'127.0.0.1','port':8092,'min_free_bytes':0})
+    with TestClient(create_app(p,False),base_url='http://test:8092') as c:
+        assert c.post('/api/v1/leader/home',json={}).status_code==403
+        assert c.get('/api/v1/leader/home/preview').status_code==403
+
+
+def test_no_enable_ack_causes_stop_and_unload(controller):
+    m,l,t=controller;l.arms['left']['transport'].enable_works=False
+    m.start(spec(m));step(m,l,t,130)
+    assert m.public()['state']=='FAILED' and all(a['release_confirmed'] for a in m.public()['arms'].values())
+
+
+def test_stalled_motion_times_out_without_success(controller):
+    m,l,t=controller;l.arms['left']['transport'].follows=False
+    m.start(spec(m));step(m,l,t,850)
+    assert m.public()['state']=='FAILED'
+
+
+def test_drifting_position_cannot_cause_target_jump(controller):
+    m,l,t=controller;m.start(spec(m,'left'));step(m,l,t,40)
+    l.samples[NAMES[0]]['raw_rad']-=.2
+    m.tick('left',t[0]);assert m.public()['state']=='RELEASING'
+    step(m,l,t,3);assert m.public()['state']=='FAILED'
+
+
+def test_owner_close_never_claims_confirmed_release(controller):
+    m,l,t=controller;m.start(spec(m,'left'));step(m,l,t,4)
+    m.transport_closed('left')
+    assert m.public()['state']=='INTERRUPTED'
+    assert not m.public()['arms']['left']['release_confirmed']
+
+
+def test_partial_writer_failure_stops_without_enabling_opposite_side(controller):
+    m,l,t=controller
+    def fail(*args,**kwargs):raise OSError('fixture serial write failed')
+    l.arms['left']['transport'].home_command=fail
+    m.start(spec(m));step(m,l,t,4)
+    assert m.public()['state']=='FAILED'
+    assert not any(c[0]=='enable' for c in l.arms['right']['transport'].calls)
+
+
+def test_fast_reader_never_sends_position_batches_faster_than_50hz(controller):
+    m,l,t=controller;m.start(spec(m,'left'));m.tick('left',t[0])
+    count=len(l.arms['left']['transport'].calls)
+    for _ in range(10):t[0]+=.001;m.tick('left',t[0])
+    assert len(l.arms['left']['transport'].calls)==count
+
+
+def test_actual_reader_thread_is_the_only_homing_writer(tmp_path):
+    from xr_lerobot.leader.reader import Leader
+    from xr_lerobot.leader.handheld import REQUEST
+    class OwnerTransport:
+        def __init__(self,device,baud,core,confirmed):
+            self.confirmed=True;self.q=[0.]*6;self.status=[0]*6;self.writers=[];self.token=None;self.tx_counts={};self.handheld_enabled=True
+        def receive(self):
+            frames=[]
+            for i in range(6):
+                pos=int((self.q[i]+12.5)/25*65535)
+                payload=bytes([self.status[i]<<4|i+1,pos>>8,pos&255,0x7f,0xf7,0xff,30,30])
+                frames.append((0x11+i,payload))
+            return frames+[(8,bytes.fromhex('07d0000000000000'))]
+        def query(self,i):pass
+        def query_handheld(self):pass
+        def begin_home(self,token):self.token=token
+        def end_home(self,token):self.token=None
+        def home_command(self,i,token,position=None,kp=0.,kd=0.):
+            self.writers.append(threading.current_thread().name)
+            if position is None:self.status[i-1]=1
+            elif kp>0:self.q[i-1]=position
+        def disable(self,i):self.writers.append(threading.current_thread().name);self.status[i-1]=0
+        def close(self):pass
+    p=Platform(tmp_path,{'role':'trainer','name':'test','host':'127.0.0.1','port':8092,'min_free_bytes':0,'leader_layout':HANDHELD_LAYOUT})
+    l=Leader(p,OwnerTransport,Core)
+    try:
+        l.connect('left','usb',protocol_confirmed=True,query_only=True)
+        end=time.monotonic()+3
+        while time.monotonic()<end and not l.samples:time.sleep(.01)
+        l.calibration.active={'id':'thread-profile','source_layout':HANDHELD_LAYOUT,'devices':{'left':'usb'},
+            'joints':{n:{'motor_reference_rad':.01,'direction':1,'joint_reference_rad':0,'joint_rad_per_motor_rad':1} for n in NAMES}}
+        l.home.start(spec(l.home,'left'))
+        end=time.monotonic()+4
+        while time.monotonic()<end and l.home.active:time.sleep(.01)
+        assert l.home.public()['state']=='SUCCEEDED'
+        assert set(l.arms['left']['transport'].writers)=={'leader-left'}
+    finally:l.disconnect(closing=True)
+
+
+def test_active_direction_observation_cannot_overlap_homing(controller):
+    m,l,t=controller;l.alignment=SimpleNamespace(public=lambda:{'state':'OBSERVING'})
+    assert not m.preview()['available']
+    with pytest.raises(ValueError):m.start(spec(m))
+    assert all(not a['transport'].calls for a in l.arms.values())
+
+
+def test_completion_requires_full_reference_command_even_when_already_near_zero(controller):
+    m,l,t=controller
+    for n in NAMES:
+        if n in l.samples:l.samples[n]['raw_rad']=.1-.02
+    b=spec(m,'left');b['speed_deg_s']=1
+    m.start(b);step(m,l,t,160)
+    assert m.public()['state']=='SUCCEEDED'
+    rows=m.public()['arms']['left']
+    assert all(abs(q-z)<1e-6 for q,z in zip(rows['command_raw_rad'],rows['target_raw_rad']))
+
+
+def test_manual_j7_reference_is_visible_but_not_an_actuated_target(controller):
+    m,l,t=controller;l.handheld={'left':{'adc1_raw':0,'j7_input_rad':-2.}}
+    l.calibration.active['joints']['left_joint_7'].update(motor_reference_rad=-.187,direction=-1)
+    v=m.preview('left');hand=v['manual_inputs'][0]
+    assert hand['current_adc1']==0 and hand['reference_adc1']==1813.
+    assert hand['logical_rad']==pytest.approx(1.813) and hand['actuated'] is False
+    assert all(not row['name'].endswith('_7') for row in v['rows'])
+
+
+def test_startup_trajectory_accelerates_without_relaxing_feedback_guard(controller):
+    m,l,t=controller
+    for j in l.calibration.active['joints'].values():j['motor_reference_rad']=1.
+    m.start(spec(m,'left',10));step(m,l,t,2)
+    assert m.session['arms']['left']['phase']=='MOVING'
+    previous=m.session['arms']['left']['command_raw_rad'][0]
+    increments=[]
+    for _ in range(55):
+        step(m,l,t)
+        command=m.session['arms']['left']['command_raw_rad'][0]
+        increments.append(command-previous);previous=command
+    assert 0<increments[0]<math.radians(10)*.02*.03
+    assert increments[20]<increments[40]<increments[-1]
+    assert increments[-1]==pytest.approx(math.radians(10)*.02)
+    assert max(increments)<=math.radians(10)*.02001
+
+
+def test_measured_overspeed_no_longer_aborts_return(controller):
+    # 2026-10-27 用户要求：实测速度不作为软件否决（驱动器自身保护仍在），
+    # 调姿/长按记录时手部移动天然会超20°/s，不得因此失败。
+    m,l,t=controller;m.start(spec(m));step(m,l,t,3)
+    l.samples['left_joint_5']['velocity_rad_s']=math.radians(-24.)
+    m.tick('left',t[0])
+    assert m.public().get('fault') is None and m.public()['state']=='RETURNING'
+    l.samples['left_joint_5']['velocity_rad_s']=0.
+    step(m,l,t,4)
+    assert m.public()['state']=='RETURNING'
+
+
+def test_fault_snapshot_identifies_axis_and_preserves_after_release(controller):
+    m,l,t=controller;m.start(spec(m));step(m,l,t,3)
+    l.samples['left_joint_5']['torque_nm']=6.
+    m.tick('left',t[0])
+    snapshot=m.public()['fault']
+    assert snapshot['joint']=='left_joint_5' and snapshot['phase']=='MOVING'
+    assert snapshot['torque_nm']==6. and 'velocity_limit_deg_s' not in snapshot
+    assert snapshot['velocity_deg_s']==0.
+    assert 'left：J5' in m.public()['message']
+    l.samples['left_joint_5']['torque_nm']=0.
+    step(m,l,t,4)
+    assert m.public()['state']=='FAILED' and m.public()['fault']==snapshot
+    assert all(a['release_confirmed'] for a in m.public()['arms'].values())
+    saved=m.p.db.get('leader-home',m.public()['id'])
+    assert saved['fault']==snapshot and saved['state']=='FAILED'
+
+
+def test_guard_sample_allows_hand_movement_speed_but_rejects_bad_data():
+    now=100.
+    base=dict(raw_rad=0.,status=0,received_monotonic=now,velocity_rad_s=math.radians(28.),torque_nm=0.,mos_c=30,rotor_c=30)
+    Homing.guard_sample(base,now,initial=True,index=1)  # 手部移动速度不再被拒绝
+    with pytest.raises(ValueError,match='回零参数'):Homing.guard_sample({**base,'velocity_rad_s':float('nan')},now,initial=True,index=1)
+    with pytest.raises(ValueError,match='反馈过期'):Homing.guard_sample({**base,'received_monotonic':now-1},now,initial=True,index=1)
+
+
+def test_temperature_no_longer_blocks_motion(controller):
+    # 2026-10-27 用户要求：温度只作诊断，50°C不再软件否决（驱动器固件保护仍在）
+    m,l,t=controller
+    for j in l.samples.values():j['mos_c']=58;j['rotor_c']=55
+    v=m.preview('both')
+    assert v['available'],v['blockers']  # 高温不再出现在预检拦截里
+    s=m.start(spec(m));step(m,l,t,30)
+    assert m.public()['state'] in ('RETURNING','SUCCEEDED')

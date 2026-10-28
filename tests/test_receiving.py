@@ -1,0 +1,135 @@
+import hashlib
+import json
+import time
+from contextlib import contextmanager, nullcontext
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from xr_lerobot.app import create_app
+from xr_lerobot.core import CHUNK, Platform, atomic_json
+from xr_lerobot.receiving import acknowledge, claim, manifest_hash, pending, receive
+from xr_lerobot.transfers import commit_upload, create_upload, put_chunk, send
+from test_platform import manifest, p, client_for
+
+
+def test_zero_length_file(p):
+    m = manifest(b"")
+    u = create_upload(p, m, "peer")
+    assert commit_upload(p, u["id"], "peer")["state"] == "READY"
+    assert (p.var / "datasets/episode-1/observations.jsonl").read_bytes() == b""
+
+
+def setup_source(p):
+    source = Platform(p.root / "source", {**p.config, "role": "collector"})
+    data = b"a" * CHUNK + b"final verified block"
+    m = manifest(data)
+    folder = source.var / "datasets/episode-1"
+    folder.mkdir()
+    (folder / "observations.jsonl").write_bytes(data)
+    atomic_json(folder / "manifest.json", m)
+    source.db.put("peer", p.device_id, {"device_id": p.device_id, "role": "trainer", "incoming_token": "receiver-auth", "outgoing_token": "unused"})
+    p.db.put("peer", source.device_id, {"device_id": source.device_id, "role": "collector"})
+    transfer, _ = source.new_job("transfer", {"episode_id": "episode-1", "target_device_id": p.device_id, "kind": "dataset"})
+    send(source, transfer)
+    client = TestClient(create_app(source, discovery=False))
+    client.headers["Authorization"] = "Bearer receiver-auth"
+    return source, client, transfer, m
+
+
+def test_pull_disconnect_resume_and_receipt(p):
+    source, client, transfer, m = setup_source(p)
+    claim(source, transfer["id"], p.device_id)
+    original_stream = client.stream
+    @contextmanager
+    def broken_stream(method, url, **kwargs):
+        if kwargs["headers"]["Range"].startswith(f"bytes={CHUNK}-"):
+            raise httpx.ConnectError("simulated link disconnected")
+        with original_stream(method, url, **kwargs) as response:
+            yield response
+    client.stream = broken_stream
+    p.peer_client = lambda peer: nullcontext(client)
+    job, _ = p.new_job("receive", {"source_device_id": source.device_id, "source_job_id": transfer["id"], "episode_id": "episode-1"})
+    with pytest.raises(httpx.ConnectError):
+        receive(p, job)
+    assert p.db.all("upload")[0]["files"]["0"] == CHUNK
+    assert not (p.var / "datasets/episode-1/manifest.json").exists()
+    restarted = Platform(p.root, p.config)
+    restarted.recover()
+    restarted.peer_client = lambda peer: nullcontext(client)
+    client.stream = original_stream
+    source.update_job(transfer["id"], lease_until=0)
+    claim(source, transfer["id"], p.device_id)
+    next_job, _ = restarted.new_job("receive", job["spec"])
+    receive(restarted, next_job)
+    assert restarted.db.get("job", next_job["id"])["state"] == "SUCCEEDED"
+    assert source.db.get("job", transfer["id"])["receipt_hash"] == manifest_hash(m)
+    assert (source.var / "datasets/episode-1/manifest.json").exists()
+    assert (restarted.var / "datasets/episode-1/observations.jsonl").read_bytes() == (source.var / "datasets/episode-1/observations.jsonl").read_bytes()
+
+
+def test_claim_ownership_lease_and_cancel(p):
+    source, client, transfer, m = setup_source(p)
+    assert not pending(source, "other")
+    with pytest.raises(ValueError):
+        claim(source, transfer["id"], "other")
+    claim(source, transfer["id"], p.device_id)
+    with pytest.raises(ValueError):
+        claim(source, transfer["id"], p.device_id)
+    with pytest.raises(ValueError):
+        acknowledge(source, transfer["id"], p.device_id, {"complete": True, "manifest_hash": "0" * 64})
+    assert source.db.get("job", transfer["id"])["state"] == "PULLING"
+    admin = client_for(source)
+    assert admin.post(f"/api/v1/jobs/{transfer['id']}/cancel").json()["state"] == "CANCELLED"
+    assert acknowledge(source, transfer["id"], p.device_id, {"complete": True, "manifest_hash": manifest_hash(m)})["state"] == "CANCELLED"
+
+
+def test_peer_only_pull_api(p):
+    source, client, transfer, _ = setup_source(p)
+    assert client.get("/api/v1/pending-transfers").status_code == 200
+    assert client_for(source).get("/api/v1/pending-transfers").status_code == 403
+    client.headers["Authorization"] = "Bearer invalid"
+    assert client.post(f"/api/v1/transfers/{transfer['id']}/claim").status_code == 401
+
+
+def test_bad_video_not_imported(p):
+    data = b"not a video"
+    u = create_upload(p, manifest(data, name="preview.mp4"), "peer")
+    put_chunk(p, u["id"], 0, 0, data, hashlib.sha256(data).hexdigest(), "peer")
+    with pytest.raises(ValueError, match="解码"):
+        commit_upload(p, u["id"], "peer")
+    assert not (p.var / "datasets/episode-1").exists()
+
+
+def test_install_and_verified_rollback(p):
+    from xr_lerobot.training import install_model
+    p.config.update(role="collector", robot_model="fixture-h1", calibration_version="fixture-v1", observation_schema={"state": [14]}, action_schema={"target": [14]})
+    for mid in ("model-one", "model-two"):
+        folder = p.var / "models" / mid
+        folder.mkdir()
+        (folder / "weights.safetensors").write_bytes(b"fixture-only")
+        m = manifest(b"fixture-only", name="weights.safetensors", eid=mid)
+        m.update(kind="model", robot_model="fixture-h1", calibration_version="fixture-v1", observation_schema=p.config["observation_schema"], action_schema=p.config["action_schema"], architecture="pytorch-portable")
+        atomic_json(folder / "manifest.json", m)
+    install_model(p, {"model_id": "model-one"})
+    install_model(p, {"model_id": "model-two"})
+    client = client_for(p)
+    result = client.post("/api/v1/model-installations/rollback")
+    assert result.json()["model_id"] == "model-one" and not result.json()["execution_authorized"]
+    (p.var / "models/model-two/weights.safetensors").write_bytes(b"tampered")
+    assert client.post("/api/v1/model-installations/rollback").status_code == 409
+    assert p.db.get("installation", "current")["model_id"] == "model-one"
+
+
+def test_expired_code_and_identity_mismatch(p):
+    client = client_for(p)
+    code = client.post("/api/v1/pairing-code").json()["code"]
+    p.pair_code["expires"] = time.time() - 1
+    assert client.post("/api/v1/pairings/accept", json={"code": code}).status_code == 403
+    other = Platform(p.root / "other", {**p.config, "role": "collector"})
+    code = client.post("/api/v1/pairing-code").json()["code"]
+    remote = other.identity()
+    remote["fingerprint"] = "0" * 64
+    response = client.post("/api/v1/pairings/accept", json={"code": code, "identity": remote, "cert": other.cert.read_text(), "incoming_token": "f" * 32})
+    assert response.status_code == 409 and not p.db.all("peer")

@@ -1,0 +1,221 @@
+"""System-Python bridge to existing Driver1. Does not load ROS or ML libraries."""
+import json
+import hashlib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from xr_lerobot.action_adapter import contract, dispatch
+
+
+class Backend:
+    def __init__(self):
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def call(self, method, signature=None, values=()):
+        if method not in ("GetState", "MoveJoints", "Halt", "Stop", "BeginJointStream", "BeginDynamicJointStream", "UpdateJointStream", "UpdateJointStreamWithVelocity", "UpdateJointStreamWithVelocityAndGripper", "FinishJointStream"):
+            raise ValueError("不支持的 Driver1 方法")
+        result = self.bus.call_sync("com.xiaorgeek.XrArm.Driver1", "/com/xiaorgeek/XrArm/Driver1",
+            "com.xiaorgeek.XrArm.Driver1", method, self.GLib.Variant(signature, values) if signature else None,
+            None, self.Gio.DBusCallFlags.NONE, 2000, None)
+        return result.unpack()
+
+
+def stream_operation(backend, request):
+    try:return _stream_operation(backend,request)
+    except Exception as exc:
+        if request.get('operation')=='move_zero':
+            errors=[]
+            for side in ('left','right'):
+                try:
+                    reply=backend.call('Halt','(ss)',(request['id']+'-'+side,'capture_prepare_failed'))
+                    if not reply or reply[0] is not True:errors.append(side)
+                except Exception:errors.append(side)
+            if errors:raise ValueError(str(exc)+'；部分停止未确认：'+','.join(errors)) from exc
+        raise
+
+
+def _stream_operation(backend, request):
+    if request.get('operation')=='halt_park':
+        from xr_lerobot.artifacts import safe_id
+        rid=safe_id(request['id'])
+        if not rid.startswith('park-'):raise ValueError('只能停止本轮回零')
+        for side in ('left','right'):
+            reply=backend.call('Halt','(ss)',(rid+'-'+side,'capture_prepare_cancelled'))
+            if not reply or reply[0] is not True:raise ValueError('停止回零未确认：'+str(reply))
+        return {'accepted':True}
+    # Stopping never depends on calibration files, state freshness or model bindings.
+    if request.get('operation')=='stream_finish':
+        from xr_lerobot.artifacts import safe_id
+        sid=safe_id(request['id']);results=[];errors=[]
+        for side in ('left','right'):
+            try:
+                reply=backend.call('FinishJointStream','(s)',(sid+'-'+side,))
+                if not reply or (not reply[0] and reply[1]!='no_active_goal'):raise ValueError(str(reply))
+                results.append({'side':side,'accepted':True})
+            except Exception as exc:errors.append(side+': '+str(exc))
+        if errors:raise ValueError('停止被拒绝: '+'; '.join(errors))
+        return {'accepted':True,'sides':results}
+
+    # Updates use the capability negotiated on begin/read. Native Driver1 validates
+    # every target and its feedback at 50Hz; explicit snapshots still read fresh state.
+    state=getattr(backend,'stream_state',None) if request.get('operation')=='stream_update' else None
+    if state is None:
+        state=json.loads(backend.call("GetState")[0]);backend.stream_state=state
+    profile=Path("/etc/xr-arm/arm-calibration.json").read_bytes()
+    current=contract(profile)
+    if state.get("calibration_sha256")!=hashlib.sha256(profile).hexdigest():raise ValueError("磁盘标定与驱动已加载版本不同，请重启驱动后重试")
+    if state.get("contract_version")!=3 or state.get("stream_protocol")!=1:
+        raise ValueError("Driver1尚未安装连续跟随版本")
+    joints=state.get("joints",[])
+    by_name={f"{j['side']}_joint_{j['index']}":j for j in joints}
+    from xr_lerobot.action_adapter import JOINT_NAMES, finite
+    if set(by_name)!=set(JOINT_NAMES):raise ValueError("Driver1状态不完整")
+    from xr_lerobot.follow_driver import vector
+    op=request['operation']
+    if op=='snapshot':
+        active=state.get('active_commands',{})
+        ids=[active.get(side,{}).get('request_id') if active.get(side) else None for side in ('left','right')]
+        bases=[v.rsplit('-',1)[0] if v else None for v in ids]
+        grippers={g.get('side'):g for g in state.get('grippers',[]) if isinstance(g,dict)}
+        return {'contract':current,'position_rad':[by_name[n].get('joint_position_rad') for n in JOINT_NAMES],
+            'valid':all(by_name[n].get('valid') for n in JOINT_NAMES),
+            'feedback_age_s':max(by_name[n].get('feedback_age_us',-1) for n in JOINT_NAMES)/1e6,
+            'stream_protocol':1,'stream_velocity_protocol':state.get('stream_velocity_protocol',0),'active_id':bases[0] if bases[0] and bases[0]==bases[1] else None,
+            'stream_dynamic_protocol':state.get('stream_dynamic_protocol',0),
+            'stream_gripper_protocol':state.get('stream_gripper_protocol',0),
+            'gripper_opening':[grippers.get(s,{}).get('opening') for s in ('left','right')],
+            'gripper_valid':[grippers.get(s,{}).get('valid') is True for s in ('left','right')],
+            'gripper_feedback_age_s':[grippers.get(s,{}).get('feedback_age_us',-1)/1e6 for s in ('left','right')],
+            'joint_limits':[{'minimum_rad':by_name[n].get('joint_minimum_rad'),'maximum_rad':by_name[n].get('joint_maximum_rad')} for n in JOINT_NAMES],
+            'stream_sequence':min((active[side].get('stream_sequence',0) if active.get(side) else 0) for side in ('left','right')),
+            'synthetic':False,'state':state}
+    if op=='move_zero':
+        # 标准位准备:双臂回到逻辑0°并以保持受力停泊,治本腕部下垂出限位。
+        # 会话互斥由平台侧保证;速度必须落在驱动策略[1°/s,10°/s]内。
+        velocity=finite(request.get("velocity",.17));timeout=int(request.get('timeout_ms',20000))
+        if not .01745329252<=velocity<=.1745329252 or not 500<=timeout<=60000:raise ValueError('回零速度/超时参数错误')
+        results=[]
+        def check_park_cancel():
+            cancel=request.get('cancel_file')
+            if cancel and Path(cancel).exists():
+                errors=[]
+                for side in ('left','right'):
+                    try:
+                        reply=backend.call('Halt','(ss)',(request['id']+'-'+side,'capture_prepare_cancelled'))
+                        if not reply or reply[0] is not True:errors.append(side)
+                    except Exception:errors.append(side)
+                raise ValueError('回零已取消'+('，部分停止未确认：'+','.join(errors) if errors else ''))
+        for side in ('left','right'):
+            check_park_cancel()
+            rid=request['id']+'-'+side
+            rows=[[i+1,0.,velocity,by_name[f'{side}_joint_{i+1}']['rated_effort_nm']] for i in range(7)]
+            reply=backend.call('MoveJoints','(ssa(yddd)bu)',(rid,side,rows,True,timeout))
+            check_park_cancel()
+            if not reply or not reply[0]:raise ValueError('Driver1拒绝回零 '+side+': '+str(reply))
+            results.append({'side':side,'accepted':True,'code':reply[1]})
+        # MoveJoints是异步的:轮询到双臂命令结束且实际到达0°附近才返回,
+        # 防止上层在运动中启动跟随再次触发stream_start_misaligned。
+        import time as _time
+        deadline=_time.monotonic()+timeout/1000.+5.
+        while _time.monotonic()<deadline:
+            check_park_cancel()
+            state=json.loads(backend.call('GetState')[0])
+            active=state.get('active_commands',{})
+            if all(not active.get(s) for s in ('left','right')):
+                error=max(abs(j.get('joint_position_rad',1.)) for j in state.get('joints',[]))
+                if error<.05:return {'accepted':True,'sides':results,'max_offset_rad':error}
+                raise ValueError('回零未到位(最大偏差%.3frad),请检查负载后重试'%error)
+            _time.sleep(.2)
+        raise ValueError('回零超时未完成')
+    sid=request['id']
+    from xr_lerobot.artifacts import safe_id
+    safe_id(sid)
+    positions=vector(request['positions']) if op!='stream_finish' else None
+    results=[]
+    try:
+        for si,side in enumerate(('left','right')):
+            rid=sid+'-'+side
+            if op=='stream_begin':
+                velocity=finite(request['velocity'])
+                rows=[[i+1,positions[si*7+i],velocity,by_name[f'{side}_joint_{i+1}']['rated_effort_nm']] for i in range(7)]
+                method='BeginDynamicJointStream' if request.get('dynamic') else 'BeginJointStream'
+                if request.get('dynamic') and state.get('stream_dynamic_protocol')!=1:raise ValueError('Driver1尚未支持持续原速随动')
+                reply=backend.call(method,'(ssa(yddd)u)',(rid,side,rows,request['ttl_ms']))
+            elif op=='stream_update':
+                gripper=request.get('gripper')
+                if gripper is not None:
+                    # 爪子随关节流同帧下发:-1表示该侧本帧不命令爪子。
+                    if request.get('velocities') is None:raise ValueError('爪子跟随需速度前馈流')
+                    if state.get('stream_gripper_protocol')!=1:raise ValueError('Driver1尚未支持关节流爪子')
+                    if not isinstance(gripper,list) or len(gripper)!=2:raise ValueError('爪子目标需左右各一项')
+                    opening=finite(gripper[si])
+                    if opening!=-1 and not 0<=opening<=1:raise ValueError('爪子开度需为-1或0..1')
+                    velocities=vector(request['velocities'])
+                    reply=backend.call('UpdateJointStreamWithVelocityAndGripper','(stadadd)',(rid,request['seq'],positions[si*7:si*7+7],velocities[si*7:si*7+7],opening))
+                elif request.get('velocities') is not None:
+                    if state.get('stream_velocity_protocol')!=1:raise ValueError('Driver1尚未支持动态跟速')
+                    velocities=vector(request['velocities'])
+                    reply=backend.call('UpdateJointStreamWithVelocity','(stadad)',(rid,request['seq'],positions[si*7:si*7+7],velocities[si*7:si*7+7]))
+                else:reply=backend.call('UpdateJointStream','(stad)',(rid,request['seq'],positions[si*7:si*7+7]))
+            elif op=='stream_finish':reply=backend.call('FinishJointStream','(s)',(rid,))
+            else:raise ValueError('未知流式操作')
+            if not reply or not reply[0]:
+                if op=='stream_finish' and reply and reply[1]=='no_active_goal':continue
+                raise ValueError('Driver1拒绝 '+side+': '+str(reply))
+            results.append({'side':side,'accepted':True,'code':reply[1]})
+    except Exception:
+        for side in ('left','right'):
+            try:backend.call('Halt','(ss)',(sid+'-'+side,'stream_dispatch_failed'))
+            except Exception:pass
+        raise
+    return {'accepted':True,'seq':request.get('seq',0),'sides':results}
+
+
+def serve():
+    backend=Backend()
+    for line in sys.stdin:
+        try:
+            if len(line)>65536:raise ValueError('请求过大')
+            result=stream_operation(backend,json.loads(line))
+            response={'ok':True,'result':result}
+        except Exception as exc:response={'ok':False,'error':str(exc)[:1000]}
+        print(json.dumps(response,allow_nan=False),flush=True)
+
+def main():
+    backend = Backend()
+    if sys.argv[1] == "halt":
+        request = json.load(sys.stdin)
+        print(json.dumps({"result": backend.call("Halt", "(ss)", (request["request_id"], "vla_user_halt"))}))
+        return
+    state = json.loads(backend.call("GetState")[0])
+    if state.get("contract_version") != 3:
+        raise ValueError("Driver1 合同版本不匹配")
+    profile = Path("/etc/xr-arm/arm-calibration.json").read_bytes()
+    current = contract(profile)
+    if sys.argv[1] == "snapshot":
+        print(json.dumps({"contract": current, "state": state}))
+    elif sys.argv[1] == "move":
+        if state.get("calibration_sha256")!=hashlib.sha256(profile).hexdigest():
+            raise ValueError("驱动加载标定与磁盘版本不一致")
+        from xr_lerobot.action_adapter import move_calls
+        request = json.load(sys.stdin)
+        if request.get("confirm") is not True:
+            raise ValueError("真实动作需要 confirm=true")
+        calls = move_calls(request["actions"], request["action_contract"], current,
+            request_id=request["request_id"], velocity=request.get("velocity", .0872664626),
+            efforts=request["efforts"], timeout_ms=request.get("timeout_ms", 8000))
+        print(json.dumps({"results": dispatch(calls, backend), "geometry_check": False}))
+    elif sys.argv[1] == "halt":
+        request = json.load(sys.stdin)
+        print(json.dumps({"result": backend.call("Halt", "(ss)", (request["request_id"], "vla_user_halt"))}))
+    else:
+        raise ValueError("未知操作")
+
+
+if __name__ == "__main__":
+    serve() if len(sys.argv)>1 and sys.argv[1]=="serve" else main()

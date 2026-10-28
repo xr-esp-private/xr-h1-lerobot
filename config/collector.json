@@ -1,0 +1,13 @@
+{
+  "role": "collector",
+  "name": "H1 双臂采集端",
+  "host": "192.168.5.47",
+  "port": 8092,
+  "console_url": "http://127.0.0.1:8088",
+  "min_free_bytes": 2147483648,
+  "peer_port": 8094,
+  "allow_hardware_execution": false,
+  "ml_device": "cpu",
+  "ros_teleop_enabled": true,
+  "ros_teleop_domain": 81
+}

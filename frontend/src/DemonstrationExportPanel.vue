@@ -1,0 +1,12 @@
+<script setup lang="ts">
+import {ref,onMounted,onUnmounted} from 'vue'
+import TaskDialog from './TaskDialog.vue'
+import {api,type Item} from './platform-api'
+const emit=defineEmits<{train:[id:string]}>()
+let timer:ReturnType<typeof setInterval>
+const datasets=ref<Item[]>([]),selected=ref<string[]>([]),error=ref(''),busy=ref(false),job=ref<Item|null>(null),popup=ref(false)
+async function refresh(){try{datasets.value=(await api('datasets')).filter((d:Item)=>d.source_kind==='h1-follow');selected.value=selected.value.filter(id=>datasets.value.some(d=>d.episode_id===id))}catch(e:any){error.value=e.message}}
+async function convert(){busy.value=true;error.value='';try{job.value=await api('dataset-exports','POST',{dataset_ids:selected.value});popup.value=true}catch(e:any){error.value=e.message}finally{busy.value=false}}
+onMounted(()=>{void refresh();timer=setInterval(async()=>{if(job.value&&!['SUCCEEDED','FAILED','CANCELLED'].includes(job.value.state))try{job.value=await api('jobs/'+job.value.id)}catch(e:any){error.value=e.message}},2000)});onUnmounted(()=>clearInterval(timer))
+</script>
+<template><section class="panel"><div class="section-title"><h3>示教数据导出训练集</h3><button class="secondary" @click="refresh">刷新片段</button></div><p>先将 H1 片段传至 PC，再选择至少两集真实专家示教数据。导出会检查动作合同、标定、图像和时间对齐；原始片段保留。</p><p v-if="!datasets.length" class="muted">尚无 H1 跟随片段。软件演练不会产生真实可训练数据。</p><label v-for="d in datasets" :key="d.episode_id" class="inline-check"><input v-model="selected" type="checkbox" :value="d.episode_id" :disabled="d.category!=='trainable'"> {{d.task}} · {{d.episode_id.slice(0,8)}} · {{d.samples}} 帧 · {{d.category}}</label><button :disabled="busy||selected.length<2" @click="convert">合并并导出 LeRobot 训练集（{{selected.length}} 集）</button><p v-if="selected.length<2" class="muted small">至少选择两段合格的本机动作片段；整机片段请先取回PC。</p><p v-if="job?.state==='SUCCEEDED'" class="success banner">训练集已导出 <button class="secondary" @click="emit('train',job!.dataset_id)">使用此数据训练</button></p><p v-if="job?.state==='FAILED'" class="error" role="alert">导出失败：{{job.error}}</p><p v-if="error" class="error" role="alert">{{error}}</p><TaskDialog v-if="popup&&job" :job="job" title="示教数据导出" @close="popup=false;refresh()"/></section></template>

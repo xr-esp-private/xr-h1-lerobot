@@ -1,0 +1,11 @@
+.venv*/
+var/
+vendor/
+frontend/node_modules/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+config/local.json
+dist/
+config/xr-lerobot.service
+.env*

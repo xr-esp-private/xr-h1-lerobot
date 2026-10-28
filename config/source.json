@@ -1,0 +1,6 @@
+{
+  "repository": "http://192.168.3.249:8081/linux/AIROBOT/lerobot",
+  "commit": "5e0d14b4244264187964f39540823d46d4014f72",
+  "version": "0.5.2",
+  "hardware_adapter": "xr-h1 read-only console adapter; vendor SO101 scripts not used"
+}

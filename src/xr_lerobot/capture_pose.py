@@ -1,0 +1,96 @@
+"""Recorded capture start pose; separate from calibration and never a raw target API."""
+import math
+import uuid
+from .core import utc
+from .action_adapter import JOINT_NAMES
+from .follow_driver import vector
+from .leader.mapping import preview,held_names
+
+LIFT_TOLERANCE_M = 0.01  # 2026-10-27 用户要求：升降高度随起点绑定，1cm内视为一致
+
+
+def validate_robot_pose(positions,state):
+    q=vector(positions)
+    if not state.get('valid'):raise ValueError('整机反馈未就绪，无法确认起始姿态')
+    bounds=state.get('joint_limits')
+    if not isinstance(bounds,list) or len(bounds)!=14:raise ValueError('缺少整机关节限位')
+    for n,v,b in zip(JOINT_NAMES,q,bounds):
+        if not b['minimum_rad']<=v<=b['maximum_rad']:raise ValueError(n+'：起始姿态超出整机关节限位')
+    return q
+
+
+def motors_aligned(leader,state):
+    if not state.get('valid'):raise ValueError('整机反馈未就绪，无法记录起始姿态')
+    actual=vector(state.get('position_rad'))
+    mapped=preview(leader.state(),leader.mapping,{n:actual[i] for i,n in enumerate(JOINT_NAMES) if n in held_names(leader.mapping)})
+    # J7 is a passive roller: it never blocks setup or recording.
+    return all(abs(a-b)<.035 for i,(a,b) in enumerate(zip(mapped['position_rad'],actual)) if i not in (6,13))
+
+
+def pose_sample_usable(sample):
+    """2026-10-28 用户批准：保存起点时双臂受力保持/静止，两侧采样时间差
+    （control_span>0.1s 的瞬时抖动）不影响记录的姿态——各轴反馈新鲜有效、
+    标定就绪且静止（逻辑速度≈0）即放行。录制开始仍严格要求时间对齐。"""
+    if sample.get('valid'):return True
+    names=sample.get('controlled_joint_names') or []
+    joints=[j for j in sample.get('joints',[]) if j['name'] in names]
+    if not names or len(joints)!=len(names) or not sample.get('calibration_ready'):return False
+    return all(j.get('valid') and (j.get('logical_velocity_rad_s') or 0.)==0. for j in joints)
+
+
+def record(p,leader,target,state,*,following_job=None):
+    with leader.lock:
+        if following_job is None:leader.busy()
+        elif (not isinstance(following_job,str) or not following_job or leader.following!=following_job
+              or leader.home.active or leader.recording or leader.capture_hold.public()['state']!='HELD'):
+            raise ValueError('只能在本轮跟随已保持后记录起始姿态')
+        if not state.get('valid'):raise ValueError('整机反馈未就绪，无法确认起始姿态')
+        sample=leader.state()
+        if not pose_sample_usable(sample):raise ValueError('示教反馈或标定未就绪，不能记录起始姿态')
+        if not sample.get('valid'):
+            # 静止且各轴新鲜有效、仅两侧时间差抖动:本次静态快照按有效处理(只影响记录)。
+            sample={**sample,'valid':True}
+        rows={j['name']:j for j in sample['joints']}
+        raw={}
+        for side in ('left','right'):
+            joints=[rows[f'{side}_joint_{i}'] for i in range(1,7)]
+            if any(j.get('status')!=(1 if following_job else 0) or not j.get('raw_valid') or not 0<=j.get('feedback_age_s',1)<=.2
+                   or isinstance(j.get('velocity_rad_s'),bool) or not isinstance(j.get('velocity_rad_s'),(int,float))
+                   or not math.isfinite(j['velocity_rad_s']) or abs(j['velocity_rad_s'])>.05 for j in joints):
+                raise ValueError(side+'：请托住并摆稳示教臂，确认控制状态及新鲜反馈后记录')
+            raw[side]=[j['raw_rad'] for j in joints]
+            if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>12.5 for v in raw[side]):raise ValueError('示教编码器姿态无效')
+        held=held_names(leader.mapping)
+        mapped=preview(sample,leader.mapping,{n:state['position_rad'][i] for i,n in enumerate(JOINT_NAMES) if n in held})
+        if following_job:
+            # 2026-10-27 用户要求：直接记录整机当前实际角度作为起点，
+            # 不再要求整机先跟到示教姿态——两侧各存各的实际值。
+            q=validate_robot_pose(state['position_rad'],state)
+        else:
+            q=validate_robot_pose(mapped['position_rad'],state)
+        lift=state.get('lift_position_m')
+        pose={'id':uuid.uuid4().hex,'saved_at':utc(),'target_device_id':target,
+            'leader_profile_version':sample['leader_profile_version'],'mapping_version':sample['mapping_version'],
+            'device_ids':{s:sample['arms'][s]['device_id'] for s in ('left','right')},
+            'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract']}
+        if isinstance(lift,(int,float)) and math.isfinite(lift):
+            pose['lift_position_m']=float(lift)  # 升降高度影响抓取几何，随起点一起绑定
+        p.db.put('leader','capture-start-pose',pose)
+        return pose
+
+
+def validate(pose,leader,target,robot=None):
+    if not pose:raise ValueError('请先摆好示教臂并记录自定义起始姿态')
+    with leader.lock:
+        profile=leader.calibration.active
+        if not profile or pose['leader_profile_version']!=profile['id'] or pose['mapping_version']!=leader.mapping['id']:
+            raise ValueError('标定或映射已变化，请重新记录起始姿态')
+        if pose['target_device_id']!=target or any(pose['device_ids'].get(s)!=leader.arms.get(s,{}).get('device_id') for s in ('left','right')):
+            raise ValueError('整机或示教臂绑定已变化，请重新记录起始姿态')
+    if robot is not None:
+        if robot.get('contract')!=pose['action_contract']:raise ValueError('整机标定已变化，请重新记录起始姿态')
+        validate_robot_pose(pose['position_rad'],robot)
+        recorded=pose.get('lift_position_m');current=robot.get('lift_position_m')
+        if recorded is not None and current is not None and abs(current-recorded)>LIFT_TOLERANCE_M:
+            raise ValueError(f'升降高度与起点不一致（当前{current:.3f}m，起点{recorded:.3f}m），请先把升降调回起点高度')
+    return pose

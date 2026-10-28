@@ -1,0 +1,237 @@
+<script setup lang="ts">
+import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
+import Modal from './Modal.vue'
+import LeaderPage from './LeaderPage.vue'
+import DemonstrationExportPanel from './DemonstrationExportPanel.vue'
+import FollowControlPanel from './FollowControlPanel.vue'
+import RobotMonitor from './RobotMonitor.vue'
+
+type Item = Record<string, any>
+const tabs = computed(()=>identity.value.role==='trainer'?['示教','数据集','训练','模型','诊断']:['总览','数据集','模型','设备'])
+const tab = ref('总览')
+const labels:Record<string,string>={'示教':'示教工作台','数据集':'数据中心','总览':'运行监控','设备':'设备管理','诊断':'诊断','训练':'训练','模型':'模型','传输':'传输任务','设置':'运行配置'}
+const activeFollow=computed(()=>jobs.value.find(j=>j.kind==='follow-control'&&!terminal(j)))
+function openRemoteData(device:string){scope.value=device;tab.value='数据集'}
+async function stopFollow(){if(activeFollow.value)await action(()=>api(`jobs/${activeFollow.value!.id}/cancel`,'POST',{}),'停止请求已提交，等待整机确认')}
+
+const identity = ref<Item>({}), cap = ref<Item>({}), devices = ref<Item[]>([]), datasets = ref<Item[]>([]), jobs = ref<Item[]>([]), models = ref<Item[]>([])
+const error = ref(''), notice = ref(''), busy = ref(false), pairing = ref(''), pairUrl = ref(''), pairCode = ref(''), scope = ref('')
+const task = ref('H1 双臂只读观测'), duration = ref(10), fps = ref(5), cameras = ref(['left']), target = ref('')
+const batchSize=ref(1)
+const datasetId = ref(''), preset = ref('act'), steps = ref(10000), selected = ref<Item|null>(null), log = ref(''), video = ref(''), settings = ref<Item>({})
+const scopedDatasets = ref<Item[]>([]), scopedJobs = ref<Item[]>([]), scopeLoading = ref(false)
+const deployTarget=ref(''),deployVersion=ref(''),deployRunning=ref(false),remoteInstallation=ref<Item>({})
+const chosenModel=computed(()=>models.value.find(m=>m.episode_id===deployVersion.value))
+const installation = ref<Item>({}), metrics = ref<Item[]>([])
+const inferenceTask = ref('')
+const popup = ref(''), popupTitle = ref(''), popupScope = ref(''), popupError = ref(''), popupLoading = ref(false), popupBusy = ref(false)
+const logJob = ref<Item|null>(null), deletion = ref<Item|null>(null), trash = ref<Item[]>([]), purgeId = ref(''), search = ref(''), category = ref(''), clipPath = ref(''), previewTab = ref('overview'), videoError = ref('')
+const directDelete = ref(false), cleanupMode = ref('log'), streamStatus = ref(''), followLog = ref(true), logOutput = ref<HTMLElement|null>(null), lastLogAt = ref('')
+let logSource: EventSource|null = null
+let popupVersion=0
+const terminal = (j:Item) => ['SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(j.state)
+const latestStep = computed(()=>metrics.value.at(-1)?.step || 0)
+const totalSteps = computed(()=>logJob.value?.spec?.steps || 0)
+const stepProgress = computed(()=>totalSteps.value ? Math.min(100,latestStep.value/totalSteps.value*100) : 0)
+
+let timer: ReturnType<typeof setInterval>
+const trainers = computed(() => devices.value.filter(x => x.paired && x.role === 'trainer'))
+const collectors = computed(() => devices.value.filter(x => x.paired && x.role === 'collector'))
+const trainable = computed(() => datasets.value.filter(x => x.category === 'trainable' && x.files?.some((f:Item)=>f.path==='lerobot/meta/info.json')))
+const activeJobs = computed(() => jobs.value.filter(x => ['RUNNING','QUEUED','RECORDING','TRANSFERRING','FINALIZING','WAITING_RECEIVER','PULLING','VERIFYING'].includes(x.state)))
+const scopedRole = computed(() => scope.value ? devices.value.find(x => x.device_id === scope.value)?.role : identity.value.role)
+const visibleDatasets = computed(() => scopedDatasets.value.filter(d => (!category.value || d.category===category.value) && `${d.task||''} ${d.episode_id}`.toLowerCase().includes(search.value.toLowerCase())).sort((a,b)=>(b.created_at||'').localeCompare(a.created_at||'')))
+const popupDevice = computed(()=>popupScope.value ? devices.value.find(d=>d.device_id===popupScope.value)?.name || popupScope.value : identity.value.name)
+const clips = computed(()=>selected.value?.files?.filter((f:Item)=>f.path.endsWith('.mp4')) || [])
+const bytes = (n: number) => n == null ? '—' : n >= 1024**3 ? (n/1024**3).toFixed(1)+' GB' : n >= 1024**2 ? (n/1024**2).toFixed(1)+' MB' : n >= 1024 ? (n/1024).toFixed(1)+' KB' : n+' B'
+const size = (d: Item) => (d.files||[]).reduce((n:number,f:Item)=>n+f.size,0)
+const short = (s: string) => s?.slice(0,12) || '—'
+const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('')
+async function api(path: string, method='GET', body?: any): Promise<any> {
+  const response = await fetch('/api/v1/' + path, { method, headers: { 'Content-Type': 'application/json', ...(method==='POST'?{'X-Idempotency-Key':requestId()}: {}) }, body: body === undefined ? undefined : JSON.stringify(body) })
+  const value = await response.json()
+  if (!response.ok) { throw Error(typeof value.detail==='string'?value.detail:JSON.stringify(value.detail)) }
+  return value
+}
+function atScope(path: string, device: string) { return device ? `devices/${device}/proxy/${path}` : path }
+function scoped(path: string) { return atScope(path,scope.value) }
+async function action(fn: () => Promise<any>, message='操作已提交') {
+  error.value='';notice.value='';busy.value=true
+  try { await fn(); notice.value=message; await refresh() } catch(e: any) { error.value=e.message } finally { busy.value=false }
+}
+async function refresh() {
+  const current=scope.value
+  try {
+    [cap.value,devices.value,datasets.value,jobs.value,models.value,installation.value] = await Promise.all(['capabilities','devices','datasets','jobs','models','model-installations'].map(x=>api(x)))
+    if(!target.value && trainers.value.length)target.value=trainers.value[0].device_id
+    if(current!==scope.value)return
+    if(current){const [ds,js]=await Promise.all([api(atScope('datasets',current)),api(atScope('jobs',current))]);if(current===scope.value){scopedDatasets.value=ds;scopedJobs.value=js;scopeLoading.value=false}}
+    else {scopedDatasets.value=datasets.value;scopedJobs.value=jobs.value;scopeLoading.value=false}
+    if(datasetId.value && !trainable.value.some(d=>d.episode_id===datasetId.value))datasetId.value=''
+  } catch(e: any) {error.value=e.message}
+}
+watch(scope,()=>{scopedDatasets.value=[];scopedJobs.value=[];scopeLoading.value=true;void refresh()},{flush:'sync'})
+function disconnectLog(){logSource?.close();logSource=null}
+function openPopup(kind: string,title: string,device=scope.value){disconnectLog();popupVersion++;popup.value=kind;popupTitle.value=title;popupScope.value=device;popupError.value='';popupLoading.value=false;videoError.value=''}
+function closePopup(){if(popupBusy.value)return;disconnectLog();popupVersion++;popup.value='';video.value='';selected.value=null;logJob.value=null;log.value='';metrics.value=[]}
+function selectClip(){videoError.value='';video.value=clipPath.value&&selected.value ? '/api/v1/'+atScope(`datasets/${selected.value.episode_id}/files/${clipPath.value.split('/').map(encodeURIComponent).join('/')}`,popupScope.value):''}
+function inspect(d: Item) {selected.value=d;previewTab.value='overview';openPopup('dataset','数据回看');clipPath.value=clips.value[0]?.path||'';selectClip()}
+function sendDataset(d: Item) {return action(()=>api(scoped('transfers'),'POST',{episode_id:d.episode_id,target_device_id:target.value || identity.value.device_id,kind:'dataset'}),'传输任务已创建，源数据保留')}
+const deployments=ref<Record<string,string>>({})
+const deploymentKey=computed(()=>deployTarget.value+':'+deployVersion.value)
+const sampleModel=(m:Item)=>String(m.robot_model||'').startsWith('synthetic')||String(m.policy||'').endsWith('smoke')
+const modelType=(m:Item)=>String(m.policy||'').includes('smolvla')?'SmolVLA（语言＋视觉＋动作）':String(m.policy||'').includes('act')?'ACT（动作模仿）':m.policy||'未知类型'
+const modelTime=(m:Item)=>m.created_at?new Date(m.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'时间未知'
+const modelLabel=(m:Item)=>`${modelType(m)} · ${modelTime(m)} · ${short(m.episode_id)}${sampleModel(m)?' · 环境验收样例':''}`
+async function inspectDeploymentTarget(){const id=deployTarget.value;remoteInstallation.value={};if(!id)return;try{const v=await api(`devices/${id}/proxy/model-installations`);if(deployTarget.value===id)remoteInstallation.value=v}catch(e:any){if(deployTarget.value===id)remoteInstallation.value={error:e.message}}}
+watch(deployTarget,()=>{deployVersion.value='';void inspectDeploymentTarget()})
+async function deployModel(m:Item){
+ const id=m.episode_id,did=deployTarget.value,key=did+':'+id;if(!did||deployRunning.value||sampleModel(m))return
+ deployRunning.value=true
+ deployments.value[key]='进行中 · 正在传输模型'
+ try{
+  const transfer=await api('transfers','POST',{episode_id:id,target_device_id:did,kind:'model'})
+  const deadline=Date.now()+600000
+  while(true){const j=await api('jobs/'+transfer.id);if(j.state==='SUCCEEDED')break;if(['FAILED','CANCELLED','INTERRUPTED','RETRYABLE'].includes(j.state))throw Error(j.error||j.state);if(Date.now()>deadline)throw Error('传输等待超时，请在传输任务中确认结果后重试部署');await new Promise(r=>setTimeout(r,1500))}
+  deployments.value[key]='进行中 · 正在校验并安装'
+  await api(`devices/${did}/proxy/model-installations`,'POST',{model_id:id})
+  deployments.value[key]='部署完成 · 执行需单独确认';await refresh();await inspectDeploymentTarget()
+ }catch(e:any){deployments.value[key]='部署未完成：'+e.message}finally{deployRunning.value=false}
+}
+function stopJob(j: Item) {return action(()=>api(scoped(`collections/${j.id}/stop`),'POST',{}),'正在保存当前集')}
+function updateLog(text:string,reset=false){
+  log.value=(reset?text:log.value+text).slice(-50000)
+  metrics.value=log.value.split('\n').flatMap(line=>{try{const item=JSON.parse(line);return typeof item.loss==='number'?[item]:[]}catch{return []}}).slice(-1000)
+  lastLogAt.value=new Date().toLocaleTimeString()
+  if(followLog.value)void nextTick(()=>{if(logOutput.value)logOutput.value.scrollTop=logOutput.value.scrollHeight})
+}
+function connectLog(){
+  disconnectLog()
+  if(!logJob.value || popup.value!=='log')return
+  const version=popupVersion
+  streamStatus.value='正在连接实时日志…'
+  logSource=new EventSource('/api/v1/'+atScope(`jobs/${logJob.value.id}/log-stream`,popupScope.value))
+  logSource.onopen=()=>{if(version===popupVersion){streamStatus.value='实时连接已建立';popupLoading.value=false;popupError.value=''}}
+  for(const kind of ['snapshot','log'])logSource.addEventListener(kind,(e)=>{if(version===popupVersion)updateLog(JSON.parse((e as MessageEvent).data).text,kind==='snapshot')})
+  logSource.addEventListener('state',(e)=>{if(version===popupVersion){logJob.value={...logJob.value,...JSON.parse((e as MessageEvent).data)};void refresh()}})
+  logSource.addEventListener('end',(e)=>{if(version===popupVersion){const end=JSON.parse((e as MessageEvent).data);streamStatus.value=end.deleted?'任务已删除':'任务已结束，日志接收完毕';disconnectLog()}})
+  logSource.onerror=()=>{if(version===popupVersion){streamStatus.value='连接中断，正在自动重连…';popupLoading.value=false}}
+}
+function reloadLog(){connectLog()}
+function showLog(j:Item){log.value='';metrics.value=[];logJob.value=j;followLog.value=true;lastLogAt.value='';openPopup('log','任务日志与训练指标','');popupLoading.value=true;connectLog()}
+async function startTraining(){
+  await action(async()=>{const j=await api('training-jobs','POST',{dataset_id:datasetId.value,preset:preset.value,steps:steps.value,batch_size:batchSize.value});showLog(j)},'训练任务已创建，日志实时更新')
+}
+function askJobCleanup(j:Item,mode='record'){logJob.value=j;cleanupMode.value=mode;openPopup('job-delete',mode==='log'?'清空任务日志':j.kind==='training'?'删除训练任务':'删除任务记录','')}
+async function cleanJob(){
+  if(!logJob.value)return
+  const job=logJob.value
+  popupBusy.value=true;popupError.value=''
+  try{
+    await api(`jobs/${job.id}/${cleanupMode.value==='record'?'delete':'clear-log'}`,'POST',{confirm:true,job_id:job.id})
+    notice.value=cleanupMode.value==='record'?'任务记录和临时文件已删除，数据集与模型保留':'任务日志已清空'
+    await refresh();popupBusy.value=false
+    if(cleanupMode.value==='record')closePopup();else showLog(job)
+  }catch(e:any){popupError.value=e.message}finally{popupBusy.value=false}
+}
+function showResult(j: Item){logJob.value=j;openPopup('result','推理结果与动作序列','')}
+function downloadLog(){const url=URL.createObjectURL(new Blob([log.value],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=`${logJob.value?.id||'task'}.log`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+async function askDelete(d: Item){
+  selected.value=d;deletion.value=null;directDelete.value=false;openPopup('delete','删除数据集');popupLoading.value=true;const version=popupVersion
+  try{const info=await api(atScope(`datasets/${d.episode_id}/deletion-check`,popupScope.value));if(version===popupVersion)deletion.value=info}
+  catch(e:any){if(version===popupVersion)popupError.value=e.message}finally{if(version===popupVersion)popupLoading.value=false}
+}
+async function loadTrash(){trash.value=await api(atScope('dataset-trash',popupScope.value))}
+async function showTrash(){trash.value=[];selected.value=null;openPopup('trash','数据回收站');popupLoading.value=true;const version=popupVersion;try{const data=await api(atScope('dataset-trash',popupScope.value));if(version===popupVersion)trash.value=data}catch(e:any){if(version===popupVersion)popupError.value=e.message}finally{if(version===popupVersion)popupLoading.value=false}}
+async function mutateDataset(kind: string, info: Item){
+  popupBusy.value=true;popupError.value=''
+  try{
+    await api(atScope(`datasets/${info.episode_id}/${kind}`,popupScope.value),'POST',{confirm:true,manifest_hash:info.manifest_hash,...(['purge','delete-permanently'].includes(kind)?{episode_id:kind==='purge'?purgeId.value:info.episode_id}:{})})
+    notice.value=kind==='trash'?'已移入当前设备回收站，可恢复；其他设备副本保留':kind==='restore'?'数据已恢复':'当前设备数据已永久删除'
+    await refresh()
+    if(['trash','delete-permanently'].includes(kind)){popupBusy.value=false;closePopup()}else{popup.value='trash';popupTitle.value='数据回收站';await loadTrash()}
+  }catch(e:any){popupError.value=e.message}finally{popupBusy.value=false}
+}
+function askPurge(info: Item){deletion.value=info;purgeId.value='';const device=popupScope.value;openPopup('purge','永久删除数据集',device)}
+onMounted(async()=>{try{identity.value=await api('identity');tab.value=identity.value.role==='trainer'?'示教':'总览';await refresh()}catch(e:any){error.value=e.message}timer=setInterval(()=>{void refresh()},3000)})
+onUnmounted(()=>{clearInterval(timer);disconnectLog()})
+</script>
+
+<template>
+  <div class="shell">
+    <aside class="sidebar"><div class="brand"><span class="brand-icon">XR</span><div>具身智能<small>H1 LEARNING PLATFORM</small></div></div><div class="node"><span class="dot"></span>{{identity.role==='collector'?'采集端 / COLLECTOR':'训练端 / TRAINER'}}<small>{{identity.name}}</small></div><nav><button v-for="(t,i) in tabs" :key="t" :class="{active:tab===t}" @click="tab=t;if(t==='设置')action(async()=>settings=await api('settings'),'')"><span class="nav-index">0{{i+1}}</span>{{labels[t]||t}}<span v-if="tab===t">↗</span></button></nav><div class="sidebar-foot">示教 · 数据 · 训练 · 模型<br><small>v{{identity.version}} / {{short(identity.device_id)}}</small></div></aside>
+    <main><header><span>WORKSPACE / {{labels[tab]||tab}}</span><div><span class="dot"></span>平台在线 <button class="text-button" @click="tab='传输'">传输任务 {{activeJobs.filter(j=>['transfer','receive'].includes(j.kind)).length||''}}</button><button class="text-button" @click="refresh">刷新 ↻</button></div></header><div class="title-row"><div><div class="eyebrow">XR H1 · {{(identity.role || 'device').toUpperCase()}}</div><h1>{{labels[tab]||tab}}</h1></div><span class="pill">{{identity.url}}</span></div><div v-if="error" class="banner error" role="alert">{{error}}<button @click="error=''">×</button></div><div v-if="notice" class="banner success">{{notice}}</div>
+      <div v-if="activeFollow" class="global-session" role="status"><span>跟随会话进行中 · {{activeFollow.spec.purpose==='debug'?'调试':'采集素材'}} · {{activeFollow.spec.task}}</span><button class="secondary" @click="tab=activeFollow.spec.source==='leader'?'示教':'模型'">{{activeFollow.spec.source==='leader'?'返回工作台':'返回策略试跑'}}</button><button class="danger" @click="stopFollow">停止跟随</button></div>
+      <div v-if="identity.role==='trainer'" v-show="['示教','设备','诊断'].includes(tab)"><LeaderPage :role="identity.role" :view="tab==='设备'?'devices':tab==='诊断'?'diagnostics':'workspace'" @data="openRemoteData"/></div>
+      <RobotMonitor v-if="identity.role==='collector'" :compact="tab!=='总览'"/>
+      <template v-if="tab==='总览'">
+
+        <div class="stats"><article><small>已配对设备</small><strong>{{devices.filter(x=>x.paired).length}}</strong><span>局域网协作</span></article><article><small>本机数据集</small><strong>{{datasets.length}}</strong><span>{{trainable.length}} 个可训练</span></article><article><small>活动任务</small><strong>{{activeJobs.length}}</strong><span>后台持续运行</span></article><article><small>可用空间</small><strong class="smaller">{{bytes(cap.storage?.free)}}</strong><span>原始数据默认保留</span></article></div>
+        <section class="panel"><div class="section-title"><h3>环境状态</h3><span class="pill">{{cap.ml?.ready?(identity.role==='collector'?'采集环境已就绪':'训练环境已就绪'):'环境待验证'}}</span></div><p>{{cap.ml?.device==='cuda' ? 'GPU · '+cap.ml.gpu : cap.ml?.ready ? (identity.role==='collector'?'CPU 数据环境':'CPU 训练 · '+(cap.ml.threads || 4)+' 线程') : '计算环境待验证'}}</p><pre v-if="cap.ml?.error">{{cap.ml.error}}</pre><p class="muted">{{cap.capture_limit}}</p><div class="note">专家示教片段在PC取回并质检导出后用于训练；仅观测记录和合成样例单独标记。</div></section>
+      </template>
+      <template v-if="tab==='设备'||(tab==='示教'&&identity.role==='trainer')"><details class="panel" :open="identity.role==='collector'"><summary>整机设备配对与连接管理</summary>
+        <section class="panel"><div class="section-title"><h3>发现与配对</h3><button @click="action(async()=>{pairing=(await api('pairing-code','POST',{})).code},'配对码 5 分钟有效，单次使用')">生成本机配对码</button></div><code v-if="pairing" class="pair-code">{{pairing}}</code><p class="muted">在目标设备生成配对码，然后在这里连接。发现不等于已配对。</p><form class="form-row" @submit.prevent="action(()=>api('pairings','POST',{url:pairUrl,code:pairCode}),'设备配对成功')"><label>设备地址<input v-model="pairUrl" placeholder="http://192.168.5.47:8092" required></label><label>目标设备配对码<input v-model="pairCode" placeholder="从目标网页复制" required></label><button :disabled="busy">配对设备 ↗</button></form></section>
+        <div class="device-grid"><article v-for="d in devices" :key="d.device_id" class="panel"><div class="section-title"><span class="pill">{{d.role==='collector'?'采集端':'训练端'}}</span><span>{{d.paired?(d.connection==='online'?'● 在线':'○ 离线/异常'):'待配对'}}</span></div><h3>{{d.name}}</h3><p>{{d.url}}</p><small class="muted">{{short(d.device_id)}} · {{d.paired?'身份已验证':'发现公告，尚未验证'}}</small><p v-if="d.link==='receiver-pull'" class="muted">PC 主动接收连接正常；主动访问 PC 受网络限制。</p><p v-else-if="d.error" class="error">{{d.error}}</p><button v-if="!d.paired" class="secondary" @click="pairUrl=d.url">填写配对地址</button><button v-else @click="scope=d.device_id;tab='数据集'" :disabled="d.role!=='collector'">查看整机数据</button></article><p v-if="!devices.length" class="empty">正在监听局域网设备。也可以填写地址配对。</p></div>
+      </details></template>
+      <template v-if="tab==='采集' || tab==='数据集'">
+        <section class="toolbar"><label>当前设备<select v-model="scope"><option value="">本机 · {{identity.name}}</option><option v-for="d in collectors" :value="d.device_id">{{d.name}}</option></select></label><button class="secondary" v-if="identity.role==='collector'||scope" @click="tab=tab==='采集'?'数据集':'采集'">{{tab==='采集'?'返回数据中心':'新建仅观测记录'}}</button></section>
+        <section v-if="tab==='采集'" class="panel"><h3>创建观测记录</h3><p class="muted">采集图像和双臂反馈，不驱动机器人。网页关闭后任务继续。</p><form @submit.prevent="action(()=>api(scoped('collections'),'POST',{task,cameras,fps,duration_s:duration}),'录制已开始')"><label>任务描述<input v-model="task" required maxlength="500"></label><div class="form-row"><label>持续时间（秒）<input type="number" v-model.number="duration" min="1" max="3600"></label><label>采样频率（Hz）<input type="number" v-model.number="fps" min="1" max="5"></label></div><div class="checks"><label v-for="c in ['left','right','head']"><input type="checkbox" :value="c" v-model="cameras">{{c==='left'?'左侧相机':c==='right'?'右侧相机':'头部相机'}}</label></div><button :disabled="busy || scopeLoading || scopedRole!=='collector' || !cameras.length">开始采集 ●</button></form><div v-for="j in scopedJobs.filter(x=>x.kind==='collection'&&['RECORDING','QUEUED','FINALIZING'].includes(x.state))" class="task-row"><span>{{j.state}} · {{j.samples||0}} 帧</span><button @click="stopJob(j)">结束并保存</button><button class="secondary" @click="action(()=>api(scoped(`collections/${j.id}/discard`),'POST',{}),'当前集已废弃')">废弃当前集</button></div></section>
+        <section class="panel"><div class="section-title"><h3>数据记录</h3><label v-if="identity.role==='collector'"><select v-model="target"><option value="">选择训练端</option><option v-for="d in trainers" :value="d.device_id">{{d.name}}</option></select></label></div><div class="dataset-filters"><label>搜索记录<input v-model="search" placeholder="任务描述或数据 ID" type="search"></label><label>数据类别<select v-model="category"><option value="">全部类别</option><option value="observation-only">仅观测</option><option value="trainable">可训练</option></select></label><button class="secondary" :disabled="busy||scopeLoading" @click="showTrash">回收站</button></div><p class="muted small">{{visibleDatasets.length}} / {{scopedDatasets.length}} 条记录 · 当前列表 {{bytes(visibleDatasets.reduce((n,d)=>n+size(d),0))}} · 按创建时间从新到旧</p><div v-for="d in visibleDatasets" :key="d.episode_id" class="data-row"><div><strong>{{d.task || d.episode_id}}</strong><small>{{short(d.episode_id)}} · {{d.samples}} 帧 · {{bytes(size(d))}} · {{d.created_at}}</small></div><span class="pill">{{d.files?.some((f:Item)=>f.path==='lerobot/meta/info.json')?'LeRobot训练集':d.source_kind==='h1-follow'?'整机动作片段':d.source_kind==='leader'?'示教输入':'观测 / 样例'}}</span><button class="secondary" @click="inspect(d)">回看</button><button v-if="scopedRole==='collector'" :disabled="busy || (!scope&&!target)" @click="sendDataset(d)">{{identity.role==='trainer'&&scope?'取回PC':'发送到PC'}} ↗</button><button class="danger-outline" :disabled="busy" @click="askDelete(d)">删除</button></div><p v-if="scopeLoading" class="empty" role="status">正在读取所选设备的数据…</p><p v-else-if="!visibleDatasets.length" class="empty">{{scopedDatasets.length?'没有符合筛选条件的记录。':'还没有封存的数据记录。'}}</p></section>
+        <DemonstrationExportPanel v-if="tab==='数据集'&&identity.role==='trainer'" @train="(id:string)=>{datasetId=id;tab='训练';refresh()}"/>
+      </template>
+      <template v-if="tab==='传输'"><section class="panel"><h3>传输任务</h3><div v-for="j in jobs.filter(x=>['transfer','receive'].includes(x.kind))" class="job"><div class="section-title"><strong>{{short(j.id)}} → {{short(j.spec.target_device_id || j.spec.source_device_id)}}</strong><span>{{j.state}}</span></div><progress :value="j.progress" max="100"></progress><small>{{j.progress}}% · {{bytes(j.bytes_sent || j.bytes_received)}} / {{bytes(j.total_bytes)}}</small><p v-if="j.error" class="error">{{j.error}}</p><button v-if="['FAILED','RETRYABLE','CANCELLED'].includes(j.state)" @click="action(()=>api(`jobs/${j.id}/retry`,'POST',{}),'续传任务已创建')">重试 / 续传</button><button v-if="['TRANSFERRING','WAITING_RECEIVER','PULLING'].includes(j.state)" class="secondary" @click="action(()=>api(`jobs/${j.id}/cancel`,'POST',{}))">取消</button></div><p v-if="!jobs.some(x=>['transfer','receive'].includes(x.kind))" class="empty">发送数据后，可在这里跟踪校验与入库。</p></section></template>
+      <template v-if="tab==='训练'"><section class="panel"><div class="section-title"><h3>训练任务</h3></div><p class="muted">自动选择训练设备：CUDA 可用时使用 GPU，否则使用 CPU。当前：{{cap.ml?.device==='cuda'?'GPU':cap.train?'CPU':'环境待验证'}}。仅可训练数据可启动任务。</p><form @submit.prevent="startTraining"><label>训练数据<select v-model="datasetId" required><option value="">选择可训练数据</option><option v-for="d in trainable" :value="d.episode_id">{{d.task}} / {{short(d.episode_id)}}</option></select></label><div class="form-row"><label>策略<select v-model="preset"><option value="act">ACT 基线</option><option value="smolvla">SmolVLA（语言＋视觉＋动作）</option></select></label><label>训练步数<input v-model.number="steps" type="number" min="1" max="100000"></label><label>批大小<input v-model.number="batchSize" type="number" min="1" max="8"></label></div><button :disabled="busy || !cap.train || !datasetId">启动训练 ↗</button></form></section><section class="panel"><div v-for="j in jobs.filter(x=>['training','sample','inference'].includes(x.kind))" class="job"><div class="section-title"><strong>{{j.kind}} / {{short(j.id)}}</strong><span class="pill">{{j.state}}</span></div><p v-if="j.error" class="error">{{j.error}}</p><button v-if="j.result" class="secondary" @click="showResult(j)">查看推理结果</button><button class="secondary" @click="showLog(j)">查看日志</button><button class="secondary" :disabled="busy || !terminal(j)" @click="askJobCleanup(j,'log')">清空日志</button><button class="danger-outline" :disabled="busy || !terminal(j)" :title="terminal(j)?'删除记录及任务工作目录':'请先取消任务，等待结束后再删除'" @click="askJobCleanup(j,'record')">{{j.kind==='training'?'删除训练':'删除记录'}}</button><button v-if="['RUNNING','QUEUED','VALIDATING'].includes(j.state)" class="secondary" @click="action(()=>api(`jobs/${j.id}/cancel`,'POST',{}))">取消任务</button></div></section></template>
+      <template v-if="tab==='模型'">
+        <section v-if="identity.role==='trainer'" class="panel deploy-panel">
+          <div class="section-title"><h3>部署模型到整机</h3><span class="pill">选择整机 → 选择版本 → 部署</span></div>
+          <p class="muted">把训练好的模型传到指定整机并校验安装。部署完成后不会自动运行机械臂。</p>
+          <div class="form-row"><label>1. 目标整机<select v-model="deployTarget" :disabled="deployRunning"><option value="">请选择已配对整机</option><option v-for="d in collectors" :key="d.device_id" :value="d.device_id">{{d.name}} · {{d.url}}</option></select></label><label>2. 模型版本<select v-model="deployVersion" :disabled="!deployTarget||deployRunning"><option value="">{{deployTarget?'请选择训练好的模型版本':'请先选择整机'}}</option><option v-for="m in models" :key="m.episode_id" :value="m.episode_id" :disabled="sampleModel(m)">{{modelLabel(m)}}</option></select></label></div>
+          <p v-if="deployTarget" class="muted small">该整机当前安装：{{remoteInstallation.current?.model_id?short(remoteInstallation.current.model_id):remoteInstallation.error?'读取失败：'+remoteInstallation.error:'尚无已安装模型'}}</p>
+          <div v-if="chosenModel" class="note"><strong>{{modelLabel(chosenModel)}}</strong><p>训练数据：{{datasets.find(d=>d.episode_id===chosenModel?.dataset_id)?.task||short(chosenModel.dataset_id)}} · 适用机器人：{{chosenModel.robot_model||'由安装时校验'}}</p></div>
+          <button :disabled="deployRunning||!deployTarget||!chosenModel||sampleModel(chosenModel)" @click="deployModel(chosenModel!)">{{deployRunning?'部署中…':'3. 部署所选版本'}}</button>
+          <p v-if="deployments[deploymentKey]" :class="deployments[deploymentKey].startsWith('部署未完成')?'error':'muted'" role="status">{{deployments[deploymentKey]}}</p>
+          <p v-if="!models.length" class="muted">暂无模型，请先在训练页完成训练。</p><p v-else-if="models.every(sampleModel)" class="muted">当前只有环境验收样例，请用真实示教数据训练后再部署。</p>
+        </section>
+        <section v-else class="panel"><h3>本机模型安装</h3><p>选择已接收的模型版本，校验后安装到本机。</p><label>模型版本<select v-model="deployVersion"><option value="">请选择模型版本</option><option v-for="m in models" :key="m.episode_id" :value="m.episode_id" :disabled="sampleModel(m)">{{modelLabel(m)}}</option></select></label><button :disabled="busy||!chosenModel||sampleModel(chosenModel)" @click="action(()=>api('model-installations','POST',{model_id:deployVersion}),'模型安装完成，运行需单独确认')">检查并安装所选版本</button><p v-if="installation.current">当前安装：{{short(installation.current.model_id)}}</p><button v-if="installation.current?.previous_model_id" class="secondary" :disabled="busy" @click="action(()=>api('model-installations/rollback','POST',{}),'已回滚上一模型版本')">回滚上一版本</button></section>
+        <section class="panel"><div class="section-title"><h3>已有模型版本</h3><span class="muted">{{models.length}} 个版本</span></div><div class="model-table"><table><thead><tr><th>版本</th><th>类型</th><th>训练时间</th><th>来源数据</th><th>用途</th></tr></thead><tbody><tr v-for="m in models" :key="m.episode_id" :class="{'selected-model':m.episode_id===deployVersion}"><td>{{short(m.episode_id)}}</td><td>{{modelType(m)}}</td><td>{{modelTime(m)}}</td><td>{{datasets.find(d=>d.episode_id===m.dataset_id)?.task||short(m.dataset_id)}}</td><td>{{sampleModel(m)?'环境验收样例':'训练模型'}}</td></tr></tbody></table></div><p v-if="!models.length" class="empty">训练完成后，模型版本会出现在这里。</p></section>
+        <details v-if="identity.role==='trainer'" class="panel" :open="activeFollow?.spec.source==='policy'"><summary>高级：模型输出检查与策略测试</summary><p class="muted">离线推理只生成动作结果；策略试跑用于检查模型能否完成任务，真机模式会驱动机械臂，需要单独确认。日常部署无需操作这里。</p><div class="form-row"><label>离线推理文字指令<input v-model="inferenceTask" maxlength="500"></label><button :disabled="busy||!chosenModel||chosenModel.policy!=='smolvla'||!inferenceTask" @click="action(()=>api('inference-jobs','POST',{model_id:deployVersion,task:inferenceTask}),'离线推理已提交，可在训练页查看结果')">检查所选模型的离线输出</button></div><FollowControlPanel/></details>
+      </template>
+      <template v-if="tab==='设置'"><section class="panel"><h3>设备与运行配置</h3><pre>{{JSON.stringify(settings,null,2)}}</pre><div class="note">角色、地址与目录由部署配置管理。凭据和原始数据仅存本机；未提供远程 shell。</div></section></template>
+      <footer>XR H1 LEARNING PLATFORM <span>观测可追溯 · 传输可校验 · 模型可回滚</span></footer>
+    </main>
+    <Modal v-if="popup" :key="popup" :title="popupTitle" :busy="popupBusy" :compact="['delete','purge','job-delete'].includes(popup)" @close="closePopup">
+      <p class="modal-context">设备：{{popupDevice}}<template v-if="selected"> · {{selected.episode_id}}</template><template v-else-if="logJob"> · {{logJob.id}}</template></p>
+      <div v-if="popupError" class="banner error" role="alert">{{popupError}}</div>
+      <p v-if="popupLoading" role="status">正在加载…</p>
+      <template v-if="popup==='dataset' && selected">
+        <h3>{{selected.task || selected.episode_id}}</h3><div class="preview-stats"><span>{{selected.samples || 0}} 帧</span><span>{{selected.fps || '—'}} Hz</span><span>{{bytes(size(selected))}}</span><span>{{selected.category==='trainable'?'可训练':'仅观测'}}</span></div>
+        <label v-if="clips.length>1">回看相机<select v-model="clipPath" @change="selectClip"><option v-for="c in clips" :value="c.path">{{c.path}}</option></select></label>
+        <video v-if="video" :key="video" :src="video" controls preload="metadata" aria-label="数据集视频回看" @error="videoError='视频读取失败，请检查设备连接后重新打开回看。'"></video><p v-if="videoError" class="error">{{videoError}}</p><p v-if="!clips.length" class="note">此记录不含视频，可查看质量报告与文件清单。</p>
+        <div class="preview-tabs"><button v-for="(label,key) in {overview:'记录概览',quality:'质量报告',files:'文件清单'}" :class="previewTab===key?'':'secondary'" @click="previewTab=String(key)">{{label}}</button></div>
+        <pre v-if="previewTab==='quality'">{{JSON.stringify(selected.quality || {说明:'此记录尚无独立质量报告'},null,2)}}</pre>
+        <table v-else-if="previewTab==='files'"><thead><tr><th>文件</th><th>大小</th></tr></thead><tbody><tr v-for="f in selected.files"><td class="wrap">{{f.path}}</td><td>{{bytes(f.size)}}</td></tr></tbody></table>
+        <dl v-else class="record-info"><dt>完整 ID</dt><dd>{{selected.episode_id}}</dd><dt>创建时间</dt><dd>{{selected.created_at || '—'}}</dd><dt>文件数</dt><dd>{{selected.files.length}}</dd><dt>来源</dt><dd>{{selected.provenance || selected.robot_model || 'H1 观测采集'}}</dd></dl>
+      </template>
+      <template v-if="popup==='log' && logJob">
+        <div class="section-title"><span class="pill">{{logJob.kind}} · {{logJob.state}}</span><span role="status">{{streamStatus}}</span><button class="secondary" @click="reloadLog">重新连接</button><button class="secondary" :disabled="!log" @click="downloadLog">下载日志</button><button class="secondary" :disabled="!terminal(logJob)" @click="askJobCleanup(logJob,'log')">清空日志</button><button class="danger-outline" :disabled="!terminal(logJob)" @click="askJobCleanup(logJob,'record')">{{logJob.kind==='training'?'删除训练':'删除记录'}}</button></div>
+        <div class="training-status"><strong v-if="totalSteps">{{latestStep}} / {{totalSteps}} 步</strong><strong v-else>{{logJob.state}}</strong><span>{{!terminal(logJob)&&!latestStep?'正在准备环境、加载数据或模型，日志到达后立即显示':terminal(logJob)?'后台任务已结束':'训练进行中'}}<template v-if="lastLogAt"> · 最新日志 {{lastLogAt}}</template></span></div>
+        <progress v-if="totalSteps && latestStep" :value="stepProgress" max="100" aria-label="训练步数进度"></progress><progress v-else-if="!terminal(logJob)" aria-label="正在准备任务"></progress>
+        <label class="inline-check"><input v-model="followLog" type="checkbox" @change="updateLog('')">自动滚动到最新日志</label><p class="muted small">实时增量接收 · 窗口保留最后 50,000 字符 · 关闭窗口不停止任务</p>
+        <table v-if="metrics.length"><thead><tr><th>Step</th><th>Loss</th><th>运行设备</th><th>显存峰值</th><th>进程内存峰值</th></tr></thead><tbody><tr v-for="v in metrics.slice(-5)"><td>{{v.step}}</td><td>{{typeof v.loss==='number'?v.loss.toFixed(6):'—'}}</td><td>{{v.device==='cuda'?'GPU':v.device==='cpu'?'CPU':'—'}}</td><td>{{bytes(v.gpu_peak_bytes)}}</td><td>{{bytes(v.process_peak_rss_bytes)}}</td></tr></tbody></table><pre ref="logOutput" class="log-output" aria-label="实时任务日志">{{log || (popupLoading?'正在读取日志…':'等待 worker 输出…')}}</pre>
+      </template>
+      <template v-if="popup==='result' && logJob"><p class="note">以下是离线推理结果，不会自动下发真实机器人。</p><pre>{{JSON.stringify(logJob.result,null,2)}}</pre></template>
+      <template v-if="popup==='delete' && deletion">
+        <h3>{{deletion.task}}</h3><p>{{deletion.files}} 个文件 · {{bytes(deletion.bytes)}}</p><div v-if="deletion.blockers.length" class="note"><strong>此数据暂不能删除</strong><p v-for="b in deletion.blockers">{{b.reason}} · {{short(b.id)}}</p></div>
+        <label class="inline-check"><input type="checkbox" v-model="directDelete">完全删除，不放入回收站</label>
+        <p v-if="directDelete" class="banner error">确认后立即永久删除当前设备的数据并释放空间，无法恢复。</p><p v-else>将此设备上的记录移入回收站，之后可恢复。回收站仍占用磁盘空间。</p><p class="muted small">其他设备的副本、训练产物和任务日志保留。</p>
+      </template>
+      <template v-if="popup==='job-delete' && logJob"><h3>{{logJob.kind}} / {{short(logJob.id)}}</h3><p v-if="cleanupMode==='record'" class="banner error">确认删除此任务的记录、日志和工作目录（包含 checkpoint）？此操作不可恢复。原始数据集和已保存到“模型”页面的模型包保留。</p><p v-else>删除此任务的日志文本和日志指标，任务记录、checkpoint、数据集和模型保留。</p><p class="note">仅支持已结束任务。需要保留的日志请先下载。</p></template>
+      <template v-if="popup==='trash'">
+        <p class="note">仅管理 {{popupDevice}} 的回收数据。恢复后可再次回看和使用；永久删除不可恢复。回收站占用 {{bytes(trash.reduce((n,d)=>n+d.bytes,0))}}。</p>
+        <article v-for="d in trash" :key="d.episode_id" class="trash-row"><div><strong>{{d.task}}</strong><small class="wrap">{{d.episode_id}} · {{bytes(d.bytes)}} · {{d.deleted_at}}</small></div><button class="secondary" :disabled="popupBusy||d.state==='PURGING'" @click="mutateDataset('restore',d)">恢复</button><button class="danger-outline" :disabled="popupBusy" @click="askPurge(d)">永久删除</button></article><p v-if="!trash.length && !popupLoading" class="empty">回收站为空。</p>
+      </template>
+      <template v-if="popup==='purge' && deletion"><h3>{{deletion.task}}</h3><p>将永久删除 {{popupDevice}} 上的 {{deletion.files}} 个文件，约 {{bytes(deletion.bytes)}}。此操作不可恢复，其他设备的副本保留。</p><p class="wrap"><strong>{{deletion.episode_id}}</strong></p><label>输入上方完整数据 ID 确认<input v-model="purgeId" placeholder="完整数据 ID" autocomplete="off"></label></template>
+      <template #footer><button class="secondary" :disabled="popupBusy" @click="closePopup">{{['delete','purge','job-delete'].includes(popup)?'取消':'关闭'}}</button><button v-if="popup==='delete'" class="danger" :disabled="popupBusy || popupLoading || !deletion || deletion.blockers.length>0" @click="mutateDataset(directDelete?'delete-permanently':'trash',deletion!)">{{popupBusy?'处理中…':directDelete?'确认完全删除':'确认移入回收站'}}</button><button v-if="popup==='job-delete'" class="danger" :disabled="popupBusy || !logJob || !terminal(logJob)" @click="cleanJob">{{popupBusy?'清理中…':cleanupMode==='record'?(logJob?.kind==='training'?'确认删除训练':'确认删除记录'):'确认清空日志'}}</button><button v-if="popup==='purge'" class="danger" :disabled="popupBusy || !deletion || purgeId!==deletion.episode_id" @click="mutateDataset('purge',deletion!)">{{popupBusy?'删除中…':'确认永久删除'}}</button></template>
+    </Modal>
+  </div>
+</template>
