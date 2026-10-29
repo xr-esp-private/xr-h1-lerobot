@@ -1,6 +1,6 @@
 .venv*/
 var/
-vendor/
+vendor/lerobot/
 frontend/node_modules/
 __pycache__/
 .pytest_cache/

@@ -1,0 +1,11 @@
+{
+  "repository": "xr-h1-ros2",
+  "commit": "7d470c9f159ef7bfea11d9cf41273daa5df944de",
+  "files": {
+    "include/xr_arm_core/damiao_protocol.hpp": "57e5b9cac599218ee99291be735ae7f92ba1e42fb1baa86b499780ebd1b27945",
+    "src/damiao_protocol.cpp": "5e9a0661b3829f0375357ab4741727fdb8f335a3ea571a7060ffbd0576dd1aba",
+    "include/xr_arm_core/joint_calibration.hpp": "ce930c9614d5819cc3d1ecdd31d04ad0a868058fbc7eb672fcaa1726b3db2742",
+    "src/joint_calibration.cpp": "2863c54bd99692189dbeff16b46381b75b659e9f116d1fba8f108e310a035de5"
+  },
+  "note": "Pinned ROS-independent core; bridge exposes decode/calibration/query/disable only. Update snapshot and hashes together."
+}

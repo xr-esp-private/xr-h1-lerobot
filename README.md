@@ -1,6 +1,6 @@
 # XR H1 具身智能
 
-当前状态（2026-10-15）：双臂实时跟随修复已上线，软件闭环通过，最新实物手感仍待现场验收。最新依据为 [实时修复记录](docs/rt-follow-fix.md) 与 [交接](docs/handoff.md)；早期验收记录不能当作当前设备状态。
+当前状态（2026-10-29）：双臂实时跟随修复已上线，软件闭环通过，最新实物手感仍待现场验收。示教臂受力保持不再阻断连接或开启跟随；采集起点现在可绑定升降与头部环境，并在启用已保存起点时先恢复环境。上述两项已完成实机验证；其他完整跟随流程仍按 [交接](docs/handoff.md) 跟进。最新依据为 [实时修复记录](docs/rt-follow-fix.md) 与 [交接](docs/handoff.md)；早期验收记录不能当作当前设备状态。
 
 独立的 H1 采集、双臂示教与 PC 训练平台。FastAPI + Vue 3，数据/任务持久化，设备配对，分块校验与续传。已新增 PC 双 USB-CAN 卸力拖拽示教接口（实机反馈待验收）；已接入 SmolVLA 权重微调、实时视觉/状态/文字推理和统一连续角度执行接口，软件闭环已验，真实策略运动尚未验收。
 
@@ -8,9 +8,9 @@
 
 | 设备 | 地址 | 角色 | 项目目录 |
 | --- | --- | --- | --- |
-| 客户 Ubuntu 笔记本 | http://192.168.3.49:8092 | trainer · CPU | `/home/wlab/xr-h1-lerobot` |
+| 客户 Ubuntu 笔记本 | http://192.168.3.12:8092 | trainer · CPU | `/home/wlab/xr-h1-lerobot` |
 | 当前 Windows PC | http://localhost:8092 | trainer | WSL `/home/ceoifung/work/xr-h1-project/workspace/xr-h1-lerobot` |
-| H1 | http://192.168.3.53:8092 | collector | `/home/wlab/xr-h1-lerobot` |
+| H1 | http://192.168.3.13:8092 | collector | `/home/wlab/xr-h1-lerobot` |
 
 打开地址即可进入工作台，无需密码登录，也无需安装浏览器证书。网页/API 使用 HTTP 8092；后台设备通信使用独立 HTTPS 8094，并保留配对令牌与证书校验。
 
@@ -29,11 +29,13 @@
 
 PC 网页新增“示教”：左右 USB-CAN 独立绑定、失能反馈、同 H1 逻辑独立标定、映射预览、后台片段记录与弹窗回看。单独录制PC示教角度时为observation-only。新增“双臂跟随与策略执行”后台任务，默认假驱动演练，示教/策略共用Driver1流式角度接口。接线/挂载/标定见 [示教使用说明](docs/leader-arm-guide.md)，范围与硬件待验收项见 [开发计划](docs/leader-arm-plan.md)。
 
+手柄采集连接及开启跟随时，示教臂处于正常受力保持状态不再作为阻断条件；回零中、保持故障、已有跟随或录制等真实冲突仍会阻止操作。保存的采集起点可记录升降高度和头部角度；开始新轮次时按升降、头部顺序尝试恢复，再校验起点并恢复机械臂轨迹。头部/升降作为固定采集环境，不作为训练动作数据。上述连接、跟随与环境恢复已完成实机验证。
+
 无示教臂时可先用 **示教 → 无示教臂联调**：本机合成14轴目标测试会话、去重、停止和断流；不驱动机器人，不产生训练数据。H1在线后可选择配对通道联调，见 [模拟跟随说明](docs/follow-simulation.md)。
 
 ## 环境与 CUDA
 
-- LeRobot 固定案例提交 `5e0d14b4244264187964f39540823d46d4014f72`，版本 0.5.2。
+- LeRobot 固定案例提交 `5e0d14b4244264187964f39540823d46d4014f72`，版本 0.5.2；`vendor/lerobot` 由安装流程按 `config/source.json` 获取，不提交上游源码目录。示教适配器所需的 `vendor/xr_arm_reference` 固定核心快照及哈希清单则需要随项目提交。
 - 平台 `.venv-agent` 不导入 Torch；ML 使用独立 `.venv-lerobot`。
 - PC：Python 3.12、torch 2.8.0+cu128、torchvision 0.23.0、torchcodec 0.7.0，RTX 4060 Laptop。已完成 CUDA ACT 训练、按 episode 分开的样例评估和 checkpoint 重载。
 - H1：Python 3.12、torch 2.8.0+cpu，PyAV；显式安装 dataset 依赖，避开 ARM64 torchcodec 对新版 torch 的要求。

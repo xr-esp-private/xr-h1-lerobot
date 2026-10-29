@@ -5,10 +5,10 @@
 | 入库内容 | 每台设备重新生成或单独保存 |
 | --- | --- |
 | src、tools、frontend 源码与 package-lock.json | `.venv-agent`、`.venv-lerobot` |
-| config 角色模板、依赖锁、源码提交、VLM 文件哈希 | config/local.json 与生成的 systemd 单元 |
+| config 角色模板、依赖锁、源码提交、VLM 文件哈希；`vendor/xr_arm_reference` 固定核心快照及哈希清单 | config/local.json 与生成的 systemd 单元 |
 | docs、tests、pyproject.toml | var 内身份/证书/配对、数据、权重、日志 |
 
-`vendor/lerobot` 不入库；安装脚本从 `config/source.json` 获取固定提交，版本不一致即停止。内网案例仓库不可达时，使用 `--source-url <可达镜像URL>`，镜像必须包含同一个提交。官方 SmolVLA 权重另行下载并校验 SHA256。换板需重新配对，不能复制原设备的 var/identity。
+`vendor/lerobot` 是上游依赖检出目录，不入库；安装脚本从 `config/source.json` 获取固定提交，版本不一致即停止。它与被示教适配器直接编译使用的 `vendor/xr_arm_reference` 不同：后者的固定 ROS 无关核心文件和 `source.json` 哈希清单需要随项目入库，否则干净克隆无法构建示教 native adapter。内网案例仓库不可达时，使用 `--source-url <可达镜像URL>`，镜像必须包含同一个提交。官方 SmolVLA 权重另行下载并校验 SHA256。换板需重新配对，不能复制原设备的 var/identity。
 
 ## 新板或另一台训练 PC 首次安装
 
