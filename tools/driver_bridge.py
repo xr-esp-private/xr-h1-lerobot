@@ -17,7 +17,7 @@ class Backend:
         self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
 
     def call(self, method, signature=None, values=()):
-        if method not in ("GetState", "MoveJoints", "Halt", "Stop", "BeginJointStream", "BeginDynamicJointStream", "UpdateJointStream", "UpdateJointStreamWithVelocity", "UpdateJointStreamWithVelocityAndGripper", "FinishJointStream"):
+        if method not in ("GetState", "MoveJoints", "Halt", "Stop", "ExecuteTrajectory", "BeginJointStream", "BeginDynamicJointStream", "UpdateJointStream", "UpdateJointStreamWithVelocity", "UpdateJointStreamWithVelocityAndGripper", "FinishJointStream"):
             raise ValueError("不支持的 Driver1 方法")
         result = self.bus.call_sync("com.xiaorgeek.XrArm.Driver1", "/com/xiaorgeek/XrArm/Driver1",
             "com.xiaorgeek.XrArm.Driver1", method, self.GLib.Variant(signature, values) if signature else None,
@@ -132,6 +132,42 @@ def _stream_operation(backend, request):
                 raise ValueError('回零未到位(最大偏差%.3frad),请检查负载后重试'%error)
             _time.sleep(.2)
         raise ValueError('回零超时未完成')
+    if op=='move_trajectory':
+        # 2026-10-29 用户要求:整机沿已录安全轨迹返回安全位——不直线插补(会扫
+        # 桌)。ExecuteTrajectory按时间戳走途经点(含走廊监督),velocities为
+        # 零前馈;完成轮询双臂命令结束并校验到末点。
+        sides=request.get('sides') or {}
+        if set(sides)!= {'left','right'}:raise ValueError('需要双侧轨迹数据')
+        velocity=finite(request.get('velocity',.10))
+        if not .01745329252<=velocity<=.1745329252:raise ValueError('轨迹速度参数错误')
+        results=[];longest=0.
+        for side in ('left','right'):
+            wp=sides[side]
+            times=[finite(t) for t in wp.get('times',[])]
+            positions=[[finite(v) for v in row] for row in wp.get('positions',[])]
+            if len(times)<2 or len(positions)!=len(times) or any(len(r)!=7 for r in positions):
+                raise ValueError(side+'：轨迹需要≥2个途经点且每点7关节')
+            flat=[v for row in positions for v in row];feed=[0.]*len(flat)
+            timeout=int(min(58000,max(3000,(times[-1]+10.)*1000)))  # 驱动上限60s,留余量
+            # 2026-10-29 修正:'@ad'是C侧g_variant_get的写法;PyGObject构造需
+            # 用普通类型串ad并直接传list(线上签名=ssadadadbu)。
+            reply=backend.call('ExecuteTrajectory','(ssadadadbu)',
+                (request['id']+'-'+side,side,times,flat,feed,True,timeout))
+            if not reply or reply[0] is not True:
+                raise ValueError('Driver1拒绝轨迹 '+side+': '+str(reply[2] if len(reply)>2 else reply))
+            results.append({'side':side,'accepted':True,'code':reply[1]})
+            longest=max(longest,times[-1])
+        import time as _time
+        deadline=_time.monotonic()+longest+20.
+        while _time.monotonic()<deadline:
+            state=json.loads(backend.call('GetState')[0])
+            if all(not state.get('active_commands',{}).get(s) for s in ('left','right')):
+                off=max(abs(j.get('joint_position_rad',1.)-sides[j['side']]['positions'][-1][j['index']-1])
+                        for j in state.get('joints',[]) if j['index']<=7)
+                if off<.08:return {'accepted':True,'sides':results,'max_offset_rad':off}
+                raise ValueError('沿轨迹返回未到位(最大偏差%.3frad),请检查负载后重试'%off)
+            _time.sleep(.2)
+        raise ValueError('沿轨迹返回超时未完成')
     sid=request['id']
     from xr_lerobot.artifacts import safe_id
     safe_id(sid)

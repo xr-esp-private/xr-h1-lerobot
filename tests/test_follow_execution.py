@@ -514,3 +514,40 @@ def test_robot_return_deadline_stops_in_place_without_killing_session(tmp_path):
     assert ack['seq']==2 and e.get(sid,'peer')['state']=='ACTIVE'      # 会话未死
     assert 'capture_return' not in e.get(sid,'peer')                    # 返回已就地停止
     e.close()
+
+
+def test_body_restore_lift_skip_head_restore(tmp_path,monkeypatch):
+    # 2026-10-29 用户要求:启用已存起点自动恢复初始环境(先升降后头部)。
+    # 升降404(能力不支持)按skipped放行;头部移动后轮询到位。
+    import xr_lerobot.follow_execution_api as fea
+    collector=platform(tmp_path/'collector')
+    class Reply:
+        def __init__(self,status_code,json_data):self.status_code=status_code;self._j=json_data;self.text=str(json_data)
+        def json(self):return self._j
+    class Client:
+        head_calls=[]
+        def __init__(self,**k):pass
+        def __enter__(self):return self
+        def __exit__(self,*a):return False
+        def get(self,path):
+            if path=='/api/lift/status':return Reply(200,{'position_m':1.20,'fresh':True,'received':True,'busy':False,'session':{'status':'idle','message':''}})
+            if path=='/api/body/head/status':
+                Client.head_calls.append(path)
+                n=len(Client.head_calls)
+                return Reply(200,{'pitch_deg':20. if n<2 else 10.,'yaw_deg':-9. if n<2 else -5.,'fresh':True,'commands_enabled':True})
+            raise AssertionError(path)
+        def post(self,path,json=None,headers=None):
+            if path=='/api/lift/move':return Reply(404,{'code':'unsupported_product'})
+            if path=='/api/body/head/move':
+                assert headers=={'X-XR-Body-Intent':'head-motion'} and json['mode']=='absolute' and json['confirm'] is True
+                return Reply(200,{'ok':True})
+            raise AssertionError(path)
+    monkeypatch.setattr(fea.httpx,'Client',Client)
+    c=TestClient(create_app(collector,False),base_url='http://testserver:8092')
+    assert c.post('/api/v1/body-restore',json={'confirm':False}).status_code==409
+    r=c.post('/api/v1/body-restore',json={'confirm':True,'lift':{'position_m':1.2},'head':{'pitch_deg':10.,'yaw_deg':-5.}})
+    assert r.status_code==200
+    body=r.json()
+    assert body['lift']=={'skipped':True,'message':'整机不支持升降控制'}
+    assert body['head']['pitch_deg']==10. and body['head']['yaw_deg']==-5.
+    collector.follow_execution.close()

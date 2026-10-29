@@ -55,9 +55,8 @@ def record(p,leader,target,state,*,following_job=None):
         for side in ('left','right'):
             joints=[rows[f'{side}_joint_{i}'] for i in range(1,7)]
             if any(j.get('status')!=(1 if following_job else 0) or not j.get('raw_valid') or not 0<=j.get('feedback_age_s',1)<=.2
-                   or isinstance(j.get('velocity_rad_s'),bool) or not isinstance(j.get('velocity_rad_s'),(int,float))
-                   or not math.isfinite(j['velocity_rad_s']) or abs(j['velocity_rad_s'])>.05 for j in joints):
-                raise ValueError(side+'：请托住并摆稳示教臂，确认控制状态及新鲜反馈后记录')
+                   for j in joints):  # 2026-10-29 用户要求:不再检测摆稳/速度,受力保持即保存
+                raise ValueError(side+'：示教控制状态或反馈异常，请稍候重按记录键')
             raw[side]=[j['raw_rad'] for j in joints]
             if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>12.5 for v in raw[side]):raise ValueError('示教编码器姿态无效')
         held=held_names(leader.mapping)
@@ -75,8 +74,16 @@ def record(p,leader,target,state,*,following_job=None):
             'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract']}
         if isinstance(lift,(int,float)) and math.isfinite(lift):
             pose['lift_position_m']=float(lift)  # 升降高度影响抓取几何，随起点一起绑定
+        # 2026-10-29 用户要求:头部角度是采集初始环境(固定环境,不入训练数据),
+        # 随起点一起记录,启用时由body-restore自动恢复。
+        pitch=state.get('head_pitch_deg');yaw=state.get('head_yaw_deg')
+        if isinstance(pitch,(int,float)) and isinstance(yaw,(int,float)):
+            pose['head']={'pitch_deg':float(pitch),'yaw_deg':float(yaw)}
         p.db.put('leader','capture-start-pose',pose)
         return pose
+
+
+HEAD_TOLERANCE_DEG = 3.0  # 头部俯仰/偏航与起点不一致的判定阈值（度）
 
 
 def validate(pose,leader,target,robot=None):
@@ -93,4 +100,10 @@ def validate(pose,leader,target,robot=None):
         recorded=pose.get('lift_position_m');current=robot.get('lift_position_m')
         if recorded is not None and current is not None and abs(current-recorded)>LIFT_TOLERANCE_M:
             raise ValueError(f'升降高度与起点不一致（当前{current:.3f}m，起点{recorded:.3f}m），请先把升降调回起点高度')
+        recorded_head=pose.get('head')
+        if isinstance(recorded_head,dict):
+            for k,label in (('pitch_deg','俯仰'),('yaw_deg','偏航')):
+                want=recorded_head.get(k);have=robot.get('head_'+k)
+                if isinstance(want,(int,float)) and isinstance(have,(int,float)) and abs(have-want)>HEAD_TOLERANCE_DEG:
+                    raise ValueError(f'头部{label}与起点不一致（当前{have:.1f}°，起点{want:.1f}°），请先恢复头部角度')
     return pose

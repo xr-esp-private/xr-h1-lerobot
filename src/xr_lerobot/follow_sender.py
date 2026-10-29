@@ -159,7 +159,15 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 if spec.get('handheld_capture'):
                     capture=getattr(p,'handheld_capture',None)
                     if not capture or capture.job_id!=jid or leader.following or leader.home.active or leader.capture_hold.public()['state']!='HELD':raise ValueError('手柄采集保持状态未确认')
-                else:leader.busy()
+                else:
+                    # 2026-10-29 用户要求:受力保持不得拦截连接真机/开启跟随——
+                    # 采集轮本身就是"受力保持+跟随"的组合。仅拦截真异常:回零
+                    # 执行中、保持故障、已在跟随/录制。
+                    if getattr(leader,'home',None) and leader.home.active:raise ValueError("示教回零中，请先停止并确认卸力")
+                    hold=getattr(leader,'capture_hold',None)
+                    if hold is not None and getattr(hold,'error',None):raise ValueError('示教保持故障，请先结束本轮卸力后重试：'+hold.error)
+                    if getattr(leader,'following',None):raise ValueError("跟随中请先停止，再修改设备/标定/映射")
+                    if getattr(leader,'recording',None):raise ValueError("录制中请先保存或废弃片段，再修改设备/标定/映射")
                 leader.following=jid
                 state=leader.state();mapped=preview(state,leader.mapping)
             body.update(leader_profile_version=mapped['leader_profile_version'],mapping_version=mapped['mapping_version'],held_joint_names=mapped['held_joint_names'])

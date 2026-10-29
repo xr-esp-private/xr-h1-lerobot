@@ -211,7 +211,7 @@ class Leader:
                 if not self.arms.get(side,{}).get('connected'):reason='串口未连接'
                 elif any(j['feedback_age_s'] is None for j in bad):reason='未收到完整反馈，请检查该侧供电/CAN/USB连接'
                 elif any(j['feedback_age_s']>.2 for j in bad):reason='反馈陈旧，最久%.1f秒未更新'%max(j['feedback_age_s'] for j in bad)
-                elif self.capture_hold.owns(side):reason='受力保持中（本轮采集正常状态，结束本轮后卸力）'
+                elif self.capture_hold.owns(side):reason='受力保持异常（'+(str(self.capture_hold.error)[:60] if self.capture_hold.error else '反馈无效')+'），请结束本轮卸力后重试'
                 elif self.home.active:reason='回零/保持执行中（正常状态）'
                 elif all(j.get('feedback_fresh') for j in bad):reason='电机使能中（反馈正常）：开始采集时会自动失能'
                 else:reason='电机未卸力或状态异常'

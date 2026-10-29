@@ -60,12 +60,16 @@ def test_pose_record_allows_stationary_frame_skew(pose_context):
     with pytest.raises(ValueError,match='未就绪'):capture_pose.record(p,l,'robot',robot)
 
 
-def test_pose_record_rejects_stale_moving_and_out_of_limits(pose_context):
+def test_pose_record_rejects_stale_and_out_of_limits(pose_context):
+    # 2026-10-29 用户要求:不再检测摆稳/速度(受力保持即保存),仅拒陈旧/状态/NaN。
     p,l,robot,_=pose_context;original=l.state
-    for change in ({'feedback_age_s':.3},{'status':1},{'velocity_rad_s':.2},{'velocity_rad_s':float('nan')},{'raw_rad':float('nan')}):
+    for change in ({'feedback_age_s':.3},{'status':1},{'raw_rad':float('nan')}):
         sample=original();sample['joints'][0].update(change);l.state=lambda:sample
         with pytest.raises(ValueError):capture_pose.record(p,l,'robot',robot)
         assert p.db.get('leader','capture-start-pose') is None
+    sample=original();sample['joints'][0].update(velocity_rad_s=.2)  # 移动中也可保存
+    l.state=lambda:sample;pose=capture_pose.record(p,l,'robot',robot)
+    assert pose['raw_motor_rad']['left'][0]==sample['joints'][0]['raw_rad']
     sample=original();sample['position_rad'][0]=1.5;l.state=lambda:sample
     with pytest.raises(ValueError,match='限位'):capture_pose.record(p,l,'robot',robot)
 
@@ -244,3 +248,23 @@ def test_pose_records_and_validates_lift_height(pose_context):
     assert capture_pose.validate(pose,l,'robot',robot)==pose  # 当前不可读不拦截
     pose.pop('lift_position_m')
     assert capture_pose.validate(pose,l,'robot',robot)==pose  # 旧起点无高度不拦截
+
+
+def test_pose_records_and_validates_head_angles(pose_context):
+    # 2026-10-29 用户要求:头部角度是采集初始环境,随起点记录(固定环境,不入
+    # 训练数据),启用时自动恢复;轮次开始前核对一致(3°容差)。
+    p,l,robot,_=pose_context
+    robot['head_pitch_deg']=10.;robot['head_yaw_deg']=-5.
+    pose=capture_pose.record(p,l,'robot',robot)
+    assert pose['head']=={'pitch_deg':10.,'yaw_deg':-5.}
+    assert capture_pose.validate(pose,l,'robot',robot)==pose
+    robot['head_pitch_deg']=16.
+    with pytest.raises(ValueError,match='俯仰'):capture_pose.validate(pose,l,'robot',robot)
+    robot['head_pitch_deg']=11.;robot['head_yaw_deg']=-9.
+    with pytest.raises(ValueError,match='偏航'):capture_pose.validate(pose,l,'robot',robot)
+    robot['head_pitch_deg']=10.5;robot['head_yaw_deg']=-5.5
+    assert capture_pose.validate(pose,l,'robot',robot)==pose  # 3°容差内
+    del robot['head_pitch_deg'];del robot['head_yaw_deg']
+    assert capture_pose.validate(pose,l,'robot',robot)==pose  # 当前不可读不拦截
+    pose.pop('head')
+    assert capture_pose.validate(pose,l,'robot',robot)==pose  # 旧起点无头部不拦截

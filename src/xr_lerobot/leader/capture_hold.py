@@ -95,7 +95,7 @@ class CaptureHold:
                 a.update(phase='RETURNING',goal=goals[side],return_at=now,last_step=now,deadline=now+distance/math.radians(5)+45)
                 a.pop('settled',None)
 
-    def return_to_waypoints(self,paths,period=None):
+    def return_to_waypoints(self,paths,period=None,periods=None):
         """按演示轨迹回放途经点；paths={side:[[6],...]}。period=录制节拍时
         为"倒带播放"模式(2026-10-28 用户要求):按录制节奏从后往前播放,
         限速30°/s兜底;允许执行偏差,电机跟不上不暂停(2026-10-28 用户要求,
@@ -112,10 +112,11 @@ class CaptureHold:
                 for a,b in zip(chain,chain[1:]):
                     if max(abs(x-y) for x,y in zip(a,b))>math.pi:raise ValueError(side+'：距离轨迹超过180°，请先手动靠近')
                 total=sum(max(abs(x-y) for x,y in zip(a,b)) for a,b in zip(chain,chain[1:]))
+                pace=(periods or {}).get(side) or period  # 2026-10-29:双侧同步节拍
                 a=self.arms[side]
                 a.update(phase='RETURNING',path=goals,wp=0,goal=goals[0],
                     return_at=now,last_step=now,deadline=now+total/math.radians(5)+45,
-                    **({'period':period} if period else {}))
+                    **({'period':pace} if pace else {}))
                 a.pop('settled',None)
 
     def cancel_return(self,clear_error=False):
@@ -144,6 +145,19 @@ class CaptureHold:
             for side,a in self.arms.items():
                 a.update(phase='RELEASING',release_at=now,target=[self.leader.samples[f'{side}_joint_{i}']['raw_rad'] for i in range(1,7)])
 
+    def release_slow(self,side):
+        """卸力专用(2026-10-29 拆分):单侧慢速卸力——锚定当前实际位置、力矩
+        约2秒渐降后失能。与supported_release的区别:一次只放一侧且更慢,配合
+        "先沿轨迹回安全位再卸力"的受控卸力流程(左→右依次)。"""
+        if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
+        with self.leader.lock:
+            a=self.arms.get(side)
+            if not a:return
+            rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+            if all(isinstance(j.get('raw_rad'),(int,float)) and math.isfinite(j['raw_rad']) for j in rows):
+                a['target']=[j['raw_rad'] for j in rows]
+            a.update(phase='RELEASING',release_at=self.clock(),release_ramp=2.0)
+
     def tick(self, side):
         with self.leader.lock:
             a=self.arms.get(side)
@@ -154,9 +168,11 @@ class CaptureHold:
                 rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
                 for i,j in enumerate(rows,1): Homing.guard_sample(j,now,index=i)
                 # 2026-10-28 用户要求:回放(RETURNING)允许执行偏差——不暂停等执行、
-                # 也不触发漂移FAULT(此前臂稍跟不上就会半途FAULT或死等,卡死整个
-                # 采集流程)。受力保持(非回放)阶段的漂移保护保留。
-                if a['phase']!='RETURNING' and any(abs(j['raw_rad']-q)>.15 for j,q in zip(rows,a['target'])): raise ValueError('保持位置漂移超限，请托住示教臂')
+                # 也不触发漂移FAULT。2026-10-29 现场修正:卸力(RELEASING)阶段同样
+                # 豁免——力矩渐降手臂下坠是卸力的预期过程(操作者托住),此前下坠
+                # >0.15rad被判"保持位置漂移超限"FAULT,把卸力流程杀死并报
+                # "卸力确认超时"。纯受力保持阶段的漂移保护保留。
+                if a['phase'] not in ('RETURNING','RELEASING') and any(abs(j['raw_rad']-q)>.15 for j,q in zip(rows,a['target'])): raise ValueError('保持位置漂移超限，请托住示教臂')
                 if now<a.get('next',0): return
                 a['next']=now+.02
                 if a['phase']=='RETURNING':
@@ -185,7 +201,7 @@ class CaptureHold:
                     for i,q in enumerate(a['target'],1):
                         transport.home_command(i,a['token'],q,0.,0.); transport.home_command(i,a['token'])
                 releasing=a['phase']=='RELEASING'
-                ramp=max(0.,1-(now-a['release_at'])/.5) if releasing else min(1.,(now-a['began'])/.5)
+                ramp=max(0.,1-(now-a['release_at'])/(a.get('release_ramp') or .5)) if releasing else min(1.,(now-a['began'])/.5)
                 for i,q in enumerate(a['target'],1):
                     transport.home_command(i,a['token'],q,(40. if i<=4 else 12.)*ramp,(1. if i<=4 else .3)*ramp)
                 if releasing and ramp==0:
@@ -197,10 +213,20 @@ class CaptureHold:
                     elif now-a['disabled_at']>2: raise ValueError('未确认卸力，请保持支撑')
                 elif not releasing:
                     if now-a['began']>2 and not all(j['status']==1 for j in rows): raise ValueError('未确认保持使能')
-                    reached=a['phase']!='RETURNING' or all(abs(q-g)<1e-6 for q,g in zip(a['target'],a['goal']))
-                    if reached and ramp==1 and all(j['status']==1 and abs(j['raw_rad']-q)<.06 and abs(j['velocity_rad_s'])<.05 for j,q in zip(rows,a['target'])):
+                    # 2026-10-29 根因修复:整定只允许发生在最后一个途经点。轨迹
+                    # 录制末尾有自然静止段,反向回放从静止端起步时目标在首个途经
+                    # 点即满足"到位+静止0.3s",旧条件0.5s内误判回放完成——双臂
+                    # 零移动零报错,表现为"回安全位不动"。
+                    last_wp=a.get('path') is None or a['wp']>=len(a['path'])-1
+                    reached=a['phase']!='RETURNING' or (last_wp and all(abs(q-g)<1e-6 for q,g in zip(a['target'],a['goal'])))
+                    # 2026-10-29 现场修正:宽松整定——严格0.06/静止0.3s,或
+                    # 0.15内静止2s(弱臂稳态误差到不了0.06时不再卡到超时FAULT,
+                    # 全部按钮灰死等80s)。
+                    strict=all(j['status']==1 and abs(j['raw_rad']-q)<.06 and abs(j['velocity_rad_s'])<.05 for j,q in zip(rows,a['target']))
+                    loose=all(j['status']==1 and abs(j['raw_rad']-q)<.15 and abs(j['velocity_rad_s'])<.02 for j,q in zip(rows,a['target']))
+                    if reached and ramp==1 and (strict or loose):
                         a.setdefault('settled',now)
-                        if now-a['settled']>=.3: a['phase']='HELD'
+                        if now-a['settled']>=(.3 if strict else 2.): a['phase']='HELD'
                     else: a.pop('settled',None)
             except Exception as exc:
                 # Do not blindly disable a suspended arm on a hold fault.

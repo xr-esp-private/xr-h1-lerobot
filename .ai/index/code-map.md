@@ -107,7 +107,7 @@
 ## module: Vue网页与弹窗交互
 - capture-ui: frontend/src/HandheldCapturePanel.vue设置按键、试听、显式准备、本轮状态、手柄操作卡(状态提示+呼吸高亮)与轨迹测试按钮(仅示教臂/联动整机+方向)；CaptureCameraPreview.vue复用配对JPEG代理显示三路画面并在隐藏时暂停。
 - grip-ui: frontend/src/GripDiagram.vue手柄示意(梅花五键+J7拨轮,bit由标定bitOf解析,按下点亮/呼吸高亮)；HandheldButtonCalibration.vue按键方向标定向导(打开即标定,入口在LeaderSetupWizard"首次对接与完整标定"卡)。
-- traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test}；action traj_forward(HOLDING→GOING_SAFE)；轨迹镜像=leader标定逻辑角换算(_mirror_path),回放=capture_hold.return_to_waypoints(period=录制节拍,线性插值,允许执行偏差不暂停,漂移FAULT仅非回放阶段)。
+- traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test}；action traj_forward(HOLDING→GOING_SAFE)；轨迹镜像=leader标定逻辑角换算(_mirror_path),回放=capture_hold.return_to_waypoints(period=录制节拍,线性插值,允许执行偏差不暂停,漂移FAULT仅非回放阶段)。语义(10-28定稿):录制开始处=安全位、保存到达处=起点位置;去起点=原序、回安全位=倒序;仅示教臂测试支持保持态换向连测。
 - entry: `frontend/src/main.ts`；`frontend/src/App.vue`；`frontend/src/platform-api.ts`
 - responsibility: SPA入口、/api/v1调用、幂等键、任务弹窗与各功能页面
 - data: 角色/设备/数据集/任务/模型状态、SSE日志、示教/跟随指标

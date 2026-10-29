@@ -15,10 +15,11 @@ from .action_adapter import JOINT_NAMES
 from . import capture_pose
 
 TERMINAL=('FAILED','CANCELLED','INTERRUPTED','SUCCEEDED')
-# 2026-10-27 v3：单条示教统一手势 + 安全位↔起点位置轨迹（防撞桌）。
-# 2026-10-28 用户语义(最终)：轨迹录制开始的姿势=安全位(=调姿保存的姿态)，
-# 录制拖动到达并保存的位置=起点位置(作业起点)。只录这一段：
-# 去起点位置=原序回放、回安全位=倒序回放，无第二段录制。
+# 2026-10-29 流程定稿(用户)：跟随调姿自动回0点(HOME)后，按切换键卸力从HOME
+# 拖到作业姿态——此过程自动录成轨迹(第一帧=HOME,最后一帧=作业姿态)，长按
+# 保存=同时保存作业姿态与轨迹，无独立"轨迹引导"步骤。
+# 术语：作业姿态=保存时位置=轨迹末帧(开录起点)；HOME=0点=轨迹首帧(回位/卸力处)。
+# 去作业姿态=原序回放；回HOME=倒序回放。
 TRAJ_HZ=5.;TRAJ_MAX_S=60.;TRAJ_MAX_POINTS=300
 # 镜像不再用固定符号表(2026-10-28 现场推导):两侧标定的零位+方向已给出
 # 跨侧换算,依赖"对称姿态=两侧逻辑角相等"约定(J1 外展实测确认)。
@@ -50,6 +51,7 @@ class HandheldCapture:
         self.park_id=None
         self.start_pose=p.db.get('leader','capture-start-pose');self.round_pose=None;self.setting_pose=False
         self.worker_busy=False;self.cleanup_thread=None;self.trajectory_test_error=None
+        self.unpower_busy=False;self.unpower_error=None
         self._traj=None;self._traj_thread=None;self._replay=False
         self._dual={'since':None,'latched':False}
         self.button_calibration=None
@@ -78,7 +80,7 @@ class HandheldCapture:
         """单条示教：切换一侧卸力/保持，并把该侧锚定到当前姿态。"""
         if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
         with self.lock:
-            if not self.enabled or self.state not in ('ADJUSTING','TRAJ_GUIDE','HOLDING','RECORDING'):raise ValueError('当前状态不支持切换（'+str(self.state)+'）')
+            if not self.enabled or self.state not in ('ADJUSTING','HOLDING','RECORDING'):raise ValueError('当前状态不支持切换（'+str(self.state)+'）')
         hold=self.leader.capture_hold;releasing=hold.owns(side)
         if releasing and self.channel().get('holding'):
             self.control('resume')  # 整机解除整体保持后由逐侧拼装接管
@@ -96,9 +98,6 @@ class HandheldCapture:
         return self.status()
 
     def save_key_press(self):
-        """2026-10-28 简化方案：保存键在轨迹引导=完成轨迹（未录样本=跳过），
-        其余状态保持原语义（调姿中保存起点）。"""
-        if self.state=='TRAJ_GUIDE':return self.finish_trajectory()
         return self.save_pose({})
 
     def dual_action(self):
@@ -106,8 +105,6 @@ class HandheldCapture:
         with self.lock:state=self.state
         if state=='ADJUSTING' and self.setting_pose:
             self.save_pose({})
-        elif state=='TRAJ_GUIDE':
-            raise ValueError('轨迹引导中请长按保存键完成轨迹（直接长按保存=跳过）')
         elif state=='HOLDING':
             self.command('start')
         elif state=='RECORDING':
@@ -124,12 +121,13 @@ class HandheldCapture:
         holding=self.leader.capture_hold.public()
         with self.lock:return {'enabled':self.enabled,'state':self.state,'error':self.error,'config':self.config,
             'job_id':self.job_id,'session_id':self.sid,'segment':self.last_segment,'saved_segments':self.count,
-            'trajectory':({'recording':self.state=='TRAJ_GUIDE',
+            'trajectory':({'recording':self.state=='ADJUSTING',
                 'points':{k:len(self._traj[k]) for k in ('left','right')} if self._traj else {'left':0,'right':0},
                 'duration_s':round(time.monotonic()-self._traj['started'],1) if self._traj else 0.}
                 if self.config.get('single_side') else None),
             'holding':holding,'voice':self.voice.status(),'start_pose':self.start_pose,'setting_pose':self.setting_pose,
             'trajectory_test':{'error':self.trajectory_test_error},
+            'unpower':{'busy':self.unpower_busy,'error':self.unpower_error},
             'button_calibration':self.button_calibration}
 
     def start_threads(self):
@@ -137,7 +135,8 @@ class HandheldCapture:
             t=threading.Thread(target=fn,daemon=True,name=name);self.threads.append(t);t.start()
 
     def configure(self,body:dict):
-        if self.enabled or self.leader.capture_hold.active or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改配置')
+        # 2026-10-29 用户要求:受力保持(如仅示教臂测试后)不得拦截配置/启用
+        if self.enabled or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改配置')
         task=body.get('task');cameras=body.get('cameras');target=body.get('target_device_id')
         if not isinstance(task,str) or not 1<=len(task)<=500:raise ValueError('请填写采集名称')
         if not isinstance(cameras,list) or not 1<=len(cameras)<=3 or len(set(cameras))!=len(cameras) or any(c not in ('left','right','head') for c in cameras):raise ValueError('相机配置错误')
@@ -189,7 +188,7 @@ class HandheldCapture:
 
     def configure_buttons(self,body:dict):
         """独立按键映射配置：一次配好全部功能键，采集流程直接绑定使用。"""
-        if self.enabled or self.leader.capture_hold.active or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改按键')
+        if self.enabled or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改按键')
         for name in ('start','stop','save'):
             b=body.get(name)
             if not isinstance(b,dict) or b.get('side') not in ('left','right') or type(b.get('bit')) is not int:
@@ -209,8 +208,17 @@ class HandheldCapture:
             if not self.config:raise ValueError('请先设置任务和按键')
             if type(body.get('setup_pose',False)) is not bool:raise ValueError('调姿模式参数错误')
             setting_pose=body.get('setup_pose',False)
+            # 2026-10-29:联动测试按钮可带方向——forward=去作业姿态(直接原序前往,
+            # 不先回HOME);默认None=常规轮次(自动回HOME待命)。
+            self.test_direction='forward' if body.get('direction')=='forward' else None
             pose=None if setting_pose else copy.deepcopy(capture_pose.validate(self.start_pose,self.leader,self.config['target_device_id']))
-            self.leader.busy()
+            # 2026-10-29 用户要求:受力保持不拦截启用(prepare的hold()幂等收编既有
+            # 保持);仅拦真异常。回零执行中/保持故障/跟随/录制中仍拒绝。
+            if getattr(self.leader,'home',None) and self.leader.home.active:raise ValueError("示教回零中，请先停止并确认卸力")
+            _hold=getattr(self.leader,'capture_hold',None)
+            if _hold is not None and getattr(_hold,'error',None):raise ValueError('示教保持故障，请先结束本轮卸力后重试：'+_hold.error)
+            if getattr(self.leader,'following',None):raise ValueError("跟随中请先停止，再开始本轮")
+            if getattr(self.leader,'recording',None):raise ValueError("录制中请先保存或废弃片段")
             if not self.voice.status()['available']:raise ValueError('语音提醒未就绪，请先试听')
             self.token=uuid.uuid4().hex;self.buttons=ButtonEdges();self.error=None;self.job_id=None;self.sid=None;self.last_segment=None;self.count=0
             self._sides_held={'left':True,'right':True};self._side_parked={'left':None,'right':None}
@@ -219,11 +227,6 @@ class HandheldCapture:
         return self.status()
 
     def command(self,action):
-        if action in ('traj_skip','traj_finish'):
-            with self.lock:ok=self.enabled and self.state=='TRAJ_GUIDE'
-            if not ok:raise ValueError('当前状态不接受该操作，请稍候或检查故障')
-            self.finish_trajectory(skipped=action=='traj_skip')
-            return self.status()
         if action=='traj_forward':
             with self.lock:ok=self.enabled and self.state=='HOLDING'
             if not ok:raise ValueError('当前状态不接受该操作（需在起点保持状态）')
@@ -260,6 +263,31 @@ class HandheldCapture:
         if pub.get('error'):raise ValueError(pub['error'])
         return pub['state']=='HELD'
 
+    def _replay_paths(self,traj,target):
+        """2026-10-29 流程定稿(用户):轨迹在调姿期间录制——第一帧=HOME(0点/
+        拖拽起点),最后一帧=作业姿态(保存时位置)。target='home'→终点traj[s][0];
+        'work'→终点traj[s][-1]。就近接入:已在目标端0.1rad内→该侧跳过;否则从
+        离当前最近的路径点向目标端截取,绝不造访另一端;双侧共用同一总时长
+        同步到达。"""
+        seqs={};samples=getattr(self.leader,'samples',None) or {}
+        for side in ('left','right'):
+            full=traj.get(side) or []
+            if len(full)<2:continue
+            rows=[samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+            def dist(wp):
+                return max((abs(j.get('raw_rad',9.)-w) for j,w in zip(rows,wp)),default=9.)
+            goal=full[0] if target=='home' else full[-1]
+            if dist(goal)<=.1:continue  # 该侧已在目标端
+            entry=min(range(len(full)),key=lambda k:dist(full[k]))
+            seq=full[entry::-1] if target=='home' else full[entry:]
+            if len(seq)>=2:seqs[side]=seq
+        if not seqs:return {},{}
+        # 2026-10-29 现场修正:双侧共用同一总时长(最长剩余行程×录制节拍),
+        # 各侧节拍=总时长/自身段数——同时出发同时到达,恢复同步运动。
+        span=max(len(s)-1 for s in seqs.values())
+        periods={side:span*(1./TRAJ_HZ)/(len(s)-1) for side,s in seqs.items()}
+        return seqs,periods
+
     def _deny_voice(self):
         try:self.voice.say('failed')
         except Exception:pass
@@ -291,42 +319,53 @@ class HandheldCapture:
             self.leader.capture_hold.hold()
         self.wait(lambda:self.leader.capture_hold.public()['state']=='HELD',token,
             message='示教臂保持确认超时：请托住示教臂并保持静止，再重按记录键')
+        # 2026-10-29 用户要求:不做摆稳/速度检测,受力保持即直接保存。
         self.say('holding',token)  # 按键立即有语音反馈
-        self.control('hold',token)
-        self.wait(lambda:self.target.get(self.sid).get('last_ack',{}).get('phase')=='aligning',token,
-            message='整机保持确认超时：请稍候重按记录键')
+        session_dead=False
+        try:
+            self.control('hold',token)
+            self.wait(lambda:self.target.get(self.sid).get('last_ack',{}).get('phase')=='aligning',token,
+                message='整机保持确认超时：请稍候重按记录键')
+        except ValueError as exc:
+            # 整机跟随会话已失效(如无线断流TTL过期):整机已停在最后目标,先照常
+            # 保存作业姿态,随后自动重建跟随会话,本轮不中断。
+            session_dead=True
+            with self.lock:self.error='整机跟随会话已断开，保存后自动重连：'+str(exc)[:120]
         robot=self.target.driver_state()
         with self.lock:
             self.require(token)
             pose=capture_pose.record(self.p,self.leader,self.config['target_device_id'],robot,following_job=self.job_id)
             self.start_pose=pose;self.round_pose=copy.deepcopy(pose);self.setting_pose=False
+        if session_dead:
+            try:
+                if self.job_id in self.p.stops:self.p.stops[self.job_id].set()
+                deadline=time.monotonic()+6
+                while time.monotonic()<deadline and (self.p.db.get('job',self.job_id) or {}).get('state') not in TERMINAL:time.sleep(.1)
+            except Exception:pass
+            self.p.start_follow_job({'target_device_id':self.config['target_device_id'],'mode':'hardware','source':'leader','task':self.config['task'],
+                'continuous':True,'purpose':'record','speed_mode':'source','transport':'ros2','velocity_mode':'adaptive','ttl_ms':1000,
+                'fps':5,'cameras':self.config['cameras'],'record':False,'confirm':True,'start_mode':'absolute','handheld_capture':True},token)
+            self.wait(lambda:self.sid and (self.p.db.get('job',self.job_id) or {}).get('ack_seq',0)>0,token,15,
+                message='跟随会话重建超时：请稍候重试或结束本轮后重新启用')
         self.say('pose_saved',token)
         if self.config.get('single_side'):
-            # v3：单条模式保存安全位后进入轨迹引导（录安全位→起点位置一段，
-            # 去起点=原序、回安全位=倒序）；直接同按=跳过
-            with self.lock:
-                self.require(token);self.state='TRAJ_GUIDE'
-                self._traj={'left':[],'right':[],'started':time.monotonic()}
-            self._traj_thread=threading.Thread(target=self._trajectory_sampler,daemon=True,name='capture-traj-sampler')
-            self._traj_thread.start()
-            self.say('traj_guide',token)
-        else:
-            self.say('at_start',token)
-            with self.lock:self.require(token);self.state='HOLDING'
+            # 2026-10-29 定稿:保存作业姿态时把调姿期间录到的轨迹一起封存
+            # (第一帧=HOME,最后一帧=作业姿态);未录到则走直线回位兜底。
+            stored=self._seal_trajectory(pose)
+            self.say('traj_done' if stored else 'traj_skipped',token)
+        self.say('at_start',token)
+        with self.lock:self.require(token);self.state='HOLDING'
 
     def _trajectory_sampler(self):
         """5Hz采样当前卸力侧的J1–J6原始角；60s/300点上限，超限抽稀保首末。"""
         period=1./TRAJ_HZ
         while not self.shutdown.wait(period) and not self.p.closing.is_set():
             with self.lock:
-                active=self.state=='TRAJ_GUIDE' and self._traj is not None
+                active=self.state=='ADJUSTING' and self.config.get('single_side') and self._traj is not None
                 traj=self._traj
             if not active:break
             now=time.monotonic()
-            if now-traj['started']>TRAJ_MAX_S:
-                try:self.finish_trajectory()
-                except Exception:pass
-                break
+            if now-traj['started']>TRAJ_MAX_S:break  # 超限只停止采样,保存时按已录内容封存
             for side in ('left','right'):
                 if self.leader.capture_hold.owns(side):continue  # 只录当前卸力侧
                 rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
@@ -381,8 +420,12 @@ class HandheldCapture:
         traj=(pose or {}).get('return_trajectory')
         if not traj or not traj.get('left') or not traj.get('right'):raise ValueError('当前没有已录制的轨迹')
         forward=body.get('direction')=='forward'
-        paths={s:[list(w) for w in (traj[s] if forward else reversed([list(w) for w in traj[s]]))] for s in ('left','right')}
+        paths,periods=self._replay_paths(traj,'work' if forward else 'home')
         hold=self.leader.capture_hold
+        # 2026-10-29 现场修正:清除上一次回放残留的FAULT/错误(如弱臂整定超时),
+        # 让仅示教臂测试可以立即重试,不必先卸力。
+        if hold.active and (hold.error or any(a.get('phase')=='FAULT' for a in hold.arms.values())):
+            with self.leader.lock:hold.cancel_return(clear_error=True)
         hold.hold()  # 未连接/未标定/忙时在此给出具体原因
         deadline=time.monotonic()+15
         with self.lock:self.trajectory_test_error=None
@@ -395,35 +438,35 @@ class HandheldCapture:
                     if hold.error:raise ValueError(hold.error)
                     time.sleep(.05)
                 else:raise ValueError('示教臂保持确认超时，请托住后重试')
-                hold.return_to_waypoints(paths,period=1./TRAJ_HZ)  # 倒带播放
+                if paths:hold.return_to_waypoints(paths,period=1./TRAJ_HZ,periods=periods)  # 倒带播放(同步节拍)
             except ValueError as exc:
                 with self.lock:self.trajectory_test_error=str(exc)
         threading.Thread(target=run,daemon=True,name='capture-traj-test').start()
         return self.status()
 
-    def finish_trajectory(self,skipped=False):
-        """完成/跳过轨迹录制；未演示侧按镜像符号表生成；写回起点记录。"""
+    def _seal_trajectory(self,pose):
+        """2026-10-29 定稿:封存调姿期间录到的轨迹并写入作业姿态记录。
+        第一帧=HOME(0点/拖拽起点),最后一帧=作业姿态;只录到一侧时按标定换算
+        镜像另一侧;不足2点视为未录制(清除旧轨迹,回位走直线兜底)。"""
         with self.lock:
-            if self.state!='TRAJ_GUIDE':raise ValueError('当前不在轨迹引导状态')
-            traj=self._traj or {'left':[],'right':[],'started':time.monotonic()}
+            traj=self._traj or {'left':[],'right':[]}
             self._traj=None
-        pose=self.start_pose
-        recorded={s:len(traj[s]) for s in ('left','right')}
-        if skipped or (recorded['left']<2 and recorded['right']<2):
-            if pose is not None and pose.get('return_trajectory'):pose.pop('return_trajectory',None)
-            self._say_async('traj_skipped')
-        else:
-            mirrored=False
-            for demo,other in (('left','right'),('right','left')):
-                if recorded[demo]>=2 and recorded[other]==0:
-                    traj[other]=self._mirror_path(demo,traj[demo])
-                    mirrored=True
+        recorded={s:len(traj.get(s) or []) for s in ('left','right')}
+        if recorded['left']<2 and recorded['right']<2:
             if pose is not None:
-                pose['return_trajectory']={'left':traj['left'],'right':traj['right'],
-                    'mirrored':mirrored,'duration_s':round(max(len(traj[s]) for s in ('left','right'))/TRAJ_HZ,1)}
-                self.p.db.put('leader','capture-start-pose',pose)
-            self._say_async('traj_done')
-        with self.lock:self.state='HOLDING'
+                pose.pop('return_trajectory',None)
+                self.p.db.put('leader','capture-start-pose',pose)  # 清除旧轨迹也要落库
+            return False
+        mirrored=False
+        for demo,other in (('left','right'),('right','left')):
+            if recorded[demo]>=2 and recorded[other]==0:
+                traj[other]=self._mirror_path(demo,traj[demo])
+                mirrored=True
+        if pose is not None:
+            pose['return_trajectory']={'left':traj['left'],'right':traj['right'],
+                'mirrored':mirrored,'duration_s':round(max(recorded.values())/TRAJ_HZ,1)}
+        self.p.db.put('leader','capture-start-pose',pose)
+        return True
 
     def monitor(self):
         while not self.shutdown.wait(.02) and not self.p.closing.is_set():
@@ -528,6 +571,20 @@ class HandheldCapture:
                 'position_rad':result.get('capture_hold',{}).get('position_rad',result['last_target_rad'])}
         return result
 
+    def _restore_environment(self,token):
+        """2026-10-29 用户要求:启用已存起点时自动恢复采集初始环境——先升降
+        后头部(整机端按序执行并到位校验),机械臂轨迹在其后。旧起点无记录则
+        跳过;能力不支持按skipped放行,运动失败则中止本轮。"""
+        pose=self.round_pose or {}
+        lift=pose.get('lift_position_m');head=pose.get('head')
+        body={'confirm':True}
+        if isinstance(lift,(int,float)):body['lift']={'position_m':float(lift)}
+        if isinstance(head,dict) and (head.get('pitch_deg') is not None or head.get('yaw_deg') is not None):
+            body['head']={k:head[k] for k in ('pitch_deg','yaw_deg') if head.get(k) is not None}
+        if len(body)<=1:return
+        self.require(token)
+        self.target.call('body-restore',body,timeout=150)
+
     def prepare(self,token):
         self.say('setup' if self.setting_pose else 'prepare',token)
         self.require(token)
@@ -538,7 +595,11 @@ class HandheldCapture:
             self.target=target
         robot=target.driver_state();self.require(token)
         if not robot.get('valid'):raise ValueError('整机反馈未就绪，不能准备跟随')
-        if not self.setting_pose:capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],robot)
+        if not self.setting_pose:
+            # 2026-10-29 用户要求:启用已存起点先自动恢复初始环境(升降→头部,
+            # 整机端body-restore执行,能力不支持自动跳过),再校验与机械臂回位。
+            self._restore_environment(token)
+            capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],robot)
         if self.setting_pose:
             # 2026-10-27 用户要求：进入跟随调姿前示教臂先回到记录零位并保持，
             # 整机从零位附近开始跟随，避免直接跟随任意姿态窜入错误位置。
@@ -564,26 +625,39 @@ class HandheldCapture:
                 self.wait(lambda:self.target.get(self.sid).get('last_ack',{}).get('phase')=='following',token,
                     message='整机跟随确认超时：请稍候重试')
                 self.say('single_mode',token)
-                with self.lock:self.require(token);self.state='ADJUSTING'
+                # 2026-10-29 定稿:调姿期间即录轨迹——卸力侧从HOME拖到作业姿态
+                # 的动作被自动记录,长按保存时随作业姿态一起落库。
+                with self.lock:
+                    self.require(token);self.state='ADJUSTING'
+                    self._traj={'left':[],'right':[],'started':time.monotonic()}
+                self._traj_thread=threading.Thread(target=self._trajectory_sampler,daemon=True,name='capture-traj-sampler')
+                self._traj_thread.start()
             else:
                 self.resume_following(token)
                 self.say('adjusting',token)
                 with self.lock:self.require(token);self.state='ADJUSTING'
-        else:self.return_to_start(token)
+        else:
+            if getattr(self,'test_direction',None)=='forward':
+                # 联动测试指定方向:直接沿轨迹去作业姿态(整机跟随),不先回HOME
+                self.forward_to_safe(token)
+            else:
+                self.return_to_start(token)
+            self.test_direction=None
 
     def replay_return(self,token,traj,forward=False):
-        """沿演示轨迹回放：默认倒序（回安全位=轨迹录制开始处）；forward=True
-        原序前往起点位置（轨迹录制到达处）。示教臂电机走waypoint，整机实时跟随，双臂并行。"""
+        """沿演示轨迹回放(2026-10-29 修复接入端):目标端决定方向——默认安全端
+        (倒序到达),forward=True起点端(原序到达);从离当前最近的路径点接入,
+        不造访另一端,已在目标端则不回放。示教臂电机走waypoint，整机实时跟随。"""
         capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],self.target.driver_state())
         with self.lock:
             self.require(token);self.state='GOING_SAFE' if forward else 'RETURNING';self._replay=True
             self._sides_held={'left':False,'right':False}
         self.say('going_safe' if forward else 'returning',token)
-        paths={side:[list(w) for w in (traj[side] if forward else reversed(traj[side]))] for side in ('left','right') if len(traj.get(side) or [])>=2}
-        with self.leader.lock:
-            self.require(token)
-            # 2026-10-28 用户要求:回放=把录的轨迹倒带播放(按录制节拍),非匀速护送
-            self.leader.capture_hold.return_to_waypoints(paths,period=1./TRAJ_HZ)
+        paths,periods=self._replay_paths(traj,'work' if forward else 'home')
+        if paths:
+            with self.leader.lock:
+                self.require(token)
+                self.leader.capture_hold.return_to_waypoints(paths,period=1./TRAJ_HZ,periods=periods)
         if self.channel().get('holding'):self.control('resume',token)
         try:
             self.wait(self.hold_settled,token,300,
@@ -606,7 +680,7 @@ class HandheldCapture:
         （整机跟随），到位受力保持——省去每段开始前手动拖双臂。"""
         traj=(self.round_pose or {}).get('return_trajectory') if self.config.get('single_side') else None
         if not traj or not (len(traj.get('left') or [])>=2 or len(traj.get('right') or [])>=2):
-            raise ValueError('当前没有可用的轨迹，无法前往起点位置')
+            raise ValueError('当前没有可用的轨迹，无法前往作业姿态')
         self.replay_return(token,traj,forward=True)
 
     def return_to_start(self,token):
@@ -624,7 +698,7 @@ class HandheldCapture:
         # 超时就地保持并提示人工辅助，会话结束类错误仍然立即失败。
         try:
             self.wait(self.hold_settled,token,300,
-                message='示教臂返回安全位确认超时')
+                message='示教臂回HOME确认超时')
             def returned():
                 s=self.target.get(self.sid)
                 if s['state']!='ACTIVE':raise ValueError('返回起始姿态时跟随会话已结束')
@@ -752,18 +826,190 @@ class HandheldCapture:
             self.worker_busy=True
             try:{'prepare':self.prepare,'start':self.record_start,'stop':self.record_stop,'save_following':self.save_following_pose,'traj_forward':self.forward_to_safe}[action](token)
             except Exception as exc:
-                if self.current(token) and not (action=='start' and self.state=='STOPPING'):self.fault(str(exc),'failed')
+                # 2026-10-29 现场修正:保存作业姿态被拒(未静止/反馈抖动)只回到
+                # 调姿中提示重试,不杀整轮——此前一次拒绝即FAULT,重按保存无效。
+                if action=='save_following' and isinstance(exc,ValueError) and self.current(token):
+                    with self.lock:
+                        self.error='保存未生效（扶稳后重按记录键即可重试）：'+str(exc)[:150]
+                        self.state='ADJUSTING'
+                    if self.config.get('single_side') and self._traj is not None and (self._traj_thread is None or not self._traj_thread.is_alive()):
+                        self._traj_thread=threading.Thread(target=self._trajectory_sampler,daemon=True,name='capture-traj-sampler')
+                        self._traj_thread.start()
+                    self._say_async('failed')
+                elif self.current(token) and not (action=='start' and self.state=='STOPPING'):self.fault(str(exc),'failed')
             finally:self.worker_busy=False
 
-    def disable(self,body:dict):
-        if body.get('supported') is not True:raise ValueError('请先托住示教臂，再结束本轮并卸力')
-        if self.enabled and self.state not in ('ADJUSTING','HOLDING','TRAJ_GUIDE','GOING_SAFE'):raise ValueError('请先结束片段并等待双方保持')
+    def end_session(self):
+        """2026-10-29 拆分:结束会话——纯软件动作,任何时候一键生效。停止跟随
+        会话与进行中的自动步骤,示教臂就地受力保持,不卸力、不归位;整机回零与
+        卸力是独立显式动作。录制中结束则当前段不保存。"""
         with self.lock:
-            self.enabled=False;self.state='DISABLED'
-            if self.job_id in self.p.stops:self.p.stops[self.job_id].set()
+            if not self.enabled and not self.job_id:
+                self.state='DISABLED';return self.status()
+            self.enabled=False;self.state='DISABLED';self._traj=None
+            if self.job_id and self.job_id in self.p.stops:self.p.stops[self.job_id].set()
+            old_home=self.leader.home.public().get('id') if getattr(self.leader,'home',None) and self.leader.home.active else None
+            old_park=self.park_id;old_target=self.target
         self.voice.interrupt()
-        if self.leader.capture_hold.active:self.leader.capture_hold.supported_release()
+        cancel=getattr(self.leader.capture_hold,'cancel_return',None)
+        if cancel:cancel()
+        def tail():
+            try:
+                if old_home:self.leader.home.stop(old_home)
+            except Exception:pass
+            if old_park and old_target:
+                try:old_target.call('robot-park-stop',{'request_id':old_park})
+                except Exception:pass
+        self.cleanup_thread=threading.Thread(target=tail,daemon=True,name='capture-end-session');self.cleanup_thread.start()
+        self._say_async('stopped')
         return self.status()
+
+    def disable(self,body:dict):
+        """2026-10-29 拆分重写:卸力=显式独立动作。托住确认后:若已录轨迹且
+        双臂不在安全位,先沿轨迹倒序回安全位(仅示教臂),到位保持后左右依次
+        慢速卸力(锚定当前位置、力矩约2秒渐降);无轨迹/已在安全位则就地依次
+        卸力。不再与结束会话捆绑。"""
+        if body.get('supported') is not True:raise ValueError('请先托住示教臂，再确认卸力')
+        if self.enabled:raise ValueError('请先结束会话，再卸力')
+        if self.unpower_busy:raise ValueError('卸力正在进行中，请稍候')
+        hold=self.leader.capture_hold
+        if not hold.active:
+            with self.lock:self.state='DISABLED'
+            return self.status()
+        self.unpower_busy=True
+        with self.lock:self.unpower_error=None
+        def run():
+            try:
+                if hold.error or any(a.get('phase')=='FAULT' for a in hold.arms.values()):
+                    with self.leader.lock:hold.cancel_return(clear_error=True)
+                pub=hold.public()
+                if pub['state']!='HELD':
+                    deadline=time.monotonic()+15
+                    while time.monotonic()<deadline:
+                        pub=hold.public()
+                        if pub['state']=='HELD':break
+                        if hold.error:raise ValueError(hold.error)
+                        time.sleep(.05)
+                    else:raise ValueError('示教臂未在保持状态，请稍后再卸力')
+                traj=(self.start_pose or self.p.db.get('leader','capture-start-pose') or {}).get('return_trajectory') if self.config.get('single_side') else None
+                if traj and len(traj.get('left') or [])>=2 and len(traj.get('right') or [])>=2:
+                    paths,periods=self._replay_paths(traj,'home')  # 就近接入,已在HOME则自动跳过
+                    if paths:
+                        self._say_async('returning')
+                        hold.return_to_waypoints(paths,period=1./TRAJ_HZ,periods=periods)
+                        deadline=time.monotonic()+300
+                        while time.monotonic()<deadline:
+                            pub=hold.public()
+                            if pub['state']=='HELD':break
+                            if hold.error:raise ValueError(hold.error)
+                            time.sleep(.1)
+                        else:raise ValueError('回HOME未完成，请手动搬回HOME后再卸力')
+                self._say_async('support')
+                for side in ('left','right'):
+                    # 2026-10-29 现场修正:卸力中若仍有误报故障(如下坠漂移),
+                    # 清障后重发一次;两次仍无法确认失能才报错。
+                    for attempt in range(2):
+                        with self.leader.lock:hold.release_slow(side)
+                        deadline=time.monotonic()+8
+                        while time.monotonic()<deadline and side in hold.arms:
+                            if hold.error:
+                                with self.leader.lock:hold.cancel_return(clear_error=True)
+                                break
+                            time.sleep(.1)
+                        if side not in hold.arms:break
+                        if attempt:raise ValueError(side+'侧卸力确认超时，请托住后重试')
+                with self.lock:self.state='DISABLED'
+            except Exception as exc:
+                with self.lock:self.unpower_error=str(exc)[:200]
+                self._say_async('failed')
+            finally:
+                self.unpower_busy=False
+        threading.Thread(target=run,daemon=True,name='capture-unpower').start()
+        return self.status()
+
+    def robot_park(self,body:dict):
+        """2026-10-29 术语定稿:整机回HOME=沿已录轨迹(映射途经点)回到HOME端
+        (停靠姿态),不再直线回0°(会扫到桌子)。无已录轨迹时回退直线回零并
+        注明。需会话已结束。"""
+        if self.enabled:raise ValueError('请先结束会话，再让整机回位')
+        if not self.config.get('target_device_id'):raise ValueError('请先在配置中选择整机')
+        target=self.target or self.target_factory(self.p,self.config['target_device_id'])
+        self.target=target
+        import uuid as _uuid
+        pose=self.start_pose or self.p.db.get('leader','capture-start-pose')
+        traj=(pose or {}).get('return_trajectory') if self.config.get('single_side') else None
+        if traj and len(traj.get('left') or [])>=2 and len(traj.get('right') or [])>=2:
+            robot=target.driver_state()
+            if not robot.get('valid'):raise ValueError('整机反馈未就绪，不能沿轨迹返回')
+            sides=self._mapped_trajectory_sides(traj,robot)
+            result=target.call('robot-return-safe',{'confirm':True,'sides':sides,
+                'velocity':float(body.get('velocity',.10)),
+                'request_id':'ret-'+_uuid.uuid4().hex[:12]},
+                timeout=max(sides[s]['times'][-1] for s in ('left','right'))+50)
+            result['mode']='trajectory'
+            if isinstance(result,dict) and isinstance(result.get('request_id'),str):self.park_id=result['request_id']
+            return result
+        result=target.call('robot-park',{'confirm':True,'velocity':float(body.get('velocity',.17)),
+            'request_id':'park-'+_uuid.uuid4().hex[:12]},timeout=75)
+        result['mode']='direct_zero';result['note']='未录制轨迹，按直线回零执行'
+        if isinstance(result,dict) and isinstance(result.get('request_id'),str):self.park_id=result['request_id']
+        return result
+
+    def _mapped_trajectory_sides(self,traj,robot):
+        """示教轨迹(两侧原始电机角)→整机侧途经点。2026-10-29 流程定稿:
+        目标端=HOME(轨迹首帧=0点/拖拽起点);每侧从离整机当前位置最近的
+        映射路径点向HOME端截取,不造访作业姿态端;已在HOME则发最小两点。先经示教标定换算逻辑角,再经映射换整机逻辑角;J7保持当前;
+        节拍按0.10rad/s逐段推算。"""
+        profile=self.leader.calibration.active or {}
+        joints=profile.get('joints',{});rows=self.leader.mapping['joints']
+        if not joints or not rows:raise ValueError('缺少示教标定或映射，无法换算轨迹')
+        count=min(len(traj['left']),len(traj['right']))
+        current=[float(v) for v in (robot.get('position_rad') or [0.]*14)]
+        mapped={'left':[],'right':[]}
+        for idx in range(count):
+            logical={}
+            for s in ('left','right'):
+                for i in range(1,7):
+                    cd=joints.get(f'{s}_joint_{i}')
+                    if not cd:raise ValueError('轨迹换算缺少示教标定')
+                    logical[f'{s}_joint_{i}']=cd.get('joint_reference_rad',0)+cd['direction']*(traj[s][idx][i-1]-cd['motor_reference_rad'])*cd.get('joint_rad_per_motor_rad',1)
+            target14={}
+            for r in rows:
+                n=r['target']
+                if n.endswith('_joint_7'):continue
+                target14[n]=logical[r['source']]*r.get('ratio',1)+r.get('offset_rad',0)
+            for s in ('left','right'):
+                j7=current[6 if s=='left' else 13]
+                mapped[s].append([target14.get(f'{s}_joint_{i}',0.) if i<7 else j7 for i in range(1,8)])
+        segments={}
+        for side in ('left','right'):
+            base=0 if side=='left' else 7
+            cur=current[base:base+7]
+            def dist(wp):return max(abs(a-b) for a,b in zip(cur,wp))
+            if dist(mapped[side][0])<=.1:
+                seq=[mapped[side][0]]  # 已在HOME:最小两点满足轨迹≥2途经点
+            else:
+                entry=min(range(len(mapped[side])),key=lambda k:dist(mapped[side][k]))
+                seq=mapped[side][entry::-1]  # 向HOME(首帧)截取,不造访作业姿态端
+            segments[side]=[cur]+[list(w) for w in seq]
+        # 2026-10-29 修正:驱动ExecuteTrajectory超时上限60s——按路径长度自适应
+        # 提速(0.10~0.20rad/s)把总时长压在45s内,仍超则抽稀途经点(保首末)。
+        def path_len(pts):return sum(max(abs(a-b) for a,b in zip(p,q)) for p,q in zip(pts,pts[1:]))
+        for _ in range(4):
+            longest=max(path_len(segments[side]) for side in ('left','right'))
+            velocity=max(.10,min(.20,longest/45.))
+            if longest/velocity<=45.:break
+            for side in ('left','right'):  # 抽稀:隔点保留,首末不动
+                pts=segments[side]
+                if len(pts)>4:segments[side]=pts[:-1:2]+[pts[-1]]
+        out={}
+        for side in ('left','right'):
+            positions=segments[side];times=[0.]
+            for prev,wp in zip(positions,positions[1:]):
+                delta=max(abs(a-b) for a,b in zip(prev,wp))
+                times.append(times[-1]+max(.1,delta/velocity))
+            out[side]={'positions':positions,'times':[round(t,3) for t in times]}
+        return out
 
     def close(self):
         self.enabled=False;self.shutdown.set();self.voice.interrupt()
@@ -789,6 +1035,8 @@ def register(app,p,trainer):
     def test():
         if c.enabled:raise ValueError('采集中不能试听其他提示')
         c.voice.say('test');return c.voice.status()
-    def abort():c.fault('操作者停止本轮采集','stopped');return c.status()
+    def abort():return c.end_session()
     route('post','/abort',abort)
+    route('post','/end-session',abort)
+    route('post','/robot-park',c.robot_park)
     route('post','/action',action);route('post','/voice-test',test);route('post','/trajectory-test',c.trajectory_test)
