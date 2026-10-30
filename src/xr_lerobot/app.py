@@ -524,7 +524,7 @@ def create_app(p: Platform, discovery=True):
     @app.api_route("/api/v1/devices/{did}/proxy/{path:path}", methods=["GET", "POST"], dependencies=[Depends(admin)])
     async def proxy(did: str, path: str, request: Request):
         parts = path.split("/")
-        allowed_get = ("datasets", "dataset-trash", "jobs", "capabilities", "observations", "vla/contract", "model-installations")
+        allowed_get = ("datasets", "dataset-trash", "jobs", "capabilities", "observations", "vla/contract", "model-installations", "pending-transfers")
         allowed_post = ("collections", "transfers")
         dataset_read = len(parts) >= 2 and parts[0] == "datasets" and (
             len(parts) == 2 or (len(parts) == 3 and parts[2] == "deletion-check") or (len(parts) >= 4 and parts[2] == "files"))
