@@ -186,7 +186,7 @@ def register(app,p,collector,trainer):
         不再直线回0°扫桌)。需会话已结束;sides={side:{positions:[[7]...],times:[...]}}。"""
         if body.get('confirm') is not True:raise ValueError('请确认整机沿轨迹返回安全位')
         if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先结束会话')
-        if getattr(engine,'recorder',None):raise ValueError('录制封存中，请稍候')
+        if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
         import uuid as _uuid
         sides=body.get('sides')
         if not isinstance(sides,dict) or set(sides)!={'left','right'}:raise ValueError('需要双侧轨迹数据')
@@ -208,7 +208,7 @@ def register(app,p,collector,trainer):
     def robot_park(body:dict,who=Depends(collector)):
         if body.get('confirm') is not True:raise ValueError('请确认整机回到0°标准位')
         if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回零')
-        if getattr(engine,'recorder',None):raise ValueError('录制封存中，请稍候')
+        if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
         import uuid as _uuid
         rid=safe_id(body.get('request_id') or 'park-'+_uuid.uuid4().hex[:12])
         if not rid.startswith('park-'):raise ValueError('回零请求标识错误')

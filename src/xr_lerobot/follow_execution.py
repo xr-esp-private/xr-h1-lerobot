@@ -77,7 +77,7 @@ class Execution:
                 if old['spec']!=spec:raise ValueError('幂等键参数冲突')
                 return old
             if self.live_id:raise ValueError('已有执行会话，请先结束')
-            if self.recorder and self.recorder.thread.is_alive():raise ValueError('上一集正在封存，请稍后开始')
+            if self.sealing():raise ValueError('上一集正在封存，请稍后开始')
             if self.last_recorder and self.last_recorder.thread.is_alive():raise ValueError('上一集正在封存，请稍后开始')
             self.recorder=None;self.last_recorder=None;self.audit=None;self.live_record=None
             self.p.free_check()
@@ -354,6 +354,15 @@ class Execution:
             s=self.get(sid,owner)
             if s['state'] in ACTIVE:self._finish_locked(s,'FAILED' if reason.startswith('capture_fault:') else 'EXPIRED' if self.clock()>=self.deadline else 'STOPPED',reason)
             return s
+    def sealing(self):
+        """2026-10-30 现场修正:仅当封存线程真的还在跑才拦截;线程已结束的
+        僵尸recorder引用就地清除(此前_finish时线程未退出→引用永不清→
+        "录制封存中,请稍候"永久卡死整机回HOME,只能重启服务)。"""
+        with self.lock:
+            if not self.recorder:return False
+            if self.recorder.thread.is_alive():return True
+            self.recorder=None;return False
+
     def poll(self):
         with self.lock:
             if not self.live_id:return
