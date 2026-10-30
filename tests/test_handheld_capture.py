@@ -254,7 +254,7 @@ def test_waiting_for_first_frame_stop_suppresses_ready_voice(tmp_path,monkeypatc
         return {'recording':{'dataset_id':'segment'}}
     monkeypatch.setattr(c,'call',call)
     # Simulate stop arriving at the first-frame check, after recording starts.
-    def wait(predicate,token,timeout=8):
+    def wait(predicate,token,timeout=8,message=None):
         if timeout==15:c.state='STOPPING'
         return predicate()
     monkeypatch.setattr(c,'wait',wait)

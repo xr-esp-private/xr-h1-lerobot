@@ -116,7 +116,11 @@ class ActionRecorder:
                     last_ack_seq=ack.get('seq',last_ack_seq)
                     for c,entry in row['images'].items():last_cam_seq[c]=entry['sequence']
                     out.write(json.dumps(row,allow_nan=False)+'\n');out.flush();os.fsync(out.fileno());rows.append(row)
-                    if row['valid'] and not getattr(self,'ready_reported',False):
+                    # 2026-10-30 用户定稿:录制就绪=收到第一帧观测,直接开录;
+                    # 相机对齐偏差只作为逐拍质量标注(valid字段)与段末quality
+                    # 分级依据,不再阻塞开录(此前等"三路同时完美对齐"导致
+                    # 15s超时整轮被杀)。
+                    if not getattr(self,'ready_reported',False):
                         self.p.update_job(self.job['id'],recording_ready=True,samples=len(rows));self.ready_reported=True
                     self.stop.wait(max(0,period-(time.monotonic()-started)))
         except Exception as exc:

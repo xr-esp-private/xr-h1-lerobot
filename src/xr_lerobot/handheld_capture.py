@@ -807,7 +807,7 @@ class HandheldCapture:
         def recorder_ready():
             if self.state=='STOPPING':raise ValueError('本段已请求结束')
             return self.target.call('jobs/'+self.last_segment['dataset_id']).get('recording_ready')
-        self.wait(recorder_ready,token,15)
+        self.wait(recorder_ready,token,15,message='整机录制启动超时：请检查整机摄像头与服务后重试')
         self._announce('ready',lambda:self.current(token) and self.state=='RECORDING')
 
     def record_stop(self,token):
