@@ -799,7 +799,13 @@ class HandheldCapture:
     def record_start(self,token):
         with self.lock:self.require(token);self.error=None
         if self.config.get('single_side'):
-            if self.channel()['holding']:self.control('resume',token)  # 逐侧状态保持不变
+            if self.channel()['holding']:
+                self.control('resume',token)  # 逐侧状态保持不变
+                # 2026-10-30 现场修正:段间循环恢复跟随后必须等整机确认following
+                # 再开录——此前跟发"开始录制"撞上保持/对齐相位,被整机以"实时
+                # 跟随尚未确认"拒绝(与轮次启动路径不一致的竞态)。
+                self.wait(lambda:self.target.get(self.sid).get('last_ack',{}).get('phase')=='following',token,
+                    message='整机跟随确认超时：请稍候重按开始键')
         elif self.channel()['holding']:self.resume_following(token)
         event=uuid.uuid4().hex
         s=self.call('recording',{'action':'start','task':self.config['task'],'cameras':self.config['cameras'],'fps':5,'event_id':event})
