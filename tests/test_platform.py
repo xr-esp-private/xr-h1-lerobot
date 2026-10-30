@@ -89,12 +89,20 @@ def test_space_reservation(p):
 
 
 def test_trainable_validation(p):
+    # 2026-10-30 语义修正:LeRobot结构校验只针对自带lerobot目录的成品训练集;
+    # 原始示教片段(无lerobot/)是PC端"取回→导出"流程的输入,放行入库。
     m = manifest()
     m["category"] = "trainable"
     u = create_upload(p, m, "owner")
     put_chunk(p, u["id"], 0, 0, b"hello", hashlib.sha256(b"hello").hexdigest(), "owner")
+    commit_upload(p, u["id"], "owner")  # 原始片段:入库成功
+    m2 = manifest()
+    m2["category"] = "trainable"
+    m2["files"] = [{"path": "lerobot/meta/info.json", "size": 5, "sha256": hashlib.sha256(b"hello").hexdigest()}]
+    u2 = create_upload(p, m2, "owner")
+    put_chunk(p, u2["id"], 0, 0, b"hello", hashlib.sha256(b"hello").hexdigest(), "owner")
     with pytest.raises(ValueError, match="LeRobot"):
-        commit_upload(p, u["id"], "owner")
+        commit_upload(p, u2["id"], "owner")  # 声称LeRobot结构但内容无效:拒绝
 
 
 def test_identity_restart_and_recovery(p):

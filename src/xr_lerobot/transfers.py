@@ -101,7 +101,12 @@ def commit_upload(p, uid, owner):
             path = safe_file(folder, entry["path"])
             if upload["files"][str(i)] != entry["size"] or not path.exists() or path.stat().st_size != entry["size"] or digest(path) != entry["sha256"]:
                 raise ValueError("文件不完整或完整哈希错误")
-        if manifest.get("category") == "trainable" and manifest.get("kind", "dataset") == "dataset":
+        # 2026-10-30 现场修正:仅当数据集自带lerobot目录(成品训练集)才强制校验
+        # LeRobot结构;原始示教片段(observations.jsonl+frames,无lerobot/)是PC端
+        # "取回→质检导出"流程的输入,放行——此前一律按成品校验,原始片段全部被拒
+        # ("可训练数据缺少LeRobot结构或来源"),批量取回8连败。
+        is_lerobot_set = any(entry["path"] == "lerobot/meta/info.json" for entry in manifest["files"])
+        if manifest.get("category") == "trainable" and manifest.get("kind", "dataset") == "dataset" and is_lerobot_set:
             if not (folder / "lerobot/meta/info.json").is_file() or not manifest.get("provenance"):
                 raise ValueError("可训练数据缺少 LeRobot 结构或来源")
             info = json.loads((folder / "lerobot/meta/info.json").read_text())

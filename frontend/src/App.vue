@@ -7,7 +7,7 @@ import FollowControlPanel from './FollowControlPanel.vue'
 import RobotMonitor from './RobotMonitor.vue'
 
 type Item = Record<string, any>
-const tabs = computed(()=>identity.value.role==='trainer'?['示教','数据集','训练','模型','诊断']:['总览','数据集','模型','设备'])
+const tabs = computed(()=>identity.value.role==='trainer'?['示教','数据集','传输','训练','模型','诊断']:['总览','数据集','模型','设备'])
 const tab = ref('总览')
 const labels:Record<string,string>={'示教':'示教工作台','数据集':'数据中心','总览':'运行监控','设备':'设备管理','诊断':'诊断','训练':'训练','模型':'模型','传输':'传输任务','设置':'运行配置'}
 const activeFollow=computed(()=>jobs.value.find(j=>j.kind==='follow-control'&&!terminal(j)))
