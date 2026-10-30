@@ -42,8 +42,20 @@ class RosTransport:
         except Exception as exc:self.error=str(exc)[:300]
     def send(self,packet):
         if not self.ipc or not self.proc or self.proc.poll() is not None:raise ValueError(self.error or 'ROS2通信进程未就绪')
-        try:self.ipc.send(json.dumps(packet,separators=(',',':'),allow_nan=False).encode())
-        except BlockingIOError:raise ValueError('ROS2发送队列拥塞，结束跟随')
+        # 2026-10-30 用户定稿:发送拥塞(无线DDS写阻塞)绝不杀跟随——短暂重试,
+        # 目标帧(kind=target,5fps周期流)到限仍满则丢弃本帧等下一拍;整机端
+        # 断流容忍+自动重开流会自愈。控制类消息(probe/stop等)到限仍如实报错。
+        data=json.dumps(packet,separators=(',',':'),allow_nan=False).encode()
+        deadline=time.monotonic()+.25
+        while True:
+            try:
+                self.ipc.send(data);return
+            except BlockingIOError:
+                if time.monotonic()>=deadline:
+                    if packet.get('kind')=='target':
+                        self.dropped=(getattr(self,'dropped',0))+1;return
+                    raise ValueError('ROS2发送队列拥塞，请稍候重试')
+                time.sleep(.004)
     def ensure_peer(self,did,timeout=5):
         nonce=secrets.token_hex(16);deadline=time.monotonic()+timeout
         with self.condition:self.pending_probes[nonce]=did
