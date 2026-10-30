@@ -53,6 +53,11 @@ def poll(p, peer, client):
     response.raise_for_status()
     for remote in response.json():
         with p.lock:
+            # 2026-10-30 用户定稿:批量取回排队串行——同一时刻只拉1个,完成/
+            # 失败后下轮poll自动领下一个(此前无上限并发,7路并行挤爆无线,
+            # "Server disconnected"成片失败)。
+            active=[j for j in p.db.all("job") if j["kind"]=="receive" and j["state"] in ("QUEUED","TRANSFERRING","VERIFYING")]
+            if len(active)>=1:break
             prior = [j for j in p.db.all("job") if j["kind"] == "receive" and j["spec"].get("source_job_id") == remote["id"]]
             if any(j["state"] in ("QUEUED", "TRANSFERRING", "VERIFYING", "SUCCEEDED") for j in prior):
                 continue
