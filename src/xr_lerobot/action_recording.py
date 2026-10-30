@@ -65,7 +65,13 @@ class ActionRecorder:
                         self.stop.wait(.005)
                     with self.lock:ack=copy.deepcopy(self.latest)
                     if ack is None or ack.get('phase')!='following':self.stop.wait(.02);continue
-                    state=self.snapshot();state_at=time.monotonic();q=vector(state['position_rad'])
+                    # 2026-10-30 用户定稿:单拍数据毛刺(如顶限位时反馈闪NaN)只跳过
+                    # 该拍继续录,绝不断段——此前vector()抛"动作必须为有限数值"直接
+                    # 判死整段(91.7%有效的段报废)。
+                    try:
+                        state=self.snapshot();state_at=time.monotonic();q=vector(state['position_rad'])
+                    except ValueError:
+                        self.skipped=(getattr(self,'skipped',0))+1;self.stop.wait(.02);continue
                     row={'index':len(rows),'timestamp_s':state_at-began,'utc':utc(),'joint_names':JOINT_NAMES,
                         'position_rad':q,'state_valid':bool(state['valid']),'state_feedback_age_s':state['feedback_age_s'],
                         'action_phase':ack['phase'],'action':ack['position_rad'],'action_seq':ack['seq'],'action_accepted_at':ack['accepted_at'],
@@ -146,7 +152,7 @@ class ActionRecorder:
                 count=sum(bool(v['valid']) for v in rows)
                 real_expert=self.session['spec']['mode']=='hardware' and self.session['spec']['source']=='leader'
                 eligible=bool(real_expert and len(rows)>=2 and count/len(rows)>=.9 and not self.errors)
-                quality={'samples':len(rows),'valid_samples':count,'errors':self.errors,'valid_fraction':count/len(rows) if rows else 0,'preview_errors':preview_errors,'previews':'deferred-to-trainer',
+                quality={'samples':len(rows),'valid_samples':count,'errors':self.errors,'skipped_samples':getattr(self,'skipped',0),'valid_fraction':count/len(rows) if rows else 0,'preview_errors':preview_errors,'previews':'deferred-to-trainer',
                     'timestamp_limitation':'cache receipt estimate; no sensor acquisition timestamp',
                     'alignment_bound_max_s':max((i['alignment_bound_s'] for v in rows for i in v['images'].values()),default=None)}
                 atomic_json(self.folder/'quality.json',quality)
