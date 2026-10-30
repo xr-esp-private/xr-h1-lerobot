@@ -29,19 +29,22 @@ class CaptureHold:
     def hold(self):
         with self.leader.lock:
             if self.error: raise ValueError(self.error)
-            if self.arms: return self.public()
             if self.leader.home.active: raise ValueError('回零尚未完成')
             profile=self.leader.calibration.active
             if self.leader.layout!=HANDHELD_LAYOUT or not profile: raise ValueError('需要已标定的官方示教臂')
-            now=self.clock(); pending={}
+            # 2026-10-30 现场修正:不再"有任一侧保持就整体早退"——轮次故障时常
+            # 留下只有一侧保持的半状态,早退使另一侧永远补不上,回HOME被"请先
+            # 等待双方示教臂保持确认"永久卡死。改为逐侧补齐:已在保持的侧不动,
+            # 缺失的侧按当前反馈锚定并保持。
+            now=self.clock()
             for side in ('left','right'):
+                if side in self.arms: continue
                 arm=self.leader.arms.get(side,{})
                 if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only') or profile['devices'].get(side)!=arm.get('device_id'):
                     raise ValueError(side+'：示教USB连接或绑定失效')
                 rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
                 for i,j in enumerate(rows,1): Homing.guard_sample(j,now,initial=True,index=i)
-                pending[side]={'phase':'PENDING','target':[j['raw_rad'] for j in rows], 'token':object(), 'began':now}
-            self.arms=pending
+                self.arms[side]={'phase':'PENDING','target':[j['raw_rad'] for j in rows], 'token':object(), 'leased':True,'began':now}
             return self.public()
 
     def hold_side(self,side):
