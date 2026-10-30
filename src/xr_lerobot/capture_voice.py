@@ -41,7 +41,11 @@ class CaptureVoice:
     def interrupt(self):
         with self.lock:
             self.generation+=1
-            if self.proc and self.proc.poll() is None:self.proc.terminate()
+            proc=self.proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:proc.wait(.5)
+            except Exception:proc.kill()
 
     def say(self, name, current=lambda:True):
         if name not in PROMPTS or not self.status()['available']:raise ValueError('本机语音文件或音频播放器未就绪，请安装pulseaudio-utils并试听')

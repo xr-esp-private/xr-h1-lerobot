@@ -254,7 +254,19 @@ class HandheldCapture:
             self.shutdown.wait(.04)
         raise ValueError(message or '等待状态确认超时或采集已取消')
 
-    def say(self,name,token):self.voice.say(name,lambda:self.current(token))
+    def say(self,name,token):self._announce(name,lambda:self.current(token))
+
+    def _announce(self,name,current):
+        """2026-10-30 现场修正:到位播报未结束时就开录,"可以开始录制了"挤不进
+        去(语音正在播放)报错把整轮杀死的根因——新语音自动打断旧语音重播,
+        语音层错误不再影响采集流程。"""
+        try:
+            self.voice.say(name,current)
+        except ValueError as exc:
+            if '语音正在播放' not in str(exc):raise
+            self.voice.interrupt();time.sleep(.3)
+            try:self.voice.say(name,current)
+            except Exception:pass
 
     def hold_settled(self):
         """回放/回位等待谓词:双方保持到位=成功;保持故障立即抛错交上层兜底,
@@ -796,7 +808,7 @@ class HandheldCapture:
             if self.state=='STOPPING':raise ValueError('本段已请求结束')
             return self.target.call('jobs/'+self.last_segment['dataset_id']).get('recording_ready')
         self.wait(recorder_ready,token,15)
-        self.voice.say('ready',lambda:self.current(token) and self.state=='RECORDING')
+        self._announce('ready',lambda:self.current(token) and self.state=='RECORDING')
 
     def record_stop(self,token):
         if self.config.get('single_side'):self.ensure_both_held(token)
