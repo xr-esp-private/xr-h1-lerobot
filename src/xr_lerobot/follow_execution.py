@@ -371,12 +371,18 @@ class Execution:
             elif self.audit and self.audit.failed.is_set():reason='diagnostic_audit_failed'
             elif self.recorder and self.recorder.failed.is_set():reason='recording_failed'
             elif self.clock()<self.deadline:
-                # 2026-10-27 用户要求：目标流暂时中断时保持等待恢复，不因断流判死会话；
-                # 只有目标仍在流动而驱动/状态异常时才立即结束。
+                # 2026-10-27 用户要求：目标流暂时中断时保持等待恢复，不因断流判死会话。
+                # 2026-10-30 现场定稿：CAN/驱动瞬断毛刺(百毫秒级)不判死——连续3次
+                # 检查(约3秒)都异常才结束会话,单次毛刺清零重计,录制不中断。
                 try:
                     state=self.snapshot(max_age=.05)
-                    if state.get('active_id')!=s['id'] or not state.get('valid'):reason='driver_ended_or_state_stale'
-                except Exception:reason='driver_unavailable'
+                    if state.get('active_id')!=s['id'] or not state.get('valid'):
+                        self.stale_polls=getattr(self,'stale_polls',0)+1
+                        if self.stale_polls>=3:reason='driver_ended_or_state_stale'
+                    else:self.stale_polls=0
+                except Exception:
+                    self.stale_polls=getattr(self,'stale_polls',0)+1
+                    if self.stale_polls>=3:reason='driver_unavailable'
             if reason:self._finish_locked(s,'FAILED',reason)
     def close(self):
         sid=self.live_id
