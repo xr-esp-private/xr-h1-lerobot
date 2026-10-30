@@ -111,7 +111,15 @@ class ActionRecorder:
                         sequences[c]=sequence
                     row['valid']=row['state_valid'] and bool(row['images']) and all(i['valid'] for i in row['images'].values())
                     if spec.get('handheld_capture'):
-                        try:feedback(row);grippers(row['gripper_position'])
+                        # 2026-10-30 用户工作流:单臂依次示教(另一臂连夹爪保持
+                        # 不动是常态)——保持哨兵-1按真实语义翻译成"当前实际
+                        # 开度"(保持=目标即现状),不再因未主动指令夹爪判无效。
+                        try:
+                            feedback(row)
+                            pos=row.get('gripper_position');opening=row.get('gripper_opening')
+                            if isinstance(pos,list) and isinstance(opening,list) and len(pos)==len(opening)==2:
+                                row['gripper_position']=[opening[i] if pos[i]==-1 else pos[i] for i in (0,1)]
+                            grippers(row['gripper_position'])
                         except ValueError:row['valid']=False
                     last_ack_seq=ack.get('seq',last_ack_seq)
                     for c,entry in row['images'].items():last_cam_seq[c]=entry['sequence']
