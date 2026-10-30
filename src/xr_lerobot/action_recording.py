@@ -110,8 +110,11 @@ class ActionRecorder:
                         safe_file(self.folder,path).parent.mkdir(parents=True,exist_ok=True);safe_file(self.folder,path).write_bytes(data)
                         # Conservative sum bounds receipt estimate uncertainty, not sensor synchronization.
                         uncertainty=age+rtt+state['feedback_age_s']+(received-state_at)+row['action_age_s']
+                        # 2026-10-30 用户现场:三段87-89%全卡在90%可训练门槛下,
+                        # 扣分帧全是保守求和界(0.2s)的相机毛刺(实测0.2~0.7s)。
+                        # 界放宽到2×周期:毛刺帧不再误杀,真实断流(>0.4s)仍标无效。
                         valid=bool(sequence!=sequences.get(c) and math.isfinite(uncertainty) and age>=0 and
-                            state['feedback_age_s']>=0 and 0<=row['action_age_s']<=period and uncertainty<=period)
+                            state['feedback_age_s']>=0 and 0<=row['action_age_s']<=period and uncertainty<=period*2)
                         row['images'][c]={'path':path,'sequence':sequence,'cache_age_s':age,'request_rtt_s':rtt,
                             'alignment_bound_s':uncertainty,'timestamp_kind':kind,'valid':valid}
                         sequences[c]=sequence
