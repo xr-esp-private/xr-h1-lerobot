@@ -154,7 +154,9 @@ class ActionRecorder:
                 preview_errors=[]
                 count=sum(bool(v['valid']) for v in rows)
                 real_expert=self.session['spec']['mode']=='hardware' and self.session['spec']['source']=='leader'
-                eligible=bool(real_expert and len(rows)>=2 and count/len(rows)>=.9 and not self.errors)
+                # 2026-10-30 用户定稿:不检测录制质量——真机示教数据一律
+                # 交训练;统计字段仅作信息保留,不再门禁类别。
+                eligible=bool(real_expert and len(rows)>=2)
                 quality={'samples':len(rows),'valid_samples':count,'errors':self.errors,'skipped_samples':getattr(self,'skipped',0),'valid_fraction':count/len(rows) if rows else 0,'preview_errors':preview_errors,'previews':'deferred-to-trainer',
                     'timestamp_limitation':'cache receipt estimate; no sensor acquisition timestamp',
                     'alignment_bound_max_s':max((i['alignment_bound_s'] for v in rows for i in v['images'].values()),default=None)}

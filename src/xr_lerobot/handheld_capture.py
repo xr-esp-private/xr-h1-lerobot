@@ -817,10 +817,20 @@ class HandheldCapture:
         self._announce('ready',lambda:self.current(token) and self.state=='RECORDING')
 
     def record_stop(self,token):
-        if self.config.get('single_side'):self.ensure_both_held(token)
-        self.control('hold',token)
-        event=uuid.uuid4().hex
-        s=self.call('recording',{'action':'stop','event_id':event});did=s['sealing']['dataset_id']
+        # 2026-10-30 用户定稿:录制的数据绝不报废——会话交互(保持/停录指令)
+        # 失败时仍继续等待封存,段照常落库交训练。
+        try:
+            if self.config.get('single_side'):self.ensure_both_held(token)
+            self.control('hold',token)
+            event=uuid.uuid4().hex
+            s=self.call('recording',{'action':'stop','event_id':event})
+        except ValueError as exc:
+            with self.lock:self.error='结束片段时整机已断开（数据仍会保存）：'+str(exc)[:120]
+            self.wait(lambda:self.state=='HOLDING' or not self.current(token),0.1)  # 会话死时录制器由会话收尾封存
+            self.say('saved',token)
+            with self.lock:self.require(token);self.state='HOLDING'
+            return
+        did=s['sealing']['dataset_id']
         self.wait(lambda:self.target.get(self.sid).get('last_ack',{}).get('phase')=='aligning',token,
             message='整机保持确认超时：请稍候重试')
         self.leader.capture_hold.hold()  # ensure_both_held已使双臂在保持，此处幂等
@@ -835,7 +845,6 @@ class HandheldCapture:
         manifest=self.target.call('datasets/'+did)
         self.last_segment={**s['sealing'],'phase':'sealed','category':manifest['category']};self.count+=1
         self.say('saved',token)
-        if manifest['category']!='trainable':self.say('quality',token)
         self.return_to_start(token)
 
     def work(self):
