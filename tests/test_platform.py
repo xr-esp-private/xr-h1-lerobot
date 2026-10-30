@@ -97,6 +97,7 @@ def test_trainable_validation(p):
     put_chunk(p, u["id"], 0, 0, b"hello", hashlib.sha256(b"hello").hexdigest(), "owner")
     commit_upload(p, u["id"], "owner")  # 原始片段:入库成功
     m2 = manifest()
+    m2["episode_id"] = m2["episode_id"] + "-lerobot"  # 避免与上一条同ID
     m2["category"] = "trainable"
     m2["files"] = [{"path": "lerobot/meta/info.json", "size": 5, "sha256": hashlib.sha256(b"hello").hexdigest()}]
     u2 = create_upload(p, m2, "owner")
