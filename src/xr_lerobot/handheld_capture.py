@@ -667,7 +667,7 @@ class HandheldCapture:
             with self.leader.lock:self.leader.capture_hold.cancel_return(clear_error=True)
             with self.lock:self.error='轨迹返回未完成（'+str(exc)[:120]+'）：已就地保持，请手动搬回；本轮不中断'
         else:
-            if not forward:self.say('at_start',token)
+            self.say('at_start',token)
         self.control('hold',token)
         self.wait(lambda:self.target.get(self.sid).get('last_ack',{}).get('phase')=='aligning',token,30,
             message='整机保持确认超时')
@@ -684,9 +684,11 @@ class HandheldCapture:
         self.replay_return(token,traj,forward=True)
 
     def return_to_start(self,token):
+        # 2026-10-29 用户:启用本轮/每段结束应回到作业姿态(开录起点,轨迹末帧),
+        # 不是回HOME——HOME仅用于卸力前回位与"整机回HOME"。
         traj=(self.round_pose or {}).get('return_trajectory') if self.config.get('single_side') else None
         if traj and (len(traj.get('left') or [])>=2 or len(traj.get('right') or [])>=2):
-            return self.replay_return(token,traj)
+            return self.replay_return(token,traj,forward=True)
         capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],self.target.driver_state())
         with self.lock:self.require(token);self.state='RETURNING'
         self.say('returning',token)
@@ -992,12 +994,12 @@ class HandheldCapture:
                 entry=min(range(len(mapped[side])),key=lambda k:dist(mapped[side][k]))
                 seq=mapped[side][entry::-1]  # 向HOME(首帧)截取,不造访作业姿态端
             segments[side]=[cur]+[list(w) for w in seq]
-        # 2026-10-29 修正:驱动ExecuteTrajectory超时上限60s——按路径长度自适应
-        # 提速(0.10~0.20rad/s)把总时长压在45s内,仍超则抽稀途经点(保首末)。
+        # 2026-10-29 修正:直接用足驱动策略上限10°/s(0.1745rad/s,与联动跟随
+        # 同速);路径长到45s跑不完才抽稀途经点(保首末)。
         def path_len(pts):return sum(max(abs(a-b) for a,b in zip(p,q)) for p,q in zip(pts,pts[1:]))
+        velocity=.1745
         for _ in range(4):
             longest=max(path_len(segments[side]) for side in ('left','right'))
-            velocity=max(.10,min(.20,longest/45.))
             if longest/velocity<=45.:break
             for side in ('left','right'):  # 抽稀:隔点保留,首末不动
                 pts=segments[side]
@@ -1007,7 +1009,7 @@ class HandheldCapture:
             positions=segments[side];times=[0.]
             for prev,wp in zip(positions,positions[1:]):
                 delta=max(abs(a-b) for a,b in zip(prev,wp))
-                times.append(times[-1]+max(.1,delta/velocity))
+                times.append(times[-1]+max(.08,delta/velocity))
             out[side]={'positions':positions,'times':[round(t,3) for t in times]}
         return out
 
