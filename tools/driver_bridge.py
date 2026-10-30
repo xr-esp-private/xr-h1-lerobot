@@ -140,6 +140,14 @@ def _stream_operation(backend, request):
         if set(sides)!= {'left','right'}:raise ValueError('需要双侧轨迹数据')
         velocity=finite(request.get('velocity',.10))
         if not .01745329252<=velocity<=.1745329252:raise ValueError('轨迹速度参数错误')
+        # 2026-10-30 用户定稿:途经点逐关节钳位进软限位(与流目标钳位语义一致),
+        # 不再因个别点超限被驱动整条拒收(target_outside_soft_limits)。
+        state0=json.loads(backend.call('GetState')[0])
+        limits={}
+        for j in state0.get('joints',[]):
+            lo,hi=j.get('joint_minimum_rad'),j.get('joint_maximum_rad')
+            if lo is not None and hi is not None:limits[(j['side'],j['index'])]=(float(lo),float(hi))
+        clamped=0
         results=[];longest=0.
         for side in ('left','right'):
             wp=sides[side]
@@ -147,6 +155,12 @@ def _stream_operation(backend, request):
             positions=[[finite(v) for v in row] for row in wp.get('positions',[])]
             if len(times)<2 or len(positions)!=len(times) or any(len(r)!=7 for r in positions):
                 raise ValueError(side+'：轨迹需要≥2个途经点且每点7关节')
+            for row in positions:
+                for i in range(7):
+                    bound=limits.get((side,i+1))
+                    if bound:
+                        v=min(bound[1],max(bound[0],row[i]))
+                        if v!=row[i]:clamped+=1;row[i]=v
             flat=[v for row in positions for v in row];feed=[0.]*len(flat)
             timeout=int(min(58000,max(3000,(times[-1]+10.)*1000)))  # 驱动上限60s,留余量
             # 2026-10-29 修正:'@ad'是C侧g_variant_get的写法;PyGObject构造需
@@ -164,7 +178,7 @@ def _stream_operation(backend, request):
             if all(not state.get('active_commands',{}).get(s) for s in ('left','right')):
                 off=max(abs(j.get('joint_position_rad',1.)-sides[j['side']]['positions'][-1][j['index']-1])
                         for j in state.get('joints',[]) if j['index']<=7)
-                if off<.08:return {'accepted':True,'sides':results,'max_offset_rad':off}
+                if off<.08:return {'accepted':True,'sides':results,'max_offset_rad':off,'clamped_points':clamped}
                 raise ValueError('沿轨迹返回未到位(最大偏差%.3frad),请检查负载后重试'%off)
             _time.sleep(.2)
         raise ValueError('沿轨迹返回超时未完成')
