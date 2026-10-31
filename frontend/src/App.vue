@@ -116,11 +116,18 @@ async function pullPicked(){
  openPopup('pull-progress','批量取回')
  pullProgress.value={show:false,done:0,total:ids.length,finished:false,ok:0,fail:0}
  let ok=0,fail=0
- for(let i=0;i<ids.length;i++){
-  try{await api(scoped('transfers'),'POST',{episode_id:ids[i],target_device_id:target.value||identity.value.device_id,kind:'dataset'});ok++}
-  catch{fail++}
-  pullProgress.value={show:false,done:i+1,total:ids.length,finished:i+1>=ids.length,ok,fail}
-  await refresh()
+ try{
+  const r=await api(scoped('transfers/batch'),'POST',{episode_ids:ids,target_device_id:target.value||identity.value.device_id,kind:'dataset'})
+  ok=r.created||ids.length;fail=r.failed||0
+  pullProgress.value={show:false,done:ids.length,total:ids.length,finished:true,ok,fail}
+ }catch(e:any){
+  // 旧采集端无batch接口:回退逐个创建
+  for(let i=0;i<ids.length;i++){
+   try{await api(scoped('transfers'),'POST',{episode_id:ids[i],target_device_id:target.value||identity.value.device_id,kind:'dataset'});ok++}
+   catch{fail++}
+   pullProgress.value={show:false,done:i+1,total:ids.length,finished:i+1>=ids.length,ok,fail}
+   await refresh()
+  }
  }
  busy.value=false;picked.value=new Set()
 }

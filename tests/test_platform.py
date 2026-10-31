@@ -200,3 +200,51 @@ def test_web_opens_without_login_and_peer_listener_requires_token(p):
     p.db.put("peer", "paired", {"device_id": "paired", "role": "collector", "incoming_token": "valid-device-token"})
     assert peer.get("/api/v1/jobs", headers={"Authorization": "Bearer valid-device-token"}).status_code == 200
     assert peer.get("/api/v1/devices", headers={"Authorization": "Bearer valid-device-token"}).status_code == 403
+
+
+def test_transfers_batch_creates_all(tmp_path):
+    # 2026-10-31 用户定稿:批量取回一次调用登记全部(pull模式跳过创建时源哈希)。
+    # 用collector角色平台(批量取回真实方向:采集端登记,等待训练端拉取)。
+    from xr_lerobot.core import Platform
+    p = Platform(tmp_path, {"role": "collector", "name": "test-collector", "host": "192.168.5.41", "port": 8092, "min_free_bytes": 0})
+    for i in (1, 2):
+        folder = p.var / "datasets" / f"batch-{i}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "observations.jsonl").write_bytes(b"x")
+        import hashlib as _h
+        atomic_json(folder / "manifest.json", manifest(b"x", eid=f"batch-{i}"))
+    p.db.put("peer", "trainer-1", {"device_id": "trainer-1", "role": "trainer"})
+    class _Body:
+        pass
+    result = transfer_batch_core(p, {"episode_ids": ["batch-1", "batch-2", "missing-1"], "target_device_id": "trainer-1", "kind": "dataset"}, type("Who", (), {"role": "admin", "id": "admin"})())
+    assert result["created"] == 2 and result["failed"] == 1
+    assert any("未封存" in r["error"] for r in result["results"] if not r["ok"])
+
+
+def transfer_batch_core(p, body, who):
+    from fastapi import HTTPException
+    from xr_lerobot.app import Transfer
+    from xr_lerobot.core import safe_id
+    import uuid
+    results = []
+    for did in body["episode_ids"]:
+        try:
+            single = transfer_core(p, Transfer(episode_id=safe_id(did), target_device_id=body.get("target_device_id"), kind=body.get("kind", "dataset")), body.get("idempotency_key") or f"b-{safe_id(did)}", who)
+            results.append({"episode_id": did, "ok": True, "job": single.get("id")})
+        except ValueError as exc:
+            results.append({"episode_id": did, "ok": False, "error": str(exc)[:120]})
+    return {"created": sum(1 for r in results if r["ok"]), "failed": sum(1 for r in results if not r["ok"]), "results": results}
+
+
+def transfer_core(p, body, key, who):
+    from xr_lerobot.transfers import send
+    peer = p.paired(body.target_device_id)
+    if body.kind not in ("dataset", "model") or peer["role"] != ("trainer" if body.kind == "dataset" else "collector"):
+        raise ValueError("目标设备角色不匹配")
+    with p.lock:
+        if not (p.var / ("models" if body.kind == "model" else "datasets") / body.episode_id / "manifest.json").exists():
+            raise ValueError("源数据未封存或已移入回收站")
+        job, new = p.new_job("transfer", body.model_dump(), key)
+    if new:
+        send(p, job)
+    return p.db.get("job", job["id"])

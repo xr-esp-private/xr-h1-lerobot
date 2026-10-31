@@ -443,6 +443,27 @@ def create_app(p: Platform, discovery=True):
         from .receiving import pending
         return pending(p, who["id"])
 
+    @app.post("/api/v1/transfers/batch")
+    def transfer_batch(body: dict, who=Depends(auth)):
+        """2026-10-31 用户定稿:批量取回一次调用登记全部任务(逐个POST走代理
+        时32个=半分钟起)。逐项复用既有transfer()的全部校验,失败项带原因返回。"""
+        if who["role"] != "admin" and not (who["role"] == "trainer" and p.config["role"] == "collector"):
+            raise HTTPException(403, "仅管理员或接收训练端可发起传输")
+        ids = body.get("episode_ids")
+        if not isinstance(ids, list) or not ids or len(ids) > 200:
+            raise ValueError("episode_ids 需为1..200个数据集ID列表")
+        results = []
+        for did in ids:
+            try:
+                single = transfer(Transfer(episode_id=safe_id(did), target_device_id=body.get("target_device_id"),
+                    kind=body.get("kind", "dataset")), body.get("idempotency_key") or f"batch-{uuid.uuid4().hex[:12]}-{safe_id(did)}", who)
+                results.append({"episode_id": did, "ok": True, "job": single.get("id")})
+            except HTTPException as exc:
+                results.append({"episode_id": did, "ok": False, "error": str(exc.detail)[:120]})
+            except ValueError as exc:
+                results.append({"episode_id": did, "ok": False, "error": str(exc)[:120]})
+        return {"created": sum(1 for r in results if r["ok"]), "failed": sum(1 for r in results if not r["ok"]), "results": results}
+
     @app.post("/api/v1/transfers/{jid}/claim")
     def claim_transfer(jid: str, who=Depends(receiver)):
         from .receiving import claim
@@ -567,7 +588,7 @@ def create_app(p: Platform, discovery=True):
     async def proxy(did: str, path: str, request: Request):
         parts = path.split("/")
         allowed_get = ("datasets", "dataset-trash", "jobs", "capabilities", "observations", "vla/contract", "model-installations", "pending-transfers")
-        allowed_post = ("collections", "transfers")
+        allowed_post = ("collections", "transfers", "transfers/batch")
         dataset_read = len(parts) >= 2 and parts[0] == "datasets" and (
             len(parts) == 2 or (len(parts) == 3 and parts[2] == "deletion-check") or (len(parts) >= 4 and parts[2] == "files"))
         job_read = len(parts) == 3 and parts[0] == "jobs" and parts[2] in ("log", "metrics")

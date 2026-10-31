@@ -139,9 +139,14 @@ def send(p, job):
     source = p.var / ("models" if kind == "model" else "datasets") / safe_id(spec["episode_id"])
     manifest = json.loads((source / "manifest.json").read_text())
     validate_manifest(manifest)
-    for f in manifest["files"]:
-        if digest(safe_file(source, f["path"])) != f["sha256"]:
-            raise ValueError("源文件哈希变化")
+    # 2026-10-31 用户定稿:批量取回要秒级创建——pull模式跳过创建时的全量源
+    # 哈希(此前每个数据集在ARM上哈希~数秒,32个=数分钟)。完整性由接收端
+    # 双重校验保证(整包sha256+逐文件哈希),源端在prepare时若文件缺失会报错。
+    pull_mode = kind == "dataset" and p.config["role"] == "collector"
+    if not pull_mode:
+        for f in manifest["files"]:
+            if digest(safe_file(source, f["path"])) != f["sha256"]:
+                raise ValueError("源文件哈希变化")
     if p.stops[jid].is_set():
         p.update_job(jid, state="CANCELLED")
         return
