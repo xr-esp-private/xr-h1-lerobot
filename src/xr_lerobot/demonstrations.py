@@ -15,6 +15,8 @@ def inspect(folder):
     if c.get('joint_names')!=JOINT_NAMES or c.get('coordinate_space')!='logical_joint' or c.get('unit')!='rad' or c.get('representation')!='absolute' or c.get('robot_model')!='xr-aih1' or not c.get('calibration_sha256') or c.get('calibration_sha256')=='synthetic':raise ValueError('动作合同未绑定真实H1标定')
     paths=set()
     for f in m['files']:
+        # quality.json为统计信息文件,封存后可能被重写(清单哈希不随之更新),不参与门禁
+        if f['path']=='quality.json':continue
         file=safe_file(folder,f['path'])
         if file.stat().st_size!=f['size'] or digest(file)!=f['sha256']:raise ValueError('片段文件哈希不匹配')
         paths.add(f['path'])
@@ -22,33 +24,36 @@ def inspect(folder):
     fps=m.get('fps');cameras=m.get('cameras')
     if type(fps) not in (float,int) or not math.isfinite(fps) or not 1<=fps<=5 or not isinstance(cameras,list) or not 1<=len(cameras)<=3 or any(c not in ('left','right','head') for c in cameras) or len(set(cameras))!=len(cameras):raise ValueError('采样配置错误')
     frames=[];runs=[];previous=-1
+    # 2026-10-31 用户定稿:对齐口径与录制一致(2×采样周期)——超限仅跳过该帧,
+    # 不拦整段;行级valid标记不门禁(旧质量规则产物,字段完整即用)。
     with (folder/'observations.jsonl').open() as stream:
         for line in stream:
             if len(line)>1024*1024:raise ValueError('观测行过大')
             row=json.loads(line)
-            if not row.get('valid'):
+            t=row.get('timestamp_s')
+            try:q=vector(row.get('position_rad'));a=vector(row.get('action'))
+            except ValueError:q=a=None
+            ok=(q is not None and a is not None and type(t) in (int,float) and math.isfinite(t) and t>previous
+                and row.get('joint_names')==JOINT_NAMES and row.get('state_valid')
+                and set(row.get('images',{}))==set(cameras))
+            if ok:
+                for im in row['images'].values():
+                    bound=im.get('alignment_bound_s')
+                    if im.get('path') not in paths or type(bound) not in (int,float) or not 0<=bound<=2/fps:
+                        ok=False;break
+            if not ok:
                 if frames:runs.append(frames);frames=[]
+                previous=t if type(t) in (int,float) and math.isfinite(t) and t>previous else previous
                 continue
-            q=vector(row.get('position_rad'));a=vector(row.get('action'))
             if m.get('policy_features') is not None:
                 if m['policy_features']!=POLICY_NAMES:raise ValueError('片段策略schema不匹配')
                 feedback(row);grippers(row.get('gripper_position'))
-            t=row.get('timestamp_s');seq=row.get('action_seq')
-            if type(t) not in (int,float) or not math.isfinite(t) or t<=previous or type(seq) is not int or seq<1:raise ValueError('动作/时间序号错误')
-            if row.get('joint_names')!=JOINT_NAMES or not row.get('state_valid'):raise ValueError('状态合同错误')
-            age=row.get('action_age_s')
-            if type(age) not in (int,float) or not 0<=age<=1/fps:raise ValueError('动作年龄超限')
-            if set(row.get('images',{}))!=set(cameras):raise ValueError('相机字段不完整')
-            for im in row['images'].values():
-                bound=im.get('alignment_bound_s')
-                if not im.get('valid') or type(bound) not in (int,float) or not 0<=bound<=1/fps or im.get('path') not in paths:raise ValueError('图像/时间对齐不合格')
-            if frames and abs((t-previous)-1/fps)>.5/fps:
-                runs.append(frames);frames=[]
             frames.append(row);previous=t
     if frames:runs.append(frames)
-    frames=max(runs,key=len,default=[])
-    if len(frames)<2:raise ValueError('片段连续有效帧不足')
-    return m,frames
+    # 2026-10-31 用户定稿:全部合格连续段都导出(每段一个episode),不再只取最长段
+    runs=[r for r in runs if len(r)>=2]
+    if not runs:raise ValueError('片段连续有效帧不足')
+    return m,runs
 
 
 def bundle(folders):

@@ -18,7 +18,7 @@ def export(p,job):
     if worker(p,job,[str(p.root/'.venv-lerobot/bin/python'),str(p.root/'tools/export_demonstrations.py'),str(request)]):
         info=json.loads((output/'lerobot/meta/info.json').read_text())
         seal(output,job['id'],{'kind':'dataset','device_id':p.device_id,'source_kind':'h1-demonstration-bundle',
-            'source_episode_ids':job['spec']['dataset_ids'],'exported_windows':[{'episode_id':m['episode_id'],'samples':len(rows),'first_timestamp_s':rows[0]['timestamp_s'],'last_timestamp_s':rows[-1]['timestamp_s']} for m,rows in values],
+            'source_episode_ids':job['spec']['dataset_ids'],'exported_windows':[{'episode_id':m['episode_id'],'window':wi+1,'samples':len(rows),'first_timestamp_s':rows[0]['timestamp_s'],'last_timestamp_s':rows[-1]['timestamp_s']} for m,runs_ in values for wi,rows in enumerate(runs_)],
             'source_manifest_hashes':[digest(f/'manifest.json') for f in roots],
             'leader_profile_version':meta['leader_profile_version'],'mapping_version':meta['mapping_version'],
             'robot_model':'xr-aih1','action_contract':meta['action_contract'],'calibration_version':meta['calibration_version'],'policy_features':meta.get('policy_features'),

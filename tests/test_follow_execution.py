@@ -149,6 +149,24 @@ def test_expert_export_contract_and_corruption(tmp_path):
     with pytest.raises(ValueError,match='哈希'):inspect(a)
 
 
+def test_export_alignment_matches_recorder_and_skips_bad_frame(tmp_path):
+    """2026-10-31定稿:对齐界=2×周期(与录制一致),超限帧跳过不拦整段;行级valid不门禁。"""
+    p=platform(tmp_path,'trainer');a=expert_fixture(p,'a')
+    rows=[json.loads(l) for l in (a/'observations.jsonl').read_text().splitlines()]
+    rows[2]['valid']=False                                   # 旧质量标记,字段完整→保留(处于合格连续段内)
+    rows[1]['images']['left']['alignment_bound_s']=.45       # 超2×周期(5fps→0.4s)→仅跳过该帧
+    (a/'observations.jsonl').write_text(''.join(json.dumps(v)+'\n' for v in rows))
+    m=json.loads((a/'manifest.json').read_text())
+    v=a/'observations.jsonl'
+    for f in m['files']:
+        if f['path']=='observations.jsonl':f.update(size=v.stat().st_size,sha256=digest(v))
+    atomic_json(a/'manifest.json',m)
+    mm,runs=inspect(a)
+    ts=[f['timestamp_s'] for r in runs for f in r]
+    assert rows[1]['timestamp_s'] not in ts and rows[2]['timestamp_s'] in ts
+    assert ts==pytest.approx([.4,.6]) and all(len(r)>=2 for r in runs)
+
+
 def test_sender_cancel_does_not_leave_active_session(tmp_path):
     p=platform(tmp_path,'trainer');target=LocalTarget(p)
     spec={'mode':'rehearsal','source':'synthetic','task':'test','duration_s':1,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':500}
