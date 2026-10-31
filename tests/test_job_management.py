@@ -174,3 +174,15 @@ def test_receive_retry_tombstones_prior_and_transfer_cleanup(setup):
     assert c.post(f"/api/v1/jobs/{prior['id']}/retry", json={}).status_code == 409
     p.update_job(new["id"], state="RETRYABLE", error="rsync退出码23")
     assert c.post(f"/api/v1/jobs/{new['id']}/delete", json={"confirm": True, "job_id": new["id"]}).status_code == 200
+
+
+def test_dataset_export_retry_tombstones_prior(setup):
+    """示教导出任务失败后可重试,旧记录同样立即接管消失。"""
+    p, c, j, folder = setup
+    prior, _ = p.new_job("dataset-export", {"dataset_ids": ["a" * 32, "b" * 32]})
+    p.update_job(prior["id"], state="FAILED", error="导出失败：测试")
+    r = c.post(f"/api/v1/jobs/{prior['id']}/retry", json={})
+    assert r.status_code == 200 and r.json()["id"] != prior["id"]
+    ids = [x["id"] for x in c.get("/api/v1/jobs").json()]
+    assert prior["id"] not in ids
+    assert c.post(f"/api/v1/jobs/{prior['id']}/retry", json={}).status_code == 409

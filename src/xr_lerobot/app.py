@@ -683,6 +683,14 @@ def create_app(p: Platform, discovery=True):
             from .job_management import cleanup
             cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
             return new
+        if prior["kind"] == "dataset-export":
+            from .exporting import export
+            with p.lock:
+                new, _ = p.new_job("dataset-export", prior["spec"])
+            p.launch(new, lambda j: export(p, j))
+            from .job_management import cleanup
+            cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
+            return new
         if prior["kind"] != "transfer":
             raise ValueError("该任务不可重试")
         with p.lock:
