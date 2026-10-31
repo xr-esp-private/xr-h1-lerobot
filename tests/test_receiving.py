@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from xr_lerobot.app import create_app
 from xr_lerobot.core import CHUNK, Platform, atomic_json
-from xr_lerobot.receiving import acknowledge, claim, manifest_hash, pending, receive
+from xr_lerobot.receiving import acknowledge, batch_receive, claim, manifest_hash, pending, receive
 from xr_lerobot.transfers import commit_upload, create_upload, put_chunk, send
 from test_platform import manifest, p, client_for
 
@@ -167,3 +167,50 @@ def test_expired_code_and_identity_mismatch(p):
     remote["fingerprint"] = "0" * 64
     response = client.post("/api/v1/pairings/accept", json={"code": code, "identity": remote, "cert": other.cert.read_text(), "incoming_token": "f" * 32})
     assert response.status_code == 409 and not p.db.all("peer")
+
+
+def test_batch_archive_pull_end_to_end(p, tmp_path):
+    # 2026-10-31 用户定稿:批量取回=一次打包全部→单流下载→sha校验→拆包入库。
+    from xr_lerobot.core import Platform
+    from xr_lerobot.app import create_app
+    source = Platform(tmp_path / "src-batch", {**p.config, "role": "collector"})
+    for i in (1, 2):
+        folder = source.var / "datasets" / f"batch-{i}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "observations.jsonl").write_bytes(f"data-{i}".encode())
+        atomic_json(folder / "manifest.json", manifest(f"data-{i}".encode(), eid=f"batch-{i}"))
+    source.db.put("peer", p.device_id, {"device_id": p.device_id, "role": "trainer", "incoming_token": "receiver-auth", "outgoing_token": "unused"})
+    p.db.put("peer", source.device_id, {"device_id": source.device_id, "role": "collector"})
+    client = TestClient(create_app(source, discovery=False))
+    client.headers["Authorization"] = "Bearer receiver-auth"
+    prep = client.post("/api/v1/datasets/batch-archive-prepare", json={"episode_ids": ["batch-1", "batch-2"]})
+    assert prep.status_code == 200, prep.text
+    info = prep.json()
+    assert info["size"] > 0 and len(info["datasets"]) == 2
+    # 单流Range下载模拟
+    import httpx as _hx
+    class _C:
+        def post(self, url, json=None):
+            if "batch-archive-prepare" in url:
+                return _hx.Response(200, json=info, request=_hx.Request("POST", url))
+            return _hx.Response(200, json={}, request=_hx.Request("POST", url))
+        def stream(self, method, url, **kw):
+            r = client.get("/api/v1/datasets/batch-archive/" + info["key"], headers=kw.get("headers") or {})
+            class _R:
+                status_code = r.status_code
+                headers = r.headers
+                def iter_bytes(self, n):
+                    yield r.content
+            import contextlib
+            @contextlib.contextmanager
+            def _ctx():
+                yield _R()
+            return _ctx()
+    p.peer_client = lambda peer, **k: nullcontext(_C())
+    job, _ = p.new_job("receive", {"source_device_id": source.device_id, "episode_ids": ["batch-1", "batch-2"], "mode": "batch"})
+    batch_receive(p, job)
+    state = p.db.get("job", job["id"])
+    assert state["state"] == "SUCCEEDED"
+    for i in (1, 2):
+        assert (p.var / "datasets" / f"batch-{i}" / "observations.jsonl").read_bytes() == f"data-{i}".encode()
+        assert (p.var / "datasets" / f"batch-{i}" / "manifest.json").exists()

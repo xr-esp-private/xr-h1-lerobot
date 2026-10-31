@@ -359,6 +359,52 @@ def create_app(p: Platform, discovery=True):
         return FileResponse(tar_path, media_type="application/x-tar",
             headers={"X-Archive-Excluded": ",".join(sorted(excluded))})
 
+    @app.post("/api/v1/datasets/batch-archive-prepare", dependencies=[Depends(auth)])
+    def datasets_batch_archive_prepare(body: dict):
+        # 2026-10-31 用户定稿:批量取回=整机一次打包全部选中数据集为单一tar,
+        # 边打包边算sha(无二次读盘),一条流拉回后整体校验+按数据集拆包。
+        import tarfile, hashlib as _h, uuid as _u
+        ids = body.get("episode_ids")
+        if not isinstance(ids, list) or not ids or len(ids) > 200:
+            raise ValueError("episode_ids 需为1..200个数据集ID列表")
+        key = _u.uuid4().hex[:16]
+        tmp = p.var / "tmp"; tmp.mkdir(exist_ok=True)
+        tar_path = tmp / f"batch-{key}.tar"
+        class _Hashing:
+            def __init__(self, raw):self._raw=raw;self.h=_h.sha256();self.size=0
+            def write(self, data):self.h.update(data);self.size+=len(data);return self._raw.write(data)
+            def flush(self):self._raw.flush()
+            def tell(self):return self.size
+        datasets = []
+        with open(tar_path, "wb") as raw:
+            out = _Hashing(raw)
+            with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as tar:
+                for did in ids:
+                    safe_id(did)
+                    folder = p.var / "datasets" / safe_id(did)
+                    manifest = json.loads((folder / "manifest.json").read_text())
+                    excluded = {f["path"] for f in manifest["files"] if f["path"].endswith(".mp4")}
+                    for entry in manifest["files"]:
+                        if entry["path"] in excluded: continue
+                        path = safe_file(folder, entry["path"])
+                        if path.is_file():
+                            tar.add(path, arcname=f"{safe_id(did)}/{entry['path']}", recursive=False)
+                    tar.add(folder / "manifest.json", arcname=f"{safe_id(did)}/manifest.json", recursive=False)
+                    datasets.append({"episode_id": did, "files": len(manifest["files"]) - len(excluded)})
+        return {"key": key, "size": out.size, "sha256": out.h.hexdigest(), "datasets": datasets}
+
+    @app.get("/api/v1/datasets/batch-archive/{key}", dependencies=[Depends(auth)])
+    def datasets_batch_archive(key: str):
+        tar_path = p.var / "tmp" / f"batch-{safe_id(key)}.tar"
+        if not tar_path.is_file():
+            raise HTTPException(404, "打包不存在或已清理")
+        return FileResponse(tar_path, media_type="application/x-tar")
+
+    @app.post("/api/v1/datasets/batch-archive-cleanup/{key}", dependencies=[Depends(auth)])
+    def datasets_batch_archive_cleanup(key: str):
+        (p.var / "tmp" / f"batch-{safe_id(key)}.tar").unlink(missing_ok=True)
+        return {"cleaned": True}
+
     @app.post("/api/v1/datasets/{did}/archive-cleanup", dependencies=[Depends(auth)])
     def dataset_archive_cleanup(did: str):
         tar_path = p.var / "tmp" / (safe_id(did) + ".tar")
@@ -442,6 +488,24 @@ def create_app(p: Platform, discovery=True):
     def pending_transfers(who=Depends(receiver)):
         from .receiving import pending
         return pending(p, who["id"])
+
+    @app.post("/api/v1/batch-pull", dependencies=[Depends(auth)])
+    def batch_pull(body: dict, who=Depends(auth)):
+        """2026-10-31 用户定稿:批量取回单任务入口——整机一次打包全部选中,
+        单流断点续传拉回+校验拆包。一条receive任务覆盖全部,传输页一个进度条。"""
+        if p.config["role"] != "trainer":
+            raise HTTPException(403, "仅训练端可批量取回")
+        ids = body.get("episode_ids")
+        source = body.get("source_device_id")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 200:
+            raise ValueError("episode_ids 需为1..200个数据集ID列表")
+        peer = p.paired(source)
+        if not peer or peer["role"] != "collector":
+            raise ValueError("请提供已配对的采集端")
+        job, _ = p.new_job("receive", {"source_device_id": source, "episode_ids": ids, "mode": "batch"})
+        from .receiving import batch_receive
+        p.launch(job, batch_receive)
+        return {"job_id": job["id"], "count": len(ids)}
 
     @app.post("/api/v1/transfers/batch")
     def transfer_batch(body: dict, who=Depends(auth)):

@@ -197,6 +197,108 @@ def poll(p, peer, client):
             p.launch(job, lambda j: receive(p, j))
 
 
+def batch_receive(p, job):
+    """2026-10-31 用户定稿的批量取回:整机一次打包全部选中→单流Range下载
+    (断点续传+退避重试自愈)→整包sha256校验→按数据集拆包(逐文件哈希)→
+    入库→本地预览。一条任务覆盖全部,不再逐数据集登记领取。"""
+    import tarfile, random, shutil, hashlib as _h
+    from .dataset_management import deleted
+    from .core import atomic_json
+    jid, spec = job["id"], job["spec"]
+    peer = p.paired(spec["source_device_id"])
+    ids = spec.get("episode_ids") or []
+    with p.peer_client(peer, read_timeout=120) as client:
+        prep = client.post("/api/v1/datasets/batch-archive-prepare", json={"episode_ids": ids})
+        if prep.status_code in (404, 405):
+            p.update_job(jid, state="RETRYABLE", error="整机暂不支持批量取回，请逐个取回")
+            return
+        prep.raise_for_status()
+        info = prep.json()
+        key, total, bundle_sha = info["key"], info["size"], info["sha256"]
+        staging = p.var / "uploads" / f"batch-{key}.stage"
+        if staging.exists(): shutil.rmtree(staging)
+        staging.mkdir(parents=True)
+        tar_path = staging / "bundle.tar"
+        p.update_job(jid, state="TRANSFERRING", total_bytes=total, bytes_received=0, progress=0)
+        try:
+            while True:
+                offset = tar_path.stat().st_size if tar_path.exists() else 0
+                if offset >= total: break
+                try:
+                    with client.stream("GET", f"/api/v1/datasets/batch-archive/{key}",
+                            headers={"Range": f"bytes={offset}-"}) as stream:
+                        if stream.status_code not in (200, 206):
+                            raise OSError(f"批量包响应{stream.status_code}")
+                        with open(tar_path, "ab") as out:
+                            for piece in stream.iter_bytes(512 * 1024):
+                                if p.closing.is_set() or p.stops[jid].is_set():
+                                    raise ValueError("接收已中断；可重新发送续传")
+                                out.write(piece)
+                                p.update_job(jid, bytes_received=tar_path.stat().st_size,
+                                    progress=round(95 * tar_path.stat().st_size / max(1, total)))
+                except ValueError: raise
+                except Exception:
+                    if p.closing.is_set() or p.stops[jid].is_set(): raise
+                    time.sleep(min(15., 1. + random.random() * 2))
+            if tar_path.stat().st_size != total:
+                raise ValueError("批量包下载不完整")
+            p.update_job(jid, state="VERIFYING")
+            h = _h.sha256()
+            with open(tar_path, "rb") as f:
+                for block in iter(lambda: f.read(4 * 1024 * 1024), b""): h.update(block)
+            if h.hexdigest() != bundle_sha:
+                raise ValueError("整包sha256校验失败")
+            # 拆包: {episode_id}/manifest.json + {episode_id}/files…
+            members = {}
+            with tarfile.open(tar_path, "r:") as tar:
+                for m in tar.getmembers():
+                    if m.isfile() and "/" in m.name:
+                        members[m.name] = m
+                done = []
+                for did in ids:
+                    episode = safe_id(did)
+                    if deleted(p, episode):
+                        done.append((did, "已删除跳过")); continue
+                    mroot = members.get(f"{episode}/manifest.json")
+                    if mroot is None:
+                        done.append((did, "包内无数据跳过")); continue
+                    manifest = json.loads(tar.extractfile(mroot).read())
+                    entries = {f["path"]: f for f in manifest["files"] if not f["path"].endswith(".mp4")}
+                    target = p.var / "datasets" / episode
+                    if target.exists():
+                        if json.loads((target / "manifest.json").read_text()) != manifest:
+                            done.append((did, "已存在不同版本跳过")); continue
+                        done.append((did, "本机已有跳过")); continue
+                    stage = staging / episode; stage.mkdir(parents=True)
+                    for path, entry in entries.items():
+                        m = members.get(f"{episode}/{path}")
+                        if m is None: raise ValueError(f"批量包缺少文件:{path}")
+                        src = tar.extractfile(m)
+                        fh = _h.sha256(); size = 0
+                        out = safe_file(stage, path); out.parent.mkdir(parents=True, exist_ok=True)
+                        with open(out, "wb") as fo:
+                            while True:
+                                block = src.read(1024 * 1024)
+                                if not block: break
+                                fo.write(block); fh.update(block); size += len(block)
+                        if size != entry["size"] or fh.hexdigest() != entry["sha256"]:
+                            raise ValueError(f"批量包内容校验失败:{path}")
+                    atomic_json(stage / "manifest.json", manifest)
+                    shutil.move(str(stage), str(target))
+                    try:
+                        from .action_recording import generate_previews
+                        generate_previews(target)
+                    except Exception: pass
+                    done.append((did, "ok"))
+            p.update_job(jid, state="SUCCEEDED", progress=100, result={"datasets": done})
+        finally:
+            staging = p.var / "uploads" / f"batch-{key}.stage"
+            if staging.exists() and (p.db.get("job", jid) or {}).get("state") != "SUCCEEDED":
+                shutil.rmtree(staging, ignore_errors=True)
+            try: client.post(f"/api/v1/datasets/batch-archive-cleanup/{key}")
+            except Exception: pass
+
+
 def receive(p, job):
     jid, spec = job["id"], job["spec"]
     peer = p.paired(spec["source_device_id"])

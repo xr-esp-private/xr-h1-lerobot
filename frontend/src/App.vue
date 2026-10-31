@@ -117,11 +117,10 @@ async function pullPicked(){
  pullProgress.value={show:false,done:0,total:ids.length,finished:false,ok:0,fail:0}
  let ok=0,fail=0
  try{
-  const r=await api(scoped('transfers/batch'),'POST',{episode_ids:ids,target_device_id:target.value||identity.value.device_id,kind:'dataset'})
-  ok=r.created||ids.length;fail=r.failed||0
-  pullProgress.value={show:false,done:ids.length,total:ids.length,finished:true,ok,fail}
+  await api('batch-pull','POST',{episode_ids:ids,source_device_id:scope.value})
+  ok=ids.length
  }catch(e:any){
-  // 旧采集端无batch接口:回退逐个创建
+  error.value=e.message
   for(let i=0;i<ids.length;i++){
    try{await api(scoped('transfers'),'POST',{episode_id:ids[i],target_device_id:target.value||identity.value.device_id,kind:'dataset'});ok++}
    catch{fail++}
@@ -130,6 +129,7 @@ async function pullPicked(){
   }
  }
  busy.value=false;picked.value=new Set()
+ pullProgress.value={show:false,done:ids.length,total:ids.length,finished:true,ok,fail}
 }
 const deployments=ref<Record<string,string>>({})
 const deploymentKey=computed(()=>deployTarget.value+':'+deployVersion.value)
