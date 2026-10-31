@@ -532,11 +532,14 @@ def create_app(p: Platform, discovery=True):
         return {"public_key": Path(str(key) + ".pub").read_text().strip()}
 
     @app.post("/api/v1/devices/{did}/allow-rsync", dependencies=[Depends(auth)])
-    def allow_rsync(did: str):
-        """采集端管理员一键授权训练端rsync免密:经既有TLS通道取对方公钥,
-        追加到本机authorized_keys(幂等去重)。新设备换新密钥,逐台授权。"""
+    def allow_rsync(did: str, who=Depends(auth)):
+        """采集端授权训练端rsync免密:经既有TLS取对方公钥追加authorized_keys
+        (幂等)。两类调用者——采集端本机管理员(授权任意did),或已配对训练端
+        自助授权(did必须=自身,TLS身份即凭证,只能装自己的钥匙)。"""
         if p.config["role"] != "collector":
             raise HTTPException(403, "仅采集端可授权免密传输")
+        if who["role"] == "trainer" and did != who["id"]:
+            raise HTTPException(403, "训练端只能授权自己")
         peer = p.paired(did)
         if peer["role"] != "trainer":
             raise ValueError("仅可授权训练端")
@@ -749,10 +752,11 @@ def create_app(p: Platform, discovery=True):
         session_read = len(parts) == 2 and parts[0] == "follow-sessions"
         camera_read = len(parts) == 2 and parts[0] == "cameras" and parts[1] in ("left", "right", "head")
         install = parts[0] == "model-installations" and (len(parts) == 1 or (len(parts) == 2 and parts[1] == "rollback"))
+        allow_rsync_post = len(parts) == 3 and parts[0] == "devices" and parts[2] == "allow-rsync"
         park = len(parts) == 1 and parts[0] == "robot-park"
-        if dataset_read or lifecycle or job_read or recording or session_read:
+        if dataset_read or lifecycle or job_read or recording or session_read or allow_rsync_post:
             safe_id(parts[1])
-        if (request.method == "GET" and path not in allowed_get and not dataset_read and not job_read and not session_read and not camera_read) or (request.method == "POST" and path not in allowed_post and not allowed_stop and not lifecycle and not recording and not install and not park):
+        if (request.method == "GET" and path not in allowed_get and not dataset_read and not job_read and not session_read and not camera_read) or (request.method == "POST" and path not in allowed_post and not allowed_stop and not lifecycle and not recording and not install and not park and not allow_rsync_post):
             raise HTTPException(403, "不允许代理该接口")
         if dataset_read and len(parts) >= 4:
             safe_file(p.var / "datasets", "/".join(parts[3:]))
