@@ -12,6 +12,8 @@ class ExportSpec(BaseModel):
 
 def export(p,job):
     roots=[folder(p,safe_id(v)) for v in job['spec']['dataset_ids']]
+    # 全量校验(哈希/对齐)在本任务内做:创建时仅轻检查,弹窗即出
+    p.update_job(job['id'],note='校验数据完整性（8GB约半分钟）…')
     values=bundle(roots);meta=values[0][0];output=folder(p,job['id']);output.mkdir(exist_ok=False)
     request=p.var/'jobs'/job['id']/'export-request.json';request.parent.mkdir(exist_ok=True)
     atomic_json(request,{'folders':[str(f) for f in roots],'output':str(output/'lerobot')})
@@ -32,8 +34,9 @@ def register(app,p,trainer):
     def create(body:ExportSpec,x_idempotency_key:str|None=Header(None)):
         ids=body.dataset_ids
         if len(set(ids))!=len(ids):raise ValueError('片段不可重复')
+        for v in ids:folder(p,safe_id(v))
         with p.lock:
-            bundle([folder(p,safe_id(v)) for v in ids]);p.free_check()
+            p.free_check()
             job,new=p.new_job('dataset-export',body.model_dump(),x_idempotency_key)
             if new:p.launch(job,lambda j:export(p,j))
             return job

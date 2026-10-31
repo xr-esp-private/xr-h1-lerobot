@@ -13,7 +13,7 @@ from xr_lerobot.artifacts import safe_file
 
 def export(folders,output):
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
-    values=bundle(folders);m=values[0][0];cameras=m['cameras'];shapes={}
+    values=bundle(folders,verify_files=False);m=values[0][0];cameras=m['cameras'];shapes={}
     for c in cameras:
         with Image.open(safe_file(folders[0],values[0][1][0][0]['images'][c]['path'])) as im:
             shapes[c]=(im.height,im.width,3)

@@ -7,7 +7,7 @@ from .artifacts import digest,safe_file,validate_manifest
 from .follow_driver import vector
 
 
-def inspect(folder):
+def inspect(folder,verify_files=True):
     m=json.loads((folder/'manifest.json').read_text());validate_manifest(m)
     if m.get('category')!='trainable' or m.get('source_kind')!='h1-follow' or m.get('source')!='leader' or m.get('synthetic') is not False:
         raise ValueError('仅真实H1专家动作片段可导出训练数据；观察/模拟/策略回放不可用')
@@ -18,7 +18,8 @@ def inspect(folder):
         # quality.json为统计信息文件,封存后可能被重写(清单哈希不随之更新),不参与门禁
         if f['path']=='quality.json':continue
         file=safe_file(folder,f['path'])
-        if file.stat().st_size!=f['size'] or digest(file)!=f['sha256']:raise ValueError('片段文件哈希不匹配')
+        # verify_files=False:跳过逐文件sha256(调用方已完成全量校验),仅保留路径安全检查
+        if verify_files and (file.stat().st_size!=f['size'] or digest(file)!=f['sha256']):raise ValueError('片段文件哈希不匹配')
         paths.add(f['path'])
     if 'observations.jsonl' not in paths:raise ValueError('缺少动作观测记录')
     fps=m.get('fps');cameras=m.get('cameras')
@@ -56,9 +57,9 @@ def inspect(folder):
     return m,runs
 
 
-def bundle(folders):
+def bundle(folders,verify_files=True):
     if not 2<=len(folders)<=100:raise ValueError('至少两集，才能按episode分离训练/评估')
-    values=[inspect(f) for f in folders];first=values[0][0]
+    values=[inspect(f,verify_files) for f in folders];first=values[0][0]
     for m,_ in values[1:]:
         for key in ('action_contract','fps','cameras','leader_profile_version','mapping_version','policy_features'):
             if m.get(key)!=first.get(key):raise ValueError('片段合同/频率/标定/映射版本不一致: '+key)

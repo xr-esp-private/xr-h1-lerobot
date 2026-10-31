@@ -569,3 +569,11 @@ def test_body_restore_lift_skip_head_restore(tmp_path,monkeypatch):
     assert body['lift']=={'skipped':True,'message':'整机不支持升降控制'}
     assert body['head']['pitch_deg']==10. and body['head']['yaw_deg']==-5.
     collector.follow_execution.close()
+
+
+def test_inspect_fast_path_skips_hash(tmp_path):
+    """子进程快校验:文件被改也不重算sha256(调用方已全量校验),结构检查照常。"""
+    p=platform(tmp_path,'trainer');a=expert_fixture(p,'a');b=expert_fixture(p,'b')
+    (a/'frames/left/0.jpg').write_bytes(b'corrupted')
+    with pytest.raises(ValueError,match='哈希'):bundle([a,b])
+    assert len(bundle([a,b],verify_files=False))==2
