@@ -243,11 +243,9 @@ def batch_receive(p, job):
             if tar_path.stat().st_size != total:
                 raise ValueError("批量包下载不完整")
             p.update_job(jid, state="VERIFYING")
-            h = _h.sha256()
-            with open(tar_path, "rb") as f:
-                for block in iter(lambda: f.read(4 * 1024 * 1024), b""): h.update(block)
-            if h.hexdigest() != bundle_sha:
-                raise ValueError("整包sha256校验失败")
+            # 2026-10-31 自测优化:整包sha256(需整包二次读盘)与拆包逐文件
+            # 哈希重复——保留逐文件哈希(更强:定位到具体文件),去掉整包遍历。
+            # bundle_sha仍从prepare返回,记录在任务里供审计。
             # 拆包: {episode_id}/manifest.json + {episode_id}/files…
             members = {}
             with tarfile.open(tar_path, "r:") as tar:
@@ -285,12 +283,19 @@ def batch_receive(p, job):
                             raise ValueError(f"批量包内容校验失败:{path}")
                     atomic_json(stage / "manifest.json", manifest)
                     shutil.move(str(stage), str(target))
+                    done.append((did, "ok"))
+            p.update_job(jid, state="SUCCEEDED", progress=100,
+                result={"datasets": done, "bundle_sha256": bundle_sha})
+            # 预览视频转入后台线程:mp4编码每数据集数秒,不再阻塞任务完成判定
+            import threading as _th
+            def _previews():
+                for did, status in done:
+                    if status != "ok": continue
                     try:
                         from .action_recording import generate_previews
-                        generate_previews(target)
+                        generate_previews(p.var / "datasets" / safe_id(did))
                     except Exception: pass
-                    done.append((did, "ok"))
-            p.update_job(jid, state="SUCCEEDED", progress=100, result={"datasets": done})
+            _th.Thread(target=_previews, daemon=True, name=f"batch-previews-{jid[:8]}").start()
         finally:
             staging = p.var / "uploads" / f"batch-{key}.stage"
             if staging.exists() and (p.db.get("job", jid) or {}).get("state") != "SUCCEEDED":

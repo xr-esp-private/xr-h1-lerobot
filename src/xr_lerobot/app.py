@@ -381,16 +381,23 @@ def create_app(p: Platform, discovery=True):
             with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as tar:
                 for did in ids:
                     safe_id(did)
-                    folder = p.var / "datasets" / safe_id(did)
-                    manifest = json.loads((folder / "manifest.json").read_text())
-                    excluded = {f["path"] for f in manifest["files"] if f["path"].endswith(".mp4")}
-                    for entry in manifest["files"]:
-                        if entry["path"] in excluded: continue
-                        path = safe_file(folder, entry["path"])
-                        if path.is_file():
-                            tar.add(path, arcname=f"{safe_id(did)}/{entry['path']}", recursive=False)
-                    tar.add(folder / "manifest.json", arcname=f"{safe_id(did)}/manifest.json", recursive=False)
-                    datasets.append({"episode_id": did, "files": len(manifest["files"]) - len(excluded)})
+                    try:
+                        folder = p.var / "datasets" / safe_id(did)
+                        manifest = json.loads((folder / "manifest.json").read_text())
+                        excluded = {f["path"] for f in manifest["files"] if f["path"].endswith(".mp4")}
+                        for entry in manifest["files"]:
+                            if entry["path"] in excluded: continue
+                            path = safe_file(folder, entry["path"])
+                            if path.is_file():
+                                tar.add(path, arcname=f"{safe_id(did)}/{entry['path']}", recursive=False)
+                        tar.add(folder / "manifest.json", arcname=f"{safe_id(did)}/manifest.json", recursive=False)
+                        datasets.append({"episode_id": did, "files": len(manifest["files"]) - len(excluded)})
+                    except Exception as exc:
+                        # 2026-10-31 现场自测:坏数据集(如手工恢复的无文件清单)跳过
+                        # 并带原因,不拖死整批打包。全部失败才报错。
+                        datasets.append({"episode_id": did, "files": 0, "skipped": str(exc)[:120]})
+                if not any(d.get("files") for d in datasets):
+                    raise ValueError("所有选中数据集都无法打包（清单缺失或已删除）")
         return {"key": key, "size": out.size, "sha256": out.h.hexdigest(), "datasets": datasets}
 
     @app.get("/api/v1/datasets/batch-archive/{key}", dependencies=[Depends(auth)])
@@ -504,7 +511,7 @@ def create_app(p: Platform, discovery=True):
             raise ValueError("请提供已配对的采集端")
         job, _ = p.new_job("receive", {"source_device_id": source, "episode_ids": ids, "mode": "batch"})
         from .receiving import batch_receive
-        p.launch(job, batch_receive)
+        p.launch(job, lambda j: batch_receive(p, j))
         return {"job_id": job["id"], "count": len(ids)}
 
     @app.post("/api/v1/transfers/batch")
