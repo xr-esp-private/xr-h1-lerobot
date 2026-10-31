@@ -514,6 +514,50 @@ def create_app(p: Platform, discovery=True):
         from .receiving import pending
         return pending(p, who["id"])
 
+    @app.get("/api/v1/rsync-status", dependencies=[Depends(auth)])
+    def rsync_status():
+        """训练端自检:本机密钥就绪状态(实际连通在每次取回时自动探测)。"""
+        key = p.var / "identity" / "rsync_id_ed25519"
+        return {"keypair_ready": key.exists() and Path(str(key)+".pub").exists(),
+            "hint": "采集端设备管理页点【允许免密传输】后,批量取回自动走rsync通道;未授权自动回退HTTPS,不会失败"}
+
+    @app.get("/api/v1/rsync-public-key", dependencies=[Depends(auth)])
+    def rsync_public_key():
+        """训练端批量取传专用密钥(首次调用生成);授权给整机后rsync免密可用。"""
+        import subprocess as _sp
+        key = p.var / "identity" / "rsync_id_ed25519"
+        if not key.exists():
+            _sp.run(["ssh-keygen","-t","ed25519","-N","","-C","xr-batch-pull-"+p.device_id[:8],"-f",str(key)],check=True,capture_output=True)
+            key.chmod(0o600)
+        return {"public_key": Path(str(key) + ".pub").read_text().strip()}
+
+    @app.post("/api/v1/devices/{did}/allow-rsync", dependencies=[Depends(auth)])
+    def allow_rsync(did: str):
+        """采集端管理员一键授权训练端rsync免密:经既有TLS通道取对方公钥,
+        追加到本机authorized_keys(幂等去重)。新设备换新密钥,逐台授权。"""
+        if p.config["role"] != "collector":
+            raise HTTPException(403, "仅采集端可授权免密传输")
+        peer = p.paired(did)
+        if peer["role"] != "trainer":
+            raise ValueError("仅可授权训练端")
+        with p.peer_client(peer) as client:
+            r = client.get("/api/v1/rsync-public-key")
+            r.raise_for_status()
+            pub = r.json().get("public_key") or ""
+        if "ssh-ed25519 " not in pub:
+            raise ValueError("对端公钥无效")
+        import pwd as _pwd
+        home = Path.home()
+        ssh_dir = home / ".ssh"; ssh_dir.mkdir(mode=0o700, exist_ok=True)
+        auth_file = ssh_dir / "authorized_keys"
+        existing = auth_file.read_text() if auth_file.exists() else ""
+        if pub in existing:
+            return {"installed": True, "already": True}
+        with open(auth_file, "a") as f:
+            f.write(("\n" if existing and not existing.endswith("\n") else "") + pub + "\n")
+        auth_file.chmod(0o600)
+        return {"installed": True, "already": False, "public_key": pub[:40] + "..."}
+
     @app.post("/api/v1/batch-pull", dependencies=[Depends(auth)])
     def batch_pull(body: dict, who=Depends(auth)):
         """2026-10-31 用户定稿:批量取回单任务入口——整机一次打包全部选中,
@@ -527,10 +571,27 @@ def create_app(p: Platform, discovery=True):
         peer = p.paired(source)
         if not peer or peer["role"] != "collector":
             raise ValueError("请提供已配对的采集端")
-        job, _ = p.new_job("receive", {"source_device_id": source, "episode_ids": ids, "mode": "batch"})
-        from .receiving import batch_receive
-        p.launch(job, lambda j: batch_receive(p, j))
-        return {"job_id": job["id"], "count": len(ids)}
+        import subprocess as _sp, urllib.parse as _up
+        peer = p.paired(source)
+        host = _up.urlparse(peer.get("peer_url") or peer.get("url") or "").hostname or peer.get("url","").split("//")[-1].split(":")[0]
+        # 2026-10-31 用户定稿:SSH免密可达→rsync(最快最稳);不可达→HTTPS批量回退,
+        # 新设备未授权也不失败。授权入口=设备卡"允许免密传输"。
+        ssh_ok = False
+        if host:
+            try:
+                ssh_ok = _sp.run(["ssh","-o","BatchMode=yes","-o","ConnectTimeout=3",
+                    f"wlab@{host}","true"],capture_output=True,timeout=6).returncode == 0
+            except Exception:
+                ssh_ok = False
+        if ssh_ok:
+            job, _ = p.new_job("receive", {"source_device_id": source, "episode_ids": ids, "mode": "batch-rsync","host":host})
+            from .receiving import rsync_pull
+            p.launch(job, lambda j: rsync_pull(p, j))
+        else:
+            job, _ = p.new_job("receive", {"source_device_id": source, "episode_ids": ids, "mode": "batch"})
+            from .receiving import batch_receive
+            p.launch(job, lambda j: batch_receive(p, j))
+        return {"job_id": job["id"], "count": len(ids), "transport": "rsync" if ssh_ok else "https"}
 
     @app.post("/api/v1/transfers/batch")
     def transfer_batch(body: dict, who=Depends(auth)):

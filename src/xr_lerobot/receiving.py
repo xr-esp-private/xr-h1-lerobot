@@ -320,6 +320,49 @@ def batch_receive(p, job):
             except Exception: pass
 
 
+def rsync_pull(p, job):
+    """2026-10-31 用户定稿:SSH免密可达时批量取回走rsync——断点续传+校验是
+    rsync原生能力,不再自研重试。progress2输出解析为任务进度;结束后补生成
+    预览。免密授权入口在设备管理页(采集端一键允许)。"""
+    import subprocess as _sp, re as _re
+    from pathlib import Path as _P
+    jid, spec = job["id"], job["spec"]
+    host = spec.get("host")
+    remote = f"wlab@{host}:/home/wlab/xr-h1-lerobot/var/datasets/"
+    local = p.var / "datasets"
+    local.mkdir(parents=True, exist_ok=True)
+    p.update_job(jid, state="TRANSFERRING")
+    cmd = ["rsync","-a","--partial","--append-verify","--info=progress2",
+           "--exclude=*.mp4","-e","ssh -o BatchMode=yes -o ConnectTimeout=8",remote,str(local)]
+    proc = _sp.Popen(cmd, stdout=_sp.PIPE, stderr=_sp.STDOUT, text=True, bufsize=1)
+    pat = _re.compile(r"([\d,]+)\s+(\d+)%\s+([\d.]+\w*/s)\s+(\S+)")
+    for line in proc.stdout:
+        if p.closing.is_set() or p.stops[jid].is_set():
+            proc.terminate(); raise ValueError("接收已中断；重试将从断点续传")
+        m = pat.search(line)
+        if m:
+            done = int(m.group(1).replace(",",""))
+            pct = int(m.group(2))
+            total = int(done * 100 / pct) if pct else 0
+            p.update_job(jid, bytes_received=done, total_bytes=total, progress=min(95,pct))
+    code = proc.wait()
+    if code not in (0, 20, 24):
+        err = f"rsync退出码{code}(断点已保留,重试续传)"
+        p.update_job(jid, state="RETRYABLE", error=err)
+        return
+    p.update_job(jid, state="VERIFYING", progress=97)
+    # 新入库数据集补生成预览(传输已排除mp4);失败不影响数据
+    import threading as _th
+    def _previews():
+        for did in spec.get("episode_ids") or []:
+            try:
+                from .action_recording import generate_previews
+                generate_previews(p.var / "datasets" / safe_id(did))
+            except Exception: pass
+    _th.Thread(target=_previews, daemon=True, name=f"rsync-previews-{jid[:8]}").start()
+    p.update_job(jid, state="SUCCEEDED", progress=100)
+
+
 def receive(p, job):
     jid, spec = job["id"], job["spec"]
     peer = p.paired(spec["source_device_id"])
