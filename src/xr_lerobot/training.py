@@ -56,10 +56,24 @@ def seal(folder, eid, metadata):
     return manifest
 
 
+def _detect_gpu():
+    """返回(名称,显存字节);WSL下nvidia-smi在/usr/lib/wsl/lib,systemd服务PATH
+    里没有——which失败再按常见绝对路径兜底。"""
+    import subprocess as _sp, shutil as _sh, os as _os
+    smi=_sh.which("nvidia-smi") or next((c for c in ("/usr/lib/wsl/lib/nvidia-smi","/usr/bin/nvidia-smi","/usr/local/bin/nvidia-smi") if _os.path.exists(c)), None)
+    if not smi:
+        return None, 0
+    try:
+        line=_sp.run([smi,"--query-gpu=name,memory.total","--format=csv,noheader"],capture_output=True,text=True,timeout=5).stdout.strip().splitlines()[0]
+        name, mib = [x.strip() for x in line.split(",",1)]
+        return name, int(mib.split()[0])<<20
+    except Exception:
+        return None, 0
+
+
 def advice(p, did):
     """训练参数推荐:按数据集体量(帧数/相机数/分辨率)与本机GPU显存估算批大小与
     步数,并给出逐条依据——用户看得懂为什么,而不是盲填数字。"""
-    import subprocess as _sp, shutil as _sh
     from .dataset_management import folder
     info_path = folder(p, did) / "lerobot" / "meta" / "info.json"
     if not info_path.exists():
@@ -70,17 +84,7 @@ def advice(p, did):
     cams = [(k.rsplit(".",1)[-1], v["shape"][0], v["shape"][1]) for k,v in (info.get("features") or {}).items() if k.startswith("observation.images.")]
     if not frames or not cams:
         return {"available": False, "reason": "数据集缺少帧数或相机信息，无法给出推荐"}
-    gpu_name, vram = None, 0
-    # WSL下nvidia-smi在/usr/lib/wsl/lib,systemd服务的PATH里没有——按常见路径兜底
-    import os as _os
-    smi=_sh.which("nvidia-smi") or next((c for c in ("/usr/lib/wsl/lib/nvidia-smi","/usr/bin/nvidia-smi","/usr/local/bin/nvidia-smi") if _os.path.exists(c)), None)
-    if smi:
-        try:
-            line=_sp.run([smi,"--query-gpu=name,memory.total","--format=csv,noheader"],capture_output=True,text=True,timeout=5).stdout.strip().splitlines()[0]
-            gpu_name, mib = [x.strip() for x in line.split(",",1)]
-            vram = int(mib.split()[0])<<20
-        except Exception:
-            gpu_name, vram = None, 0
+    gpu_name, vram = _detect_gpu()
     # 单样本CNN主干显存估算: 像素数×64首层通道×4字节×3(前向缓存+反传峰值系数)
     pixels=sum(h*w for _,h,w in cams)
     per_sample=pixels*64*4*3

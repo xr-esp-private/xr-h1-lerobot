@@ -71,8 +71,8 @@ def test_diagnose_reports_cpu_and_missing_environment_without_importing_torch(tm
 
 def test_training_advice_from_dataset_shape(tmp_path, monkeypatch):
     """推荐引擎:读导出训练集info.json,按分辨率/帧数给批大小与步数并附依据。"""
-    import shutil as _sh
-    monkeypatch.setattr(_sh, "which", lambda x: None)   # 无GPU分支
+    import xr_lerobot.training as _tr
+    monkeypatch.setattr(_tr, "_detect_gpu", lambda: (None, 0))   # 无GPU分支
     p = Platform(tmp_path, {"role": "trainer", "name": "t", "host": "127.0.0.1", "port": 8092, "min_free_bytes": 0})
     from xr_lerobot.training import advice
     assert advice(p, "f" * 32)["available"] is False    # 无lerobot目录→不可用
