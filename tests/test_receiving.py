@@ -38,9 +38,19 @@ def setup_source(p):
     return source, client, transfer, m
 
 
+class _OldCollectorClient:
+    """模拟旧采集端:无archive接口(404),回退逐文件分块路径。"""
+    def __init__(self, inner):self._inner=inner
+    def __getattr__(self, name):return getattr(self._inner, name)
+    def get(self, url, *a, **k):
+        from types import SimpleNamespace
+        if url.endswith("/archive"):return SimpleNamespace(status_code=404)
+        return self._inner.get(url, *a, **k)
+
 def test_pull_disconnect_resume_and_receipt(p):
     source, client, transfer, m = setup_source(p)
     claim(source, transfer["id"], p.device_id)
+    client = _OldCollectorClient(client)
     original_stream = client.stream
     @contextmanager
     def broken_stream(method, url, **kwargs):
@@ -67,6 +77,20 @@ def test_pull_disconnect_resume_and_receipt(p):
     assert source.db.get("job", transfer["id"])["receipt_hash"] == manifest_hash(m)
     assert (source.var / "datasets/episode-1/manifest.json").exists()
     assert (restarted.var / "datasets/episode-1/observations.jsonl").read_bytes() == (source.var / "datasets/episode-1/observations.jsonl").read_bytes()
+
+
+def test_archive_stream_pull_end_to_end(p):
+    # 2026-10-30 用户定稿:打包流式拉取端到端——单流tar下载→解包→逐文件
+    # 哈希校验→入库→回执,不再逐文件往返。
+    source, client, transfer, m = setup_source(p)
+    claim(source, transfer["id"], p.device_id)
+    p.peer_client = lambda peer: nullcontext(client)
+    job, _ = p.new_job("receive", {"source_device_id": source.device_id, "source_job_id": transfer["id"], "episode_id": "episode-1"})
+    receive(p, job)
+    assert p.db.get("job", job["id"])["state"] == "SUCCEEDED"
+    assert source.db.get("job", transfer["id"])["receipt_hash"] == manifest_hash(m)
+    assert (p.var / "datasets/episode-1/observations.jsonl").read_bytes() == (source.var / "datasets/episode-1/observations.jsonl").read_bytes()
+    assert (p.var / "datasets/episode-1/manifest.json").exists()
 
 
 def test_claim_ownership_lease_and_cancel(p):
