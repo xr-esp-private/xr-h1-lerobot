@@ -185,17 +185,29 @@ def test_batch_archive_pull_end_to_end(p, tmp_path):
     client.headers["Authorization"] = "Bearer receiver-auth"
     prep = client.post("/api/v1/datasets/batch-archive-prepare", json={"episode_ids": ["batch-1", "batch-2"]})
     assert prep.status_code == 200, prep.text
-    info = prep.json()
+    assert prep.json()["key"]
+    # 同步等待后台打包完成取status(生产由接收端轮询)
+    import time as _t
+    for _ in range(100):
+        st = client.get(f"/api/v1/datasets/batch-archive-status/{prep.json()['key']}")
+        if st.status_code == 200 and st.json().get("state") == "ready": break
+        _t.sleep(.05)
+    info = st.json()
     assert info["size"] > 0 and len(info["datasets"]) == 2
+    KEY = prep.json()["key"]
     # 单流Range下载模拟
     import httpx as _hx
     class _C:
         def post(self, url, json=None):
             if "batch-archive-prepare" in url:
-                return _hx.Response(200, json=info, request=_hx.Request("POST", url))
+                return _hx.Response(200, json={"key": KEY, "count": 2}, request=_hx.Request("POST", url))
             return _hx.Response(200, json={}, request=_hx.Request("POST", url))
+        def get(self, url):
+            if "batch-archive-status" in url:
+                return _hx.Response(200, json={"state": "ready", **info}, request=_hx.Request("GET", url))
+            return _hx.Response(404, request=_hx.Request("GET", url))
         def stream(self, method, url, **kw):
-            r = client.get("/api/v1/datasets/batch-archive/" + info["key"], headers=kw.get("headers") or {})
+            r = client.get("/api/v1/datasets/batch-archive/" + KEY, headers=kw.get("headers") or {})
             class _R:
                 status_code = r.status_code
                 headers = r.headers

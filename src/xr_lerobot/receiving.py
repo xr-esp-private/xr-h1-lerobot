@@ -213,8 +213,24 @@ def batch_receive(p, job):
             p.update_job(jid, state="RETRYABLE", error="整机暂不支持批量取回，请逐个取回")
             return
         prep.raise_for_status()
-        info = prep.json()
-        key, total, bundle_sha = info["key"], info["size"], info["sha256"]
+        key = prep.json()["key"]
+        p.update_job(jid, state="QUEUED", note="整机打包中")
+        # 打包在整机后台异步进行(大包ARM需数分钟):轮询status直到ready。
+        pack_deadline = time.time() + 1800
+        while time.time() < pack_deadline:
+            if p.closing.is_set() or p.stops[jid].is_set():
+                raise ValueError("接收已中断；可重新发送续传")
+            st = client.get(f"/api/v1/datasets/batch-archive-status/{key}")
+            if st.status_code == 404: raise ValueError("整机打包记录丢失")
+            st.raise_for_status()
+            info = st.json()
+            if info.get("state") == "failed":
+                raise ValueError("整机打包失败：" + str(info.get("error") or "")[:120])
+            if info.get("state") == "ready": break
+            time.sleep(3)
+        else:
+            raise ValueError("整机打包超时（30分钟）")
+        total, bundle_sha = info["size"], info["sha256"]
         staging = p.var / "uploads" / f"batch-{key}.stage"
         if staging.exists(): shutil.rmtree(staging)
         staging.mkdir(parents=True)
