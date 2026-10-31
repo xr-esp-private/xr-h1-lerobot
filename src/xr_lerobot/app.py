@@ -668,7 +668,7 @@ def create_app(p: Platform, discovery=True):
     @app.post("/api/v1/jobs/{jid}/retry", dependencies=[Depends(admin)])
     def retry(jid: str):
         prior = p.db.get("job", jid)
-        if not prior or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED", "INTERRUPTED"):
+        if not prior or prior.get("deleted_at") or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED", "INTERRUPTED"):
             raise ValueError("该任务不可重试")
         if prior["kind"] == "receive":
             # 训练端接收任务续传:按spec.mode分发对应worker,rsync/batch/经典
@@ -679,6 +679,9 @@ def create_app(p: Platform, discovery=True):
             with p.lock:
                 new, _ = p.new_job("receive", prior["spec"])
             p.launch(new, lambda j: worker(p, j))
+            # 重试即接管:旧失败记录立即软删,失败历史不再残留可重复点击的入口
+            from .job_management import cleanup
+            cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
             return new
         if prior["kind"] != "transfer":
             raise ValueError("该任务不可重试")
@@ -689,6 +692,8 @@ def create_app(p: Platform, discovery=True):
                 raise ValueError("源数据已删除或移入回收站，不能续传")
             new, _ = p.new_job("transfer", spec)
             p.launch(new, lambda j: send(p, j))
+            from .job_management import cleanup
+            cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
             return new
 
     @app.post("/api/v1/jobs/{jid}/clear-log")

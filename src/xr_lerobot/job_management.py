@@ -25,10 +25,12 @@ def cleanup(p, jid, body, actor, record=False):
         job = get_job(p, jid, include_deleted=True)
         if body.get("confirm") is not True or body.get("job_id") != jid:
             raise ValueError("请确认完整任务 ID")
-        if job["kind"] not in ("training", "sample", "inference", "leader-recording", "follow-test", "follow-control", "follow-recording", "dataset-export"):
+        if job["kind"] not in ("training", "sample", "inference", "leader-recording", "follow-test", "follow-control", "follow-recording", "dataset-export", "transfer", "receive"):
             raise ValueError("仅支持训练、样例、推理和示教任务清理")
         process = p.processes.get(jid)
-        if job["state"] not in TERMINAL or (process and process.poll() is None):
+        # 传输/接收任务的RETRYABLE=已失败待续传(rsync退出码非0等),属终态可清理
+        terminal = job["state"] in TERMINAL or (job["state"] == "RETRYABLE" and job["kind"] in ("transfer", "receive"))
+        if not terminal or (process and process.poll() is None):
             raise ValueError("任务仍在运行，请先取消并等待结束")
         folder = job_folder(p, jid)
         log = folder / "output.log"

@@ -158,3 +158,19 @@ def test_disconnect_and_deleted_stream_end(setup):
         assert '"deleted": true' in await anext(live)
         await live.aclose()
     asyncio.run(run())
+
+
+def test_receive_retry_tombstones_prior_and_transfer_cleanup(setup):
+    """重试即接管:旧失败记录消失、不可重复点击;传输任务(含RETRYABLE)可手动删记录。"""
+    p, c, j, folder = setup
+    prior, _ = p.new_job("receive", {"source_device_id": "peer-x", "episode_ids": ["e1", "e2"], "mode": "batch"})
+    p.update_job(prior["id"], state="FAILED", error="接收已中断；重试将从断点续传")
+    r = c.post(f"/api/v1/jobs/{prior['id']}/retry", json={})
+    assert r.status_code == 200
+    new = r.json()
+    assert new["id"] != prior["id"] and new["spec"]["mode"] == "batch"
+    ids = [x["id"] for x in c.get("/api/v1/jobs").json()]
+    assert prior["id"] not in ids
+    assert c.post(f"/api/v1/jobs/{prior['id']}/retry", json={}).status_code == 409
+    p.update_job(new["id"], state="RETRYABLE", error="rsync退出码23")
+    assert c.post(f"/api/v1/jobs/{new['id']}/delete", json={"confirm": True, "job_id": new["id"]}).status_code == 200
