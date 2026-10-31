@@ -59,7 +59,7 @@ async function action(fn: () => Promise<any>, message='操作已提交') {
   error.value='';notice.value='';busy.value=true
   try { await fn(); notice.value=message; await refresh() } catch(e: any) { error.value=e.message } finally { busy.value=false }
 }
-async function refresh() {
+async function refresh() {try{updateSpeeds()}catch{}
   const current=scope.value
   try {
     [cap.value,devices.value,datasets.value,jobs.value,models.value,installation.value] = await Promise.all(['capabilities','devices','datasets','jobs','models','model-installations'].map(x=>api(x)))
@@ -82,14 +82,17 @@ const transferTab=ref('active')
 const remoteQueue=ref<Item[]>([])
 const pullProgress=ref<{show:boolean,done:number,total:number,finished:boolean,ok:number,fail:number}>({show:false,done:0,total:0,finished:false,ok:0,fail:0})
 async function loadRemoteQueue(){if(identity.value.role!=='trainer'||!scope.value){remoteQueue.value=[];return}try{remoteQueue.value=await api(`devices/${scope.value}/proxy/pending-transfers`)}catch{remoteQueue.value=[]}}
-// 速度/ETA: 相邻两次jobs快照的bytes差
-const speedMap=ref<Record<string,{t:number,b:number}>>({})
-const speeds=computed(()=>{const out:Record<string,{speed:number,eta:number}>={};const now=Date.now()
- for(const j of transferJobs.value){if(j.state!=='TRANSFERRING')continue
-  const prev=speedMap.value[j.id];const cur=j.bytes_received||0
+// 速度/ETA: 由轮询回调更新快照(不在computed里写状态,否则无限重算白屏)
+const speeds=ref<Record<string,{speed:number,eta:number}>>({})
+let _speedPrev:Record<string,{t:number,b:number}>={}
+function updateSpeeds(){
+ const now=Date.now();const out:Record<string,{speed:number,eta:number}>={}
+ for(const j of transferJobs.value){
+  if(j.state!=='TRANSFERRING'){delete _speedPrev[j.id];continue}
+  const prev=_speedPrev[j.id];const cur=j.bytes_received||0
   if(prev&&now-prev.t>500){const speed=(cur-prev.b)/((now-prev.t)/1000);out[j.id]={speed,eta:speed>1024?Math.max(0,((j.total_bytes||0)-cur)/speed):NaN}}
-  speedMap.value[j.id]={t:now,b:cur}}
- return out})
+  _speedPrev[j.id]={t:now,b:cur}}
+ speeds.value=out}
 const totalActiveProgress=computed(()=>{const act=tActive.value.filter(j=>j.state==='TRANSFERRING')
  if(!act.length)return null
  const done=act.reduce((n,j)=>n+(j.bytes_received||0),0),tot=act.reduce((n,j)=>n+(j.total_bytes||0),0)
