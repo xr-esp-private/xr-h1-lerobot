@@ -323,46 +323,47 @@ def create_app(p: Platform, discovery=True):
     def dataset(did: str):
         return json.loads((p.var / "datasets" / safe_id(did) / "manifest.json").read_text())
 
-    @app.get("/api/v1/datasets/{did}/archive", dependencies=[Depends(auth)])
-    def dataset_archive(did: str):
-        # 2026-10-30 用户定稿:批量取回打包流式传输——单次HTTP流拉完整个数据集,
-        # 消灭逐文件往返(939个JPEG每文件~70ms开销是慢的根因)。根目录预览mp4
-        # 不打包(PC端入库后本地重新生成,generate_previews),省~15%流量。
-        import tarfile
+    @app.post("/api/v1/datasets/{did}/archive-prepare", dependencies=[Depends(auth)])
+    def dataset_archive_prepare(did: str):
+        # 2026-10-31 用户定稿:稳定断点续传——先在采集端把数据集打包成磁盘tar
+        # (排除预览mp4),archive改FileResponse原生支持HTTP Range,接收端按
+        # 字节偏移分块下载+断线重连续传+整包sha256校验。
+        import tarfile, hashlib as _h
         folder = p.var / "datasets" / safe_id(did)
         manifest = json.loads((folder / "manifest.json").read_text())
         excluded = {f["path"] for f in manifest["files"] if f["path"].endswith(".mp4")}
-        class _Sink:
-            def __init__(self):self.buffer=bytearray()
-            def write(self,data):
-                self.buffer.extend(data)
-                while len(self.buffer)>=256*1024:
-                    chunk=bytes(self.buffer[:256*1024]);del self.buffer[:256*1024]
-                    self.emit(chunk)
-            def emit(self,chunk):self.pending.append(chunk)
-            pending=[]
-        def stream():
-            sink=_Sink()
-            import threading
-            def drain():
-                with tarfile.open(fileobj=sink, mode="w|", format=tarfile.GNU_FORMAT) as tar:
-                    for entry in manifest["files"]:
-                        if entry["path"] in excluded:continue
-                        path=safe_file(folder,entry["path"])
-                        if path.is_file():tar.add(path,arcname=entry["path"],recursive=False)
-                    tar.add(folder/"manifest.json",arcname="manifest.json",recursive=False)
-                sink.emit(bytes(sink.buffer))
-            import queue as _q
-            q=_q.Queue(maxsize=32)
-            sink.emit=lambda c:q.put(c)
-            worker=threading.Thread(target=drain,daemon=True);worker.start()
-            while True:
-                try:chunk=q.get(timeout=120)
-                except Exception:break
-                if not chunk:break
-                yield chunk
-            worker.join(timeout=5)
-        return StreamingResponse(stream(), media_type="application/x-tar", headers={"X-Archive-Excluded":",".join(sorted(excluded))})
+        tmp = p.var / "tmp"; tmp.mkdir(exist_ok=True)
+        tar_path = tmp / (safe_id(did) + ".tar")
+        h = _h.sha256(); size = 0
+        with open(tar_path, "wb") as out:
+            with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as tar:
+                for entry in manifest["files"]:
+                    if entry["path"] in excluded:continue
+                    path = safe_file(folder, entry["path"])
+                    if path.is_file():tar.add(path, arcname=entry["path"], recursive=False)
+                tar.add(folder / "manifest.json", arcname="manifest.json", recursive=False)
+            out.flush()
+        with open(tar_path, "rb") as f:
+            for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                h.update(block); size += len(block)
+        return {"size": size, "sha256": h.hexdigest(), "excluded": sorted(excluded)}
+
+    @app.get("/api/v1/datasets/{did}/archive", dependencies=[Depends(auth)])
+    def dataset_archive(did: str):
+        folder = p.var / "datasets" / safe_id(did)
+        tar_path = p.var / "tmp" / (safe_id(did) + ".tar")
+        if not tar_path.is_file():
+            raise HTTPException(409, "请先调用 archive-prepare 打包")
+        manifest = json.loads((folder / "manifest.json").read_text())
+        excluded = {f["path"] for f in manifest["files"] if f["path"].endswith(".mp4")}
+        return FileResponse(tar_path, media_type="application/x-tar",
+            headers={"X-Archive-Excluded": ",".join(sorted(excluded))})
+
+    @app.post("/api/v1/datasets/{did}/archive-cleanup", dependencies=[Depends(auth)])
+    def dataset_archive_cleanup(did: str):
+        tar_path = p.var / "tmp" / (safe_id(did) + ".tar")
+        tar_path.unlink(missing_ok=True)
+        return {"cleaned": True}
 
     @app.get("/api/v1/datasets/{did}/files/{name:path}", dependencies=[Depends(auth)])
     def media(did: str, name: str):

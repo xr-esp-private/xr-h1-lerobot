@@ -9,6 +9,14 @@ from .artifacts import safe_file
 from .transfers import commit_upload, create_upload, put_chunk
 
 
+def _epoch(job):
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(job["created_at"]).timestamp()
+    except Exception:
+        return 0.
+
+
 def manifest_hash(manifest):
     return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
@@ -50,76 +58,96 @@ def acknowledge(p, jid, receiver, body):
 
 
 def receive_archive(p, jid, spec, peer, client):
-    """打包流式接收:整包tar单流下载→临时文件→安全解包→逐文件哈希校验
-    (与manifest一致,mp4除外)→入库(含回收站/覆盖检查)→本地生成预览。"""
-    import tarfile
-    import tempfile
+    """打包稳定下载:prepare(采集端磁盘tar)→按字节偏移Range分块下载,
+    断线自动重连续传(退避重试,任务不失败)→整包sha256校验→安全解包→
+    逐文件哈希校验(mp4除外)→入库→本地预览→回执→清理采集端临时tar。"""
+    import tarfile, random
     from .dataset_management import deleted
     from .core import atomic_json
     episode = safe_id(spec["episode_id"])
-    response = client.get(f"/api/v1/datasets/{spec['episode_id']}")
+    def ack(**body):
+        r = client.post(f"/api/v1/transfers/{spec['source_job_id']}/ack", json=body)
+        r.raise_for_status()
+        if r.json()["state"] == "CANCELLED":
+            raise ValueError("采集端已取消传输")
+    response = client.get(f"/api/v1/datasets/{episode}")
     response.raise_for_status()
     manifest = response.json()
     if deleted(p, episode):
         raise ValueError("数据 ID 已删除，拒绝重新入库")
+    prep = client.post(f"/api/v1/datasets/{episode}/archive-prepare")
+    prep.raise_for_status()
+    total, bundle_sha = prep.json()["size"], prep.json()["sha256"]
     excluded = {f["path"] for f in manifest["files"] if f["path"].endswith(".mp4")}
     expected = sum(f["size"] for f in manifest["files"] if f["path"] not in excluded)
-    p.update_job(jid, state="TRANSFERRING", total_bytes=expected, bytes_received=0, progress=0)
-    ack_client = client  # 与下载共用同一客户端(顺序请求,httpx连接池安全)
+    p.update_job(jid, state="TRANSFERRING", total_bytes=total, bytes_received=0, progress=0)
+    staging = p.var / "uploads" / (episode + ".stage")
+    import shutil
+    if staging.exists(): shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    tar_path = staging / "bundle.tar"
     last_ack = time.time()
-    def ack(**body):
-        nonlocal last_ack
-        r = ack_client.post(f"/api/v1/transfers/{spec['source_job_id']}/ack", json=body)
-        r.raise_for_status()
-        if r.json()["state"] == "CANCELLED":
-            raise ValueError("采集端已取消传输")
-        last_ack = time.time()
     try:
-        target = p.var / "datasets" / episode
-        staging = p.var / "uploads" / (episode + ".stage")
-        if staging.exists():
-            import shutil; shutil.rmtree(staging)
-        staging.mkdir(parents=True)
-        tar_path = staging / "bundle.tar"
-        done = 0
-        with client.stream("GET", f"/api/v1/datasets/{spec['episode_id']}/archive") as stream, open(tar_path, "wb") as out:
-            stream.raise_for_status()
-            for piece in stream.iter_bytes(1024 * 512):
-                if p.closing.is_set() or p.stops[jid].is_set():
-                    raise ValueError("接收已中断；可重新发送续传")
-                out.write(piece)
-                done += len(piece)
-                p.update_job(jid, bytes_received=done, progress=round(95 * min(done, expected) / max(1, expected)))
-                if time.time() - last_ack > 25:
-                    ack(bytes_received=done)
+        # 断线重连续传:从已下载字节偏移继续,退避重试,取消/停机才退出
+        while True:
+            offset = tar_path.stat().st_size if tar_path.exists() else 0
+            if offset >= total: break
+            try:
+                with client.stream("GET", f"/api/v1/datasets/{episode}/archive",
+                        headers={"Range": f"bytes={offset}-"}) as stream:
+                    if stream.status_code not in (200, 206):
+                        raise OSError(f"archive响应{stream.status_code}")
+                    content_range = stream.headers.get("content-range", "")
+                    server_from = int(content_range.split("-")[0].split("=")[-1]) if "=" in content_range else offset
+                    if stream.status_code == 206 and server_from != offset:
+                        tar_path.unlink(missing_ok=True); continue  # 服务端不支持续传点,重来
+                    with open(tar_path, "ab") as out:
+                        for piece in stream.iter_bytes(512 * 1024):
+                            if p.closing.is_set() or p.stops[jid].is_set():
+                                raise ValueError("接收已中断；可重新发送续传")
+                            out.write(piece)
+                            if time.time() - last_ack > 25:
+                                ack(bytes_received=tar_path.stat().st_size); last_ack = time.time()
+                p.update_job(jid, bytes_received=tar_path.stat().st_size,
+                    progress=round(95 * min(tar_path.stat().st_size, total) / max(1, total)))
+            except ValueError: raise
+            except Exception:
+                if p.closing.is_set() or p.stops[jid].is_set(): raise
+                time.sleep(min(15., 1. + random.random() * 2))  # 无线抖动:退避后从断点续传
+        size = tar_path.stat().st_size
+        if size != total:
+            raise ValueError(f"打包下载不完整({size}/{total})")
         p.update_job(jid, state="VERIFYING")
+        import hashlib as _h
+        h = _h.sha256()
+        with open(tar_path, "rb") as f:
+            for block in iter(lambda: f.read(4 * 1024 * 1024), b""): h.update(block)
+        if h.hexdigest() != bundle_sha:
+            tar_path.unlink(missing_ok=True); raise ValueError("整包sha256校验失败")
         entries = {f["path"]: f for f in manifest["files"] if f["path"] not in excluded}
         with tarfile.open(tar_path, "r:") as tar:
             for member in tar.getmembers():
-                if not member.isfile() or member.name not in entries:
-                    continue
+                if not member.isfile() or member.name not in entries: continue
                 src = tar.extractfile(member)
                 path = safe_file(staging, member.name)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                import hashlib as _h
-                h = _h.sha256()
-                size = 0
+                mh = _h.sha256(); msize = 0
                 with open(path, "wb") as out:
                     while True:
                         block = src.read(1024 * 1024)
-                        if not block:break
-                        out.write(block);h.update(block);size += len(block)
+                        if not block: break
+                        out.write(block); mh.update(block); msize += len(block)
                 entry = entries.pop(member.name)
-                if size != entry["size"] or h.hexdigest() != entry["sha256"]:
+                if msize != entry["size"] or mh.hexdigest() != entry["sha256"]:
                     raise ValueError("打包内容校验失败：" + member.name)
         if entries:
             raise ValueError("打包缺少文件：" + next(iter(entries)))
+        target = p.var / "datasets" / episode
         if target.exists():
             if json.loads((target / "manifest.json").read_text()) != manifest:
                 raise ValueError("目标已存在且内容不同")
-            import shutil; shutil.rmtree(staging)
+            shutil.rmtree(staging)
         else:
-            import shutil
             atomic_json(staging / "manifest.json", manifest)
             tar_path.unlink()
             shutil.move(str(staging), str(target))
@@ -130,12 +158,13 @@ def receive_archive(p, jid, spec, peer, client):
         except Exception as exc:
             p.update_job(jid, preview_error=str(exc)[:200])
         ack(complete=True, manifest_hash=manifest_hash(manifest))
+        try: client.post(f"/api/v1/datasets/{episode}/archive-cleanup")
+        except Exception: pass
         p.update_job(jid, state="SUCCEEDED", progress=100)
     finally:
-        pass  # ack与下载共用客户端,由外层with负责关闭
         staging = p.var / "uploads" / (safe_id(spec["episode_id"]) + ".stage")
         if staging.exists() and (p.db.get("job", jid) or {}).get("state") != "SUCCEEDED":
-            import shutil; shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def poll(p, peer, client):
@@ -145,11 +174,18 @@ def poll(p, peer, client):
         with p.lock:
             # 2026-10-30 用户定稿:批量取回排队串行——同一时刻只拉1个,完成/
             # 失败后下轮poll自动领下一个(此前无上限并发,7路并行挤爆无线,
-            # "Server disconnected"成片失败)。
-            active=[j for j in p.db.all("job") if j["kind"]=="receive" and j["state"] in ("QUEUED","TRANSFERRING","VERIFYING")]
+            # "Server disconnected"成片失败)。孤儿QUEUED(超120s无进展,创建
+            # 线程已死)不算活跃,否则会永久堵死整个队列(10-31现场)。
+            active=[j for j in p.db.all("job") if j["kind"]=="receive"
+                and j["state"] in ("TRANSFERRING","VERIFYING")
+                or (j["kind"]=="receive" and j["state"]=="QUEUED" and time.time()-_epoch(j)<=120)]
             if len(active)>=1:break
             prior = [j for j in p.db.all("job") if j["kind"] == "receive" and j["spec"].get("source_job_id") == remote["id"]]
-            if any(j["state"] in ("QUEUED", "TRANSFERRING", "VERIFYING", "SUCCEEDED") for j in prior):
+            # 2026-10-31 现场修正:QUEUED超龄(创建>120s仍是QUEUED=创建线程已死,
+            # 如服务重启孤儿)视为死亡,不再阻塞重新领取——此前永久QUEUED死锁。
+            live = [j for j in prior if j["state"] in ("QUEUED", "TRANSFERRING", "VERIFYING")
+                    and not (j["state"] == "QUEUED" and time.time() - _epoch(j) > 120)]
+            if any(j["state"] == "SUCCEEDED" for j in prior) or live:
                 continue
             if prior and time.time() - prior[0].get("finished_epoch", 0) < 15:
                 continue
@@ -168,9 +204,11 @@ def receive(p, job):
         with p.peer_client(peer) as client:
             # 2026-10-30 用户定稿:优先打包流式拉取(单流tar,消灭逐文件往返);
             # 旧采集端无archive接口(404)时回退逐文件分块路径。
-            probe = client.get(f"/api/v1/datasets/{spec['episode_id']}/archive")
-            if probe.status_code == 200:
+            try:
                 return receive_archive(p, jid, spec, peer, client)
+            except Exception as exc:
+                if "不支持" not in str(exc) and "archive响应" not in str(exc) and "409" not in str(exc) and "404" not in str(exc): raise
+                # 旧采集端(无archive接口):回退逐文件分块路径
             def ack(**body):
                 response = client.post(f"/api/v1/transfers/{spec['source_job_id']}/ack", json=body)
                 response.raise_for_status()

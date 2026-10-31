@@ -59,7 +59,18 @@ def test_pull_disconnect_resume_and_receipt(p):
         with original_stream(method, url, **kwargs) as response:
             yield response
     client.stream = broken_stream
-    p.peer_client = lambda peer: nullcontext(client)
+    # 模拟旧采集端(archive-prepare 404)→receive回退逐文件路径验证断点续传
+    original_post = client.post
+    from types import SimpleNamespace
+    class _NoArchivePost:
+        def __init__(self, inner):self._inner=inner
+        def __getattr__(self,name):return getattr(self._inner,name)
+        def post(self,url,*a,**k):
+            if "/archive" in url:
+                import httpx as _hx
+                return _hx.Response(404,request=_hx.Request("POST",url))
+            return self._inner.post(url,*a,**k)
+    p.peer_client = lambda peer: nullcontext(_NoArchivePost(client))
     job, _ = p.new_job("receive", {"source_device_id": source.device_id, "source_job_id": transfer["id"], "episode_id": "episode-1"})
     with pytest.raises(httpx.ConnectError):
         receive(p, job)
@@ -67,7 +78,7 @@ def test_pull_disconnect_resume_and_receipt(p):
     assert not (p.var / "datasets/episode-1/manifest.json").exists()
     restarted = Platform(p.root, p.config)
     restarted.recover()
-    restarted.peer_client = lambda peer: nullcontext(client)
+    restarted.peer_client = lambda peer: nullcontext(_NoArchivePost(client))
     client.stream = original_stream
     source.update_job(transfer["id"], lease_until=0)
     claim(source, transfer["id"], p.device_id)
@@ -80,13 +91,12 @@ def test_pull_disconnect_resume_and_receipt(p):
 
 
 def test_archive_stream_pull_end_to_end(p):
-    # 2026-10-30 用户定稿:打包流式拉取端到端——单流tar下载→解包→逐文件
-    # 哈希校验→入库→回执,不再逐文件往返。
+    # 2026-10-30 用户定稿:打包拉取端到端;10-31改prepare+FileResponse断点续传。
     source, client, transfer, m = setup_source(p)
     claim(source, transfer["id"], p.device_id)
     p.peer_client = lambda peer: nullcontext(client)
     job, _ = p.new_job("receive", {"source_device_id": source.device_id, "source_job_id": transfer["id"], "episode_id": "episode-1"})
-    receive(p, job)
+    receive(p, job)  # receive内部:prepare→Range分块下载→校验→入库→回执
     assert p.db.get("job", job["id"])["state"] == "SUCCEEDED"
     assert source.db.get("job", transfer["id"])["receipt_hash"] == manifest_hash(m)
     assert (p.var / "datasets/episode-1/observations.jsonl").read_bytes() == (source.var / "datasets/episode-1/observations.jsonl").read_bytes()
