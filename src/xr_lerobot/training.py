@@ -56,6 +56,50 @@ def seal(folder, eid, metadata):
     return manifest
 
 
+def advice(p, did):
+    """训练参数推荐:按数据集体量(帧数/相机数/分辨率)与本机GPU显存估算批大小与
+    步数,并给出逐条依据——用户看得懂为什么,而不是盲填数字。"""
+    import subprocess as _sp, shutil as _sh
+    from .dataset_management import folder
+    info_path = folder(p, did) / "lerobot" / "meta" / "info.json"
+    if not info_path.exists():
+        return {"available": False, "reason": "该数据集不是导出的 LeRobot 训练集：请先在示教数据导出页生成训练集后再训练"}
+    info = json.loads(info_path.read_text())
+    frames = int(info.get("total_frames") or 0)
+    eps = int(info.get("total_episodes") or 0)
+    cams = [(k.rsplit(".",1)[-1], v["shape"][0], v["shape"][1]) for k,v in (info.get("features") or {}).items() if k.startswith("observation.images.")]
+    if not frames or not cams:
+        return {"available": False, "reason": "数据集缺少帧数或相机信息，无法给出推荐"}
+    gpu_name, vram = None, 0
+    # WSL下nvidia-smi在/usr/lib/wsl/lib,systemd服务的PATH里没有——按常见路径兜底
+    import os as _os
+    smi=_sh.which("nvidia-smi") or next((c for c in ("/usr/lib/wsl/lib/nvidia-smi","/usr/bin/nvidia-smi","/usr/local/bin/nvidia-smi") if _os.path.exists(c)), None)
+    if smi:
+        try:
+            line=_sp.run([smi,"--query-gpu=name,memory.total","--format=csv,noheader"],capture_output=True,text=True,timeout=5).stdout.strip().splitlines()[0]
+            gpu_name, mib = [x.strip() for x in line.split(",",1)]
+            vram = int(mib.split()[0])<<20
+        except Exception:
+            gpu_name, vram = None, 0
+    # 单样本CNN主干显存估算: 像素数×64首层通道×4字节×3(前向缓存+反传峰值系数)
+    pixels=sum(h*w for _,h,w in cams)
+    per_sample=pixels*64*4*3
+    reasons=[f"数据集共 {frames} 帧 / {eps} 个 episode",
+             f"{len(cams)} 路相机（" + "、".join(f"{n} {h}×{w}" for n,h,w in cams) + f"），每样本卷积特征图约 {per_sample/1e9:.1f} GB"]
+    if vram:
+        usable=int(vram*0.6)
+        b=1
+        while b*2<=8 and per_sample*(b*2)<=usable: b*=2
+        reasons.append(f"GPU：{gpu_name}（{vram>>30} GB），可用约 {usable>>30} GB → 建议批大小 {b}")
+    else:
+        b=1
+        reasons.append("未检测到独立 GPU，按批大小 1 保守训练")
+    steps=max(10000,min(50000,round(frames*2/b/5000)*5000))
+    tail=f"，按 1~3 步/秒估算约 {steps/3/3600:.1f}~{steps/3600:.1f} 小时" if vram else ""
+    reasons.append(f"{steps} 步 ≈ {frames*2/b/steps:.1f} 个 epoch：先训完看 loss 收敛，效果不足再续训{tail}")
+    return {"available": True, "frames": frames, "episodes": eps, "cameras": cams, "batch_size": b, "steps": steps, "reasons": reasons}
+
+
 def create_sample(p, job):
     p.free_check(200 * 1024**2)
     folder = p.var / "datasets" / job["id"]

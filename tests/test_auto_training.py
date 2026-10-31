@@ -67,3 +67,19 @@ def test_diagnose_reports_cpu_and_missing_environment_without_importing_torch(tm
     def missing(*a,**kw):raise FileNotFoundError('no ML venv')
     monkeypatch.setattr(cli.subprocess,'run',missing)
     assert cli.diagnose(p)['ready'] is False
+
+
+def test_training_advice_from_dataset_shape(tmp_path, monkeypatch):
+    """推荐引擎:读导出训练集info.json,按分辨率/帧数给批大小与步数并附依据。"""
+    import shutil as _sh
+    monkeypatch.setattr(_sh, "which", lambda x: None)   # 无GPU分支
+    p = Platform(tmp_path, {"role": "trainer", "name": "t", "host": "127.0.0.1", "port": 8092, "min_free_bytes": 0})
+    from xr_lerobot.training import advice
+    assert advice(p, "f" * 32)["available"] is False    # 无lerobot目录→不可用
+    did = "a" * 32
+    meta = p.var / "datasets" / did / "lerobot" / "meta"; meta.mkdir(parents=True)
+    atomic_json(meta / "info.json", {"total_frames": 12242, "total_episodes": 527,
+        "features": {"observation.images.left": {"shape": [1200, 1600, 3]}, "observation.state": {"shape": [14]}}})
+    r = advice(p, did)
+    assert r["available"] and r["batch_size"] == 1 and 10000 <= r["steps"] <= 50000
+    assert any("1200×1600" in x for x in r["reasons"]) and len(r["reasons"]) >= 3

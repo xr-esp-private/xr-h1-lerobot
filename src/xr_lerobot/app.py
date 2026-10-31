@@ -837,6 +837,11 @@ def create_app(p: Platform, discovery=True):
             p.launch(job, lambda j: create_sample(p, j))
         return job
 
+    @app.get("/api/v1/datasets/{did}/training-advice", dependencies=[Depends(auth)])
+    def dataset_training_advice(did: str):
+        from .training import advice
+        return advice(p, safe_id(did))
+
     @app.post("/api/v1/training-jobs", dependencies=[Depends(trainer)])
     def training(body: Training, x_idempotency_key: str | None = Header(None)):
         if body.preset not in ("act-smoke", "act", "smolvla"):
