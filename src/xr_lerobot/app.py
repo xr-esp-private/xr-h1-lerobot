@@ -668,7 +668,19 @@ def create_app(p: Platform, discovery=True):
     @app.post("/api/v1/jobs/{jid}/retry", dependencies=[Depends(admin)])
     def retry(jid: str):
         prior = p.db.get("job", jid)
-        if not prior or prior["kind"] != "transfer" or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED"):
+        if not prior or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED", "INTERRUPTED"):
+            raise ValueError("该任务不可重试")
+        if prior["kind"] == "receive":
+            # 训练端接收任务续传:按spec.mode分发对应worker,rsync/batch/经典
+            # 分块路径各自支持断点(临时文件/Range/分块偏移),进度不归零。
+            from .receiving import receive, batch_receive, rsync_pull
+            mode = (prior.get("spec") or {}).get("mode")
+            worker = rsync_pull if mode == "batch-rsync" else batch_receive if mode == "batch" else receive
+            with p.lock:
+                new, _ = p.new_job("receive", prior["spec"])
+            p.launch(new, lambda j: worker(p, j))
+            return new
+        if prior["kind"] != "transfer":
             raise ValueError("该任务不可重试")
         with p.lock:
             spec = prior["spec"]
