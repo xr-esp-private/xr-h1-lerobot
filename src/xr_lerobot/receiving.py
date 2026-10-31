@@ -331,21 +331,31 @@ def rsync_pull(p, job):
     remote = f"wlab@{host}:/home/wlab/xr-h1-lerobot/var/datasets/"
     local = p.var / "datasets"
     local.mkdir(parents=True, exist_ok=True)
+    # 只同步勾选清单:--files-from按数据集目录精确拉取,整机上未勾选的
+    # 数据集(如历史坏数据)绝不会被带下来——此前整目录同步就多拉过2个。
+    ids = [safe_id(d) for d in spec.get("episode_ids") or []]
+    list_path = p.var / "tmp" / f"rsync-list-{jid[:8]}.txt"
+    list_path.parent.mkdir(parents=True, exist_ok=True)
+    list_path.write_text("\n".join(ids))
     p.update_job(jid, state="TRANSFERRING")
     cmd = ["rsync","-a","--partial","--append-verify","--info=progress2",
-           "--exclude=*.mp4","-e","ssh -o BatchMode=yes -o ConnectTimeout=8",remote,str(local)]
-    proc = _sp.Popen(cmd, stdout=_sp.PIPE, stderr=_sp.STDOUT, text=True, bufsize=1)
-    pat = _re.compile(r"([\d,]+)\s+(\d+)%\s+([\d.]+\w*/s)\s+(\S+)")
-    for line in proc.stdout:
-        if p.closing.is_set() or p.stops[jid].is_set():
-            proc.terminate(); raise ValueError("接收已中断；重试将从断点续传")
-        m = pat.search(line)
-        if m:
-            done = int(m.group(1).replace(",",""))
-            pct = int(m.group(2))
-            total = int(done * 100 / pct) if pct else 0
-            p.update_job(jid, bytes_received=done, total_bytes=total, progress=min(95,pct))
-    code = proc.wait()
+           "--exclude=*.mp4","--files-from",str(list_path),
+           "-e","ssh -o BatchMode=yes -o ConnectTimeout=8",remote,str(local)]
+    try:
+        proc = _sp.Popen(cmd, stdout=_sp.PIPE, stderr=_sp.STDOUT, text=True, bufsize=1)
+        pat = _re.compile(r"([\d,]+)\s+(\d+)%\s+([\d.]+\w*/s)\s+(\S+)")
+        for line in proc.stdout:
+            if p.closing.is_set() or p.stops[jid].is_set():
+                proc.terminate(); raise ValueError("接收已中断；重试将从断点续传")
+            m = pat.search(line)
+            if m:
+                done = int(m.group(1).replace(",",""))
+                pct = int(m.group(2))
+                total = int(done * 100 / pct) if pct else 0
+                p.update_job(jid, bytes_received=done, total_bytes=total, progress=min(95,pct))
+        code = proc.wait()
+    finally:
+        list_path.unlink(missing_ok=True)
     if code not in (0, 20, 24):
         err = f"rsync退出码{code}(断点已保留,重试续传)"
         p.update_job(jid, state="RETRYABLE", error=err)
