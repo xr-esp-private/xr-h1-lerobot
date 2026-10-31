@@ -201,7 +201,7 @@ def receive(p, job):
     jid, spec = job["id"], job["spec"]
     peer = p.paired(spec["source_device_id"])
     try:
-        with p.peer_client(peer) as client:
+        with p.peer_client(peer, read_timeout=120) as client:
             # 2026-10-30 用户定稿:优先打包流式拉取(单流tar,消灭逐文件往返);
             # 旧采集端无archive接口(404)时回退逐文件分块路径。
             try:

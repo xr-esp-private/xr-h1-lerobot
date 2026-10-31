@@ -70,7 +70,7 @@ def test_pull_disconnect_resume_and_receipt(p):
                 import httpx as _hx
                 return _hx.Response(404,request=_hx.Request("POST",url))
             return self._inner.post(url,*a,**k)
-    p.peer_client = lambda peer: nullcontext(_NoArchivePost(client))
+    p.peer_client = lambda peer, **k: nullcontext(_NoArchivePost(client))
     job, _ = p.new_job("receive", {"source_device_id": source.device_id, "source_job_id": transfer["id"], "episode_id": "episode-1"})
     with pytest.raises(httpx.ConnectError):
         receive(p, job)
@@ -78,7 +78,7 @@ def test_pull_disconnect_resume_and_receipt(p):
     assert not (p.var / "datasets/episode-1/manifest.json").exists()
     restarted = Platform(p.root, p.config)
     restarted.recover()
-    restarted.peer_client = lambda peer: nullcontext(_NoArchivePost(client))
+    restarted.peer_client = lambda peer, **k: nullcontext(_NoArchivePost(client))
     client.stream = original_stream
     source.update_job(transfer["id"], lease_until=0)
     claim(source, transfer["id"], p.device_id)
@@ -94,7 +94,7 @@ def test_archive_stream_pull_end_to_end(p):
     # 2026-10-30 用户定稿:打包拉取端到端;10-31改prepare+FileResponse断点续传。
     source, client, transfer, m = setup_source(p)
     claim(source, transfer["id"], p.device_id)
-    p.peer_client = lambda peer: nullcontext(client)
+    p.peer_client = lambda peer, **k: nullcontext(client)
     job, _ = p.new_job("receive", {"source_device_id": source.device_id, "source_job_id": transfer["id"], "episode_id": "episode-1"})
     receive(p, job)  # receive内部:prepare→Range分块下载→校验→入库→回执
     assert p.db.get("job", job["id"])["state"] == "SUCCEEDED"

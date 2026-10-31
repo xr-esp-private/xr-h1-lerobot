@@ -11,3 +11,4 @@ table{width:100%;border-collapse:collapse;font-size:12px;margin:20px 0}td,th{tex
 
 .model-table{overflow:auto}.model-table td{white-space:nowrap}.selected-model{background:#eef5e8}.deploy-panel .note p{margin:8px 0 0}.deploy-panel .form-row label{min-width:0}
 .tr-tabs{display:flex;gap:10px;margin:6px 0 18px}.tr-tabs button{background:#e8eee6;color:#254c40;padding:9px 16px;font-size:12px}.tr-tabs button.on{background:#234d40;color:#fff}
+.nav-badge{margin-left:auto;background:#4e7346;color:#fff;border-radius:9px;font-size:9px;padding:2px 7px;min-width:14px;text-align:center}

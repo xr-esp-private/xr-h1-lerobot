@@ -80,12 +80,27 @@ function sendDataset(d: Item) {return action(()=>api(scoped('transfers'),'POST',
 const picked=ref<Set<string>>(new Set())
 const transferTab=ref('active')
 const remoteQueue=ref<Item[]>([])
+const pullProgress=ref<{show:boolean,done:number,total:number,finished:boolean,ok:number,fail:number}>({show:false,done:0,total:0,finished:false,ok:0,fail:0})
 async function loadRemoteQueue(){if(identity.value.role!=='trainer'||!scope.value){remoteQueue.value=[];return}try{remoteQueue.value=await api(`devices/${scope.value}/proxy/pending-transfers`)}catch{remoteQueue.value=[]}}
+// 速度/ETA: 相邻两次jobs快照的bytes差
+const speedMap=ref<Record<string,{t:number,b:number}>>({})
+const speeds=computed(()=>{const out:Record<string,{speed:number,eta:number}>={};const now=Date.now()
+ for(const j of transferJobs.value){if(j.state!=='TRANSFERRING')continue
+  const prev=speedMap.value[j.id];const cur=j.bytes_received||0
+  if(prev&&now-prev.t>500){const speed=(cur-prev.b)/((now-prev.t)/1000);out[j.id]={speed,eta:speed>1024?Math.max(0,((j.total_bytes||0)-cur)/speed):NaN}}
+  speedMap.value[j.id]={t:now,b:cur}}
+ return out})
+const totalActiveProgress=computed(()=>{const act=tActive.value.filter(j=>j.state==='TRANSFERRING')
+ if(!act.length)return null
+ const done=act.reduce((n,j)=>n+(j.bytes_received||0),0),tot=act.reduce((n,j)=>n+(j.total_bytes||0),0)
+ return tot?{pct:Math.round(100*done/tot),done,tot}:null})
+const navTransferBadge=computed(()=>tActive.value.length||0)
 const transferJobs=computed(()=>jobs.value.filter((x:Item)=>['transfer','receive'].includes(x.kind)))
 const tActive=computed(()=>transferJobs.value.filter((j:Item)=>['QUEUED','WAITING_RECEIVER','TRANSFERRING','PULLING','VERIFYING'].includes(j.state)))
 const tDone=computed(()=>transferJobs.value.filter((j:Item)=>j.state==='SUCCEEDED'))
 const tFailed=computed(()=>transferJobs.value.filter((j:Item)=>['FAILED','RETRYABLE','CANCELLED','INTERRUPTED'].includes(j.state)))
 function tTime(j:Item){return j.created_at?new Date(j.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'时间未知'}
+function fmtEta(sec:number){if(sec<60)return Math.ceil(sec)+' 秒';if(sec<3600)return Math.ceil(sec/60)+' 分钟';return (sec/3600).toFixed(1)+' 小时'}
 function tName(j:Item){const id=j.spec?.episode_id||'';const d=[...datasets.value,...scopedDatasets.value].find((x:Item)=>x.episode_id===id);return d?.task?d.task+' · '+short(id):short(id)}
 function togglePick(id: string){const next=new Set(picked.value);next.has(id)?next.delete(id):next.add(id);picked.value=next}
 function togglePickAll(){const ids=visibleDatasets.value.map((d:Item)=>d.episode_id);const all=ids.length>0&&ids.every((id:string)=>picked.value.has(id));picked.value=all?new Set():new Set(ids)}
@@ -97,13 +112,17 @@ async function deleteDownloaded(j:Item){
 }
 async function pullPicked(){
  if(!picked.value.size||busy.value)return
- const ids=[...picked.value];busy.value=true;error.value='';let ok=0,fail=0
- for(const id of ids){
-  try{await api(scoped('transfers'),'POST',{episode_id:id,target_device_id:target.value||identity.value.device_id,kind:'dataset'});ok++}
+ const ids=[...picked.value];busy.value=true;error.value=''
+ openPopup('pull-progress','批量取回')
+ pullProgress.value={show:false,done:0,total:ids.length,finished:false,ok:0,fail:0}
+ let ok=0,fail=0
+ for(let i=0;i<ids.length;i++){
+  try{await api(scoped('transfers'),'POST',{episode_id:ids[i],target_device_id:target.value||identity.value.device_id,kind:'dataset'});ok++}
   catch{fail++}
+  pullProgress.value={show:false,done:i+1,total:ids.length,finished:i+1>=ids.length,ok,fail}
+  await refresh()
  }
  busy.value=false;picked.value=new Set()
- action(()=>Promise.resolve(),`批量取回已提交：成功 ${ok} 个${fail?`，失败 ${fail} 个（见传输任务）`:''}`)
 }
 const deployments=ref<Record<string,string>>({})
 const deploymentKey=computed(()=>deployTarget.value+':'+deployVersion.value)
@@ -189,7 +208,7 @@ onUnmounted(()=>{clearInterval(timer);disconnectLog()})
 
 <template>
   <div class="shell">
-    <aside class="sidebar"><div class="brand"><span class="brand-icon">XR</span><div>具身智能<small>H1 LEARNING PLATFORM</small></div></div><div class="node"><span class="dot"></span>{{identity.role==='collector'?'采集端 / COLLECTOR':'训练端 / TRAINER'}}<small>{{identity.name}}</small></div><nav><button v-for="(t,i) in tabs" :key="t" :class="{active:tab===t}" @click="tab=t;if(t==='设置')action(async()=>settings=await api('settings'),'')"><span class="nav-index">0{{i+1}}</span>{{labels[t]||t}}<span v-if="tab===t">↗</span></button></nav><div class="sidebar-foot">示教 · 数据 · 训练 · 模型<br><small>v{{identity.version}} / {{short(identity.device_id)}}</small></div></aside>
+    <aside class="sidebar"><div class="brand"><span class="brand-icon">XR</span><div>具身智能<small>H1 LEARNING PLATFORM</small></div></div><div class="node"><span class="dot"></span>{{identity.role==='collector'?'采集端 / COLLECTOR':'训练端 / TRAINER'}}<small>{{identity.name}}</small></div><nav><button v-for="(t,i) in tabs" :key="t" :class="{active:tab===t}" @click="tab=t;if(t==='设置')action(async()=>settings=await api('settings'),'')"><span class="nav-index">0{{i+1}}</span>{{labels[t]||t}}<span v-if="t==='传输'&&navTransferBadge" class="nav-badge">{{navTransferBadge}}</span><span v-if="tab===t">↗</span></button></nav><div class="sidebar-foot">示教 · 数据 · 训练 · 模型<br><small>v{{identity.version}} / {{short(identity.device_id)}}</small></div></aside>
     <main><header><span>WORKSPACE / {{labels[tab]||tab}}</span><div><span class="dot"></span>平台在线 <button class="text-button" @click="tab='传输'">传输任务 {{activeJobs.filter(j=>['transfer','receive'].includes(j.kind)).length||''}}</button><button class="text-button" @click="refresh">刷新 ↻</button></div></header><div class="title-row"><div><div class="eyebrow">XR H1 · {{(identity.role || 'device').toUpperCase()}}</div><h1>{{labels[tab]||tab}}</h1></div><span class="pill">{{identity.url}}</span></div><div v-if="error" class="banner error" role="alert">{{error}}<button @click="error=''">×</button></div><div v-if="notice" class="banner success">{{notice}}</div>
       <div v-if="activeFollow" class="global-session" role="status"><span>跟随会话进行中 · {{activeFollow.spec.purpose==='debug'?'调试':'采集素材'}} · {{activeFollow.spec.task}}</span><button class="secondary" @click="tab=activeFollow.spec.source==='leader'?'示教':'模型'">{{activeFollow.spec.source==='leader'?'返回工作台':'返回策略试跑'}}</button><button class="danger" @click="stopFollow">停止跟随</button></div>
       <div v-if="identity.role==='trainer'" v-show="['示教','设备','诊断'].includes(tab)"><LeaderPage :role="identity.role" :view="tab==='设备'?'devices':tab==='诊断'?'diagnostics':'workspace'" @data="openRemoteData"/></div>
@@ -209,9 +228,11 @@ onUnmounted(()=>{clearInterval(timer);disconnectLog()})
         <section class="panel"><div class="section-title"><h3>数据记录</h3><label v-if="identity.role==='collector'"><select v-model="target"><option value="">选择训练端</option><option v-for="d in trainers" :value="d.device_id">{{d.name}}</option></select></label></div><div class="dataset-filters"><label>搜索记录<input v-model="search" placeholder="任务描述或数据 ID" type="search"></label><label>数据类别<select v-model="category"><option value="">全部类别</option><option value="observation-only">仅观测</option><option value="trainable">可训练</option></select></label><button class="secondary" :disabled="busy||scopeLoading" @click="showTrash">回收站</button><template v-if="identity.role==='trainer'&&scope&&scopedRole==='collector'"><button class="secondary" :disabled="busy||scopeLoading" @click="togglePickAll">{{visibleDatasets.length&&visibleDatasets.every((d:Item)=>picked.has(d.episode_id))?'全不选':'全选'}}({{visibleDatasets.length}})</button><button :disabled="busy||!picked.size" @click="pullPicked">取回选中 ({{picked.size}}) ↗</button></template></div><p class="muted small">{{visibleDatasets.length}} / {{scopedDatasets.length}} 条记录 · 当前列表 {{bytes(visibleDatasets.reduce((n,d)=>n+size(d),0))}} · 按创建时间从新到旧</p><div v-for="d in visibleDatasets" :key="d.episode_id" class="data-row"><input v-if="identity.role==='trainer'&&scope&&scopedRole==='collector'" type="checkbox" :checked="picked.has(d.episode_id)" @change="togglePick(d.episode_id)"><div><strong>{{d.task || d.episode_id}}</strong><small>{{short(d.episode_id)}} · {{d.samples}} 帧 · {{bytes(size(d))}} · {{d.created_at}}</small></div><span class="pill">{{d.files?.some((f:Item)=>f.path==='lerobot/meta/info.json')?'LeRobot训练集':d.source_kind==='h1-follow'?'整机动作片段':d.source_kind==='leader'?'示教输入':'观测 / 样例'}}</span><button class="secondary" @click="inspect(d)">回看</button><button v-if="scopedRole==='collector'" :disabled="busy || (!scope&&!target)" @click="sendDataset(d)">{{identity.role==='trainer'&&scope?'取回PC':'发送到PC'}} ↗</button><button class="danger-outline" :disabled="busy" @click="askDelete(d)">删除</button></div><p v-if="scopeLoading" class="empty" role="status">正在读取所选设备的数据…</p><p v-else-if="!visibleDatasets.length" class="empty">{{scopedDatasets.length?'没有符合筛选条件的记录。':'还没有封存的数据记录。'}}</p></section>
         <DemonstrationExportPanel v-if="tab==='数据集'&&identity.role==='trainer'" @train="(id:string)=>{datasetId=id;tab='训练';refresh()}"/>
       </template>
-      <template v-if="tab==='传输'"><section class="panel"><h3>传输任务</h3><div class="tr-tabs"><button :class="{on:transferTab==='active'}" @click="transferTab='active'">正在下载 ({{tActive.length}})</button><button :class="{on:transferTab==='done'}" @click="transferTab='done'">已完成 ({{tDone.length}})</button><button :class="{on:transferTab==='failed'}" @click="transferTab='failed'">失败历史 ({{tFailed.length}})</button></div>
-<template v-if="transferTab==='active'&&remoteQueue.length"><p class="muted small" style="margin:4px 0 2px">排队中 ({{remoteQueue.length}}) —— 串行下载，完成一个自动开始下一个</p><div v-for="r in remoteQueue" :key="r.id" class="job"><div class="section-title"><strong>{{r.spec?.episode_id?short(r.spec.episode_id):short(r.id)}}</strong><span>排队中</span></div></div></template>
-<div v-for="j in (transferTab==='active'?tActive:transferTab==='done'?tDone:tFailed)" :key="j.id" class="job"><div class="section-title"><strong>{{tName(j)}}</strong><span>{{j.state}}</span></div><small class="muted">{{tTime(j)}} · {{bytes(j.bytes_sent || j.bytes_received)}} / {{bytes(j.total_bytes)}}</small><progress :value="j.progress" max="100"></progress><small>{{j.progress}}%</small><p v-if="j.error" class="error">{{j.error}}</p><button v-if="['FAILED','RETRYABLE','CANCELLED','INTERRUPTED'].includes(j.state)" @click="action(()=>api(`jobs/${j.id}/retry`,'POST',{}),'续传任务已创建')">重试 / 续传</button><button v-if="['FAILED','RETRYABLE','CANCELLED','INTERRUPTED','SUCCEEDED'].includes(j.state)" class="danger-outline" @click="action(()=>api(`jobs/${j.id}/delete`,'POST',{confirm:true,job_id:j.id}),'任务记录已删除')">删除记录</button><button v-if="j.state==='SUCCEEDED'&&j.spec?.episode_id" class="danger-outline" @click="deleteDownloaded(j)">删除数据</button><button v-if="['TRANSFERRING','WAITING_RECEIVER','PULLING','QUEUED'].includes(j.state)" class="secondary" @click="action(()=>api(`jobs/${j.id}/cancel`,'POST',{}))">取消</button></div>
+      <template v-if="tab==='传输'"><section class="panel"><h3>传输任务</h3>
+<div v-if="totalActiveProgress" class="banner success" style="display:block;margin-bottom:14px">正在下载 {{tActive.filter(j=>j.state==='TRANSFERRING').length}} · 排队 {{remoteQueue.length}} · 本批总进度 {{totalActiveProgress.pct}}%（{{bytes(totalActiveProgress.done)}} / {{bytes(totalActiveProgress.tot)}}）</div>
+<div class="tr-tabs"><button :class="{on:transferTab==='active'}" @click="transferTab='active'">正在下载 ({{tActive.length}})</button><button :class="{on:transferTab==='done'}" @click="transferTab='done'">已完成 ({{tDone.length}})</button><button :class="{on:transferTab==='failed'}" @click="transferTab='failed'">失败历史 ({{tFailed.length}})</button></div>
+<template v-if="transferTab==='active'&&remoteQueue.length"><p class="muted small" style="margin:4px 0 2px">排队中 ({{remoteQueue.length}}) —— 串行下载，完成一个自动开始下一个</p><div v-for="(r,idx) in remoteQueue" :key="r.id" class="job"><div class="section-title"><strong>{{r.spec?.episode_id?short(r.spec.episode_id):short(r.id)}}</strong><span>排队中 · 第 {{idx+1}} 位</span></div></div></template>
+<div v-for="j in (transferTab==='active'?tActive:transferTab==='done'?tDone:tFailed)" :key="j.id" class="job"><div class="section-title"><strong>{{tName(j)}}</strong><span>{{j.state}}</span></div><small class="muted">{{tTime(j)}} · {{bytes(j.bytes_sent || j.bytes_received)}} / {{bytes(j.total_bytes)}}<template v-if="j.state==='TRANSFERRING' && speeds[j.id] && speeds[j.id].speed>1024"> · {{(speeds[j.id].speed/1048576).toFixed(1)}} MB/s{{isNaN(speeds[j.id].eta)?'':' · 剩余 '+fmtEta(speeds[j.id].eta)}}</template></small><progress :value="j.progress" max="100"></progress><small>{{j.progress}}%</small><p v-if="j.error" class="error">{{j.error}}</p><button v-if="['FAILED','RETRYABLE','CANCELLED','INTERRUPTED'].includes(j.state)" @click="action(()=>api(`jobs/${j.id}/retry`,'POST',{}),'续传任务已创建')">重试 / 续传</button><button v-if="['FAILED','RETRYABLE','CANCELLED','INTERRUPTED','SUCCEEDED'].includes(j.state)" class="danger-outline" @click="action(()=>api(`jobs/${j.id}/delete`,'POST',{confirm:true,job_id:j.id}),'任务记录已删除')">删除记录</button><button v-if="j.state==='SUCCEEDED'&&j.spec?.episode_id" class="danger-outline" @click="deleteDownloaded(j)">删除数据</button><button v-if="['TRANSFERRING','WAITING_RECEIVER','PULLING','QUEUED'].includes(j.state)" class="secondary" @click="action(()=>api(`jobs/${j.id}/cancel`,'POST',{}))">取消</button></div>
 <p v-if="!(transferTab==='active'?tActive:transferTab==='done'?tDone:tFailed).length" class="empty">{{transferTab==='active'?'没有进行中的传输。批量取回后自动排队下载（同一时刻1个）。':transferTab==='done'?'还没有完成的传输。':'没有失败的传输。'}}</p></section></template>
       <template v-if="tab==='训练'"><section class="panel"><div class="section-title"><h3>训练任务</h3></div><p class="muted">自动选择训练设备：CUDA 可用时使用 GPU，否则使用 CPU。当前：{{cap.ml?.device==='cuda'?'GPU':cap.train?'CPU':'环境待验证'}}。仅可训练数据可启动任务。</p><form @submit.prevent="startTraining"><label>训练数据<select v-model="datasetId" required><option value="">选择可训练数据</option><option v-for="d in trainable" :value="d.episode_id">{{d.task}} / {{short(d.episode_id)}}</option></select></label><div class="form-row"><label>策略<select v-model="preset"><option value="act">ACT 基线</option><option value="smolvla">SmolVLA（语言＋视觉＋动作）</option></select></label><label>训练步数<input v-model.number="steps" type="number" min="1" max="100000"></label><label>批大小<input v-model.number="batchSize" type="number" min="1" max="8"></label></div><button :disabled="busy || !cap.train || !datasetId">启动训练 ↗</button></form></section><section class="panel"><div v-for="j in jobs.filter(x=>['training','sample','inference'].includes(x.kind))" class="job"><div class="section-title"><strong>{{j.kind}} / {{short(j.id)}}</strong><span class="pill">{{j.state}}</span></div><p v-if="j.error" class="error">{{j.error}}</p><button v-if="j.result" class="secondary" @click="showResult(j)">查看推理结果</button><button class="secondary" @click="showLog(j)">查看日志</button><button class="secondary" :disabled="busy || !terminal(j)" @click="askJobCleanup(j,'log')">清空日志</button><button class="danger-outline" :disabled="busy || !terminal(j)" :title="terminal(j)?'删除记录及任务工作目录':'请先取消任务，等待结束后再删除'" @click="askJobCleanup(j,'record')">{{j.kind==='training'?'删除训练':'删除记录'}}</button><button v-if="['RUNNING','QUEUED','VALIDATING'].includes(j.state)" class="secondary" @click="action(()=>api(`jobs/${j.id}/cancel`,'POST',{}))">取消任务</button></div></section></template>
       <template v-if="tab==='模型'">
@@ -257,6 +278,17 @@ onUnmounted(()=>{clearInterval(timer);disconnectLog()})
         <h3>{{deletion.task}}</h3><p>{{deletion.files}} 个文件 · {{bytes(deletion.bytes)}}</p><div v-if="deletion.blockers.length" class="note"><strong>此数据暂不能删除</strong><p v-for="b in deletion.blockers">{{b.reason}} · {{short(b.id)}}</p></div>
         <label class="inline-check"><input type="checkbox" v-model="directDelete">完全删除，不放入回收站</label>
         <p v-if="directDelete" class="banner error">确认后立即永久删除当前设备的数据并释放空间，无法恢复。</p><p v-else>将此设备上的记录移入回收站，之后可恢复。回收站仍占用磁盘空间。</p><p class="muted small">其他设备的副本、训练产物和任务日志保留。</p>
+      </template>
+      <template v-if="popup==='pull-progress'">
+        <p class="note" style="margin-top:0">已选 {{pullProgress.total}} 个数据集，正在逐个创建下载任务（创建后自动排队串行下载）。</p>
+        <progress :value="pullProgress.done" :max="pullProgress.total"></progress>
+        <p style="text-align:center">{{pullProgress.finished?'':`正在创建任务 ${pullProgress.done} / ${pullProgress.total} …`}}</p>
+        <p v-if="pullProgress.finished" class="banner success" style="display:block">已提交 {{pullProgress.ok}} 个下载任务{{pullProgress.fail?`，${pullProgress.fail} 个失败`:''}}。正在排队下载，进度见"传输"页签。</p>
+        <div style="display:flex;gap:10px;justify-content:flex-end">
+          <button v-if="!pullProgress.finished" class="secondary" disabled>创建中…</button>
+          <button v-else class="secondary" @click="closePopup()">留在本页</button>
+          <button v-if="pullProgress.finished" @click="closePopup();tab='传输';scope&&(transferTab='active')">前往传输列表 →</button>
+        </div>
       </template>
       <template v-if="popup==='job-delete' && logJob"><h3>{{logJob.kind}} / {{short(logJob.id)}}</h3><p v-if="cleanupMode==='record'" class="banner error">确认删除此任务的记录、日志和工作目录（包含 checkpoint）？此操作不可恢复。原始数据集和已保存到“模型”页面的模型包保留。</p><p v-else>删除此任务的日志文本和日志指标，任务记录、checkpoint、数据集和模型保留。</p><p class="note">仅支持已结束任务。需要保留的日志请先下载。</p></template>
       <template v-if="popup==='trash'">

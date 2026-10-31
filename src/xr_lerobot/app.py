@@ -616,7 +616,14 @@ def create_app(p: Platform, discovery=True):
                         media_type=response.headers.get("content-type", "application/octet-stream"),
                         headers={"Cache-Control": "no-store"})
                 return JSONResponse(response.json(), status_code=response.status_code)
-        return await asyncio.to_thread(call)
+        # 2026-10-31 现场加固:代理上游中断(如整机服务重启/无线闪断)返回可读
+        # JSON错误而非500纯文本——此前前端JSON解析报"Unexpected token 'I'"。
+        async def call_safe():
+            try:
+                return await asyncio.to_thread(call)
+            except Exception:
+                raise HTTPException(502, "整机连接中断（可能正在重启或无线闪断），请稍候刷新重试")
+        return await call_safe()
 
     from .training import create_sample, train, infer, install_model
 
