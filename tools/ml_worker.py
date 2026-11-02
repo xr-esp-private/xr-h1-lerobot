@@ -67,7 +67,9 @@ def train(root, output, preset, steps, batch_size):
     probe=policy.model.action_head.weight
     before=probe.detach().float().cpu().clone()
     opt = torch.optim.AdamW(policy.parameters(), lr=1e-4)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=0)
+    # 2026-11-02 用户定稿:数据加载开4进程并行解码——此前num_workers=0串行解码
+    # 三路1600×1200 PNG,GPU利用率仅0-8%(实测),单步1.2s大头在等CPU解码
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=4, persistent_workers=True, pin_memory=True)
     iterator = iter(loader)
     output.mkdir(parents=True)
     metrics = []
@@ -113,7 +115,7 @@ def train(root, output, preset, steps, batch_size):
     policy.eval()
     eval_losses = []
     with torch.no_grad():
-        for eval_batch in DataLoader(evaluation, batch_size=batch_size, num_workers=0):
+        for eval_batch in DataLoader(evaluation, batch_size=batch_size, num_workers=2):
             eval_batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in eval_batch.items()}
             eval_loss, _ = policy(eval_batch)
             if not torch.isfinite(eval_loss):
