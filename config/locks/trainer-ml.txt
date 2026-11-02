@@ -103,3 +103,15 @@ wandb==0.24.2
 xxhash==4.0.1
 yarl==1.25.1
 -e ./vendor/lerobot
+Farama-Notifications==0.0.6
+GitPython==3.2.0
+Jinja2==3.1.6
+Markdown==3.11.2
+MarkupSafe==3.0.4
+PyYAML==6.0.3
+Pygments==2.21.0
+Werkzeug==3.1.9
+absl-py==2.5.1
+grpcio==1.85.1
+tensorboard-data-server==0.7.2
+tensorboard==2.21.0

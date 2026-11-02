@@ -23,6 +23,19 @@ const scopedDatasets = ref<Item[]>([]), scopedJobs = ref<Item[]>([]), scopeLoadi
 const deployTarget=ref(''),deployVersion=ref(''),deployRunning=ref(false),remoteInstallation=ref<Item>({})
 const chosenModel=computed(()=>models.value.find(m=>m.episode_id===deployVersion.value))
 const installation = ref<Item>({}), metrics = ref<Item[]>([])
+// loss曲线(日志弹窗):原始线+滑动平均趋势线,数据来自已解析的step/loss日志
+const lossChart=computed(()=>{
+  const ms=metrics.value.filter((m:Item)=>typeof m.loss==='number')
+  if(ms.length<2)return null
+  const x0=ms[0].step,x1=ms[ms.length-1].step
+  let y0=Infinity,y1=-Infinity;for(const m of ms){if(m.loss<y0)y0=m.loss;if(m.loss>y1)y1=m.loss}
+  const sx=(v:number)=>10+((v-x0)/((x1-x0)||1))*580,sy=(v:number)=>128-((v-y0)/((y1-y0)||1))*116
+  const raw=ms.map(m=>`${sx(m.step).toFixed(1)},${sy(m.loss).toFixed(1)}`).join(' ')
+  const w=Math.max(5,Math.floor(ms.length/20))
+  const smooth=ms.map((_,i)=>{let s=0,n=0;for(let k=Math.max(0,i-w+1);k<=i;k++){s+=ms[k].loss;n++}return s/n})
+  const sm=smooth.map((v,i)=>`${sx(ms[i].step).toFixed(1)},${sy(v).toFixed(1)}`).join(' ')
+  return {raw,smooth:sm,min:y0,max:y1,latest:ms[ms.length-1].loss,lastStep:x1}
+})
 const inferenceTask = ref('')
 const popup = ref(''), popupTitle = ref(''), popupScope = ref(''), popupError = ref(''), popupLoading = ref(false), popupBusy = ref(false)
 const logJob = ref<Item|null>(null), deletion = ref<Item|null>(null), trash = ref<Item[]>([]), purgeId = ref(''), search = ref(''), category = ref(''), clipPath = ref(''), previewTab = ref('overview'), videoError = ref('')
@@ -294,6 +307,7 @@ onUnmounted(()=>{clearInterval(timer);disconnectLog()})
         <div class="training-status"><strong v-if="totalSteps">{{latestStep}} / {{totalSteps}} 步 · {{terminal(logJob)?'耗时':'已进行'}} {{elapsed(logJobLive!)}}</strong><strong v-else>{{logJobLive!.state}} · {{terminal(logJob)?'耗时':'已进行'}} {{elapsed(logJobLive!)}}</strong><span>{{logJobLive!.note || (!terminal(logJob)&&!latestStep?'正在准备环境、加载数据或模型，日志到达后立即显示':terminal(logJob)?'后台任务已结束':'训练进行中')}}<template v-if="lastLogAt"> · 最新日志 {{lastLogAt}}</template></span><button v-if="logJobLive!.kind==='dataset-export'&&logJobLive!.state==='SUCCEEDED'&&logJobLive!.dataset_id" @click="closePopup();datasetId=logJobLive!.dataset_id;tab='训练';refresh()">使用此数据训练 →</button></div>
         <progress v-if="totalSteps && latestStep" :value="stepProgress" max="100" aria-label="训练步数进度"></progress><progress v-else-if="!terminal(logJob)" aria-label="正在准备任务"></progress>
         <label class="inline-check"><input v-model="followLog" type="checkbox" @change="updateLog('')">自动滚动到最新日志</label><p class="muted small">实时增量接收 · 窗口保留最后 50,000 字符 · 关闭窗口不停止任务</p>
+        <svg v-if="lossChart" class="loss-chart" viewBox="0 0 600 140" preserveAspectRatio="none" role="img" aria-label="训练loss曲线"><polyline :points="lossChart.raw" fill="none" stroke="#7aa6c2" stroke-width="1" opacity="0.5"/><polyline :points="lossChart.smooth" fill="none" stroke="#1a7f5a" stroke-width="2"/></svg><p v-if="lossChart" class="muted small" style="margin:4px 0 10px">loss 曲线 · 范围 {{lossChart.min.toFixed(4)}} ~ {{lossChart.max.toFixed(4)}} · 最新 {{lossChart.latest.toFixed(4)}}（step {{lossChart.lastStep}}）· 绿线为平滑趋势</p>
         <table v-if="metrics.length"><thead><tr><th>Step</th><th>Loss</th><th>运行设备</th><th>显存峰值</th><th>进程内存峰值</th></tr></thead><tbody><tr v-for="v in metrics.slice(-5)"><td>{{v.step}}</td><td>{{typeof v.loss==='number'?v.loss.toFixed(6):'—'}}</td><td>{{v.device==='cuda'?'GPU':v.device==='cpu'?'CPU':'—'}}</td><td>{{bytes(v.gpu_peak_bytes)}}</td><td>{{bytes(v.process_peak_rss_bytes)}}</td></tr></tbody></table><pre ref="logOutput" class="log-output" aria-label="实时任务日志">{{log || (popupLoading?'正在读取日志…':'等待 worker 输出…')}}</pre>
       </template>
       <template v-if="popup==='result' && logJob"><p class="note">以下是离线推理结果，不会自动下发真实机器人。</p><pre>{{JSON.stringify(logJob.result,null,2)}}</pre></template>

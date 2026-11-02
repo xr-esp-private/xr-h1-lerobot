@@ -45,6 +45,14 @@ def train(root, output, preset, steps, batch_size):
     from torch.utils.data import DataLoader
     from safetensors.torch import save_file
     torch.manual_seed(42)
+    # 2026-11-02 用户定稿:对齐标准LeRobot工作流——训练写TensorBoard事件文件,
+    # tensorboard --logdir var/jobs 即可看曲线/多轮对比;未装tensorboard时静默跳过
+    tb=None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+        tb=SummaryWriter(log_dir=str(Path(output)/'tb'))
+    except Exception:
+        tb=None
     all_data=LeRobotDataset("local/xr_smoke",root=root,video_backend="pyav")
     episodes=list(range(all_data.meta.total_episodes))
     if len(episodes)<2:raise ValueError("至少需要两集，按episode分离评估")
@@ -94,6 +102,7 @@ def train(root, output, preset, steps, batch_size):
         synchronize(device)
         item = {"step": step + 1, "loss": loss.item(), "step_s":time.perf_counter()-began,"device":device,**memory(device)}
         metrics.append(item)
+        if tb is not None: tb.add_scalar("train/loss", item["loss"], step + 1)
         print(json.dumps(item), flush=True)
         # Keep the last complete weights when cancellation interrupts a new save.
         target = output / "policy"
@@ -121,6 +130,10 @@ def train(root, output, preset, steps, batch_size):
             if not torch.isfinite(eval_loss):
                 raise RuntimeError("non-finite evaluation loss")
             eval_losses.append(eval_loss.item())
+    if tb is not None:
+        tb.add_scalar("eval/loss", float(np.mean(eval_losses)), steps)
+        tb.close()
+    print(json.dumps({"phase": "evaluated", "eval_loss": float(np.mean(eval_losses)), "held_out_episodes": len(episodes[-1:])}, ensure_ascii=False), flush=True)
     (output / "evaluation.json").write_text(json.dumps({"train_episodes": episodes[:-1], "evaluation_episodes": episodes[-1:], "loss": float(np.mean(eval_losses)), "purpose": "offline held-out episode evaluation; real task success requires hardware test"}))
     reloaded = place(ACTPolicy.from_pretrained(output / "policy",config=cfg),device)
     result = reloaded.select_action({k:v for k,v in batch.items() if k.startswith("observation.")})
