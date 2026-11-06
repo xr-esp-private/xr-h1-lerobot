@@ -107,3 +107,39 @@ def test_paired_trainer_can_read_installation_and_reaches_model_validation(tmp_p
     assert c.get('/api/v1/model-installations',headers={'Authorization':'Bearer paired-robot-token'}).status_code==403
     assert c.post('/api/v1/model-installations',headers={'Authorization':'Bearer paired-robot-token'},json={'model_id':'model'}).status_code==403
     assert not p.db.get('installation','current')
+
+
+
+def test_camera_preview_uses_shared_ros_source_and_bounds_payload(tmp_path,monkeypatch):
+    import io,time
+    from PIL import Image
+    from xr_lerobot import camera_feed
+    p,c=client(tmp_path,'collector')
+    data=io.BytesIO();Image.new('RGB',(1600,1200),(80,100,120)).save(data,format='JPEG')
+    class Feed:
+        subscribed=False
+        def set_subscription(self,on,timeout=3.):self.subscribed=on
+        def frame(self,name,timeout=.4):
+            return {'jpeg':data.getvalue(),'seq':7,'recv_mono':time.monotonic()-(.01 if self.subscribed else 30.),'pipeline_s':.02}
+    feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
+    response=c.get('/api/v1/cameras/left?size=480x360')
+    assert response.status_code==200 and feed.subscribed
+    assert response.headers['x-xr-preview-source']=='ros' and response.headers['x-xr-frame-sequence']=='7'
+    with Image.open(io.BytesIO(response.content)) as im:assert im.size==(480,360)
+    assert len(response.content)<len(data.getvalue())
+    assert c.get('/api/v1/cameras/left?size=4096x4096').status_code==409
+
+
+def test_camera_proxy_forwards_only_preview_size_and_age_headers(tmp_path,monkeypatch):
+    import httpx
+    p,c=client(tmp_path);p.db.put('peer','h1',{'device_id':'h1'})
+    seen=[]
+    def transport(request):
+        seen.append(dict(request.url.params))
+        return httpx.Response(200,content=b'jpeg',headers={'Content-Type':'image/jpeg',
+            'X-XR-Frame-Age':'.12','X-XR-Preview-Source':'ros','X-Private':'must-not-forward'})
+    monkeypatch.setattr(p,'peer_client',lambda peer:httpx.Client(base_url='https://h1:8094',transport=httpx.MockTransport(transport)))
+    r=c.get('/api/v1/devices/h1/proxy/cameras/left?size=640x480&unrelated=ignored')
+    assert r.status_code==200 and seen==[{'size':'640x480'}]
+    assert r.headers['x-xr-frame-age']=='.12' and r.headers['x-xr-preview-source']=='ros'
+    assert 'x-private' not in r.headers

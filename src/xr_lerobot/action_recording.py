@@ -27,9 +27,26 @@ class ActionRecorder:
         self.latest=None;self.stop=threading.Event();self.failed=threading.Event();self.errors=[]
         self.job,_=p.new_job('follow-recording',{'session_id':session['id'],'task':session['spec']['task']})
         self.folder=p.var/'datasets'/self.job['id']
+        # 2026-11-03 用户要求:作业环境(升降/头部/起始关节角)在录制起点采样——
+        # 封存时手臂已在段末,那时读不到起点;随manifest透传到模型,运行前恢复。
+        self.environment=None
+        try:
+            from .follow_driver import lift_state,head_state
+            environment={}
+            lift=lift_state(p).get('lift_position_m');head=head_state(p)
+            if isinstance(lift,(int,float)):environment['lift_position_m']=float(lift)
+            if isinstance(head.get('head_pitch_deg'),(int,float)):
+                environment['head']={'pitch_deg':head['head_pitch_deg'],'yaw_deg':head['head_yaw_deg']}
+            q=session.get('last_target_rad')
+            if q:environment['position_rad']=[float(v) for v in q]
+            if environment:self.environment=environment
+        except Exception:
+            self.environment=None  # 快照失败不阻断录制;运行时退回人工确认
         try:self.folder.mkdir(exist_ok=False)
         except Exception as exc:
             p.update_job(self.job['id'],state='FAILED',error=str(exc)[:500]);raise
+        if isinstance(session['spec'].get('work_pose'),dict):
+            self.environment={**(self.environment or {}),**copy.deepcopy(session['spec']['work_pose'])}
         self.thread=threading.Thread(target=self.run,daemon=True,name='follow-recorder');self.thread.start()
 
     def accepted(self,ack):
@@ -65,6 +82,7 @@ class ActionRecorder:
                         self.stop.wait(.005)
                     with self.lock:ack=copy.deepcopy(self.latest)
                     if ack is None or ack.get('phase')!='following':self.stop.wait(.02);continue
+                    if ack.get('capture_state') is not None and ack['capture_state']!='RECORDING':self.stop.wait(.02);continue
                     # 2026-10-30 用户定稿:单拍数据毛刺(如顶限位时反馈闪NaN)只跳过
                     # 该拍继续录,绝不断段——此前vector()抛"动作必须为有限数值"直接
                     # 判死整段(91.7%有效的段报废)。
@@ -77,7 +95,8 @@ class ActionRecorder:
                         'action_phase':ack['phase'],'action':ack['position_rad'],'action_seq':ack['seq'],'action_accepted_at':ack['accepted_at'],
                         'action_age_s':state_at-ack['accepted_monotonic_s'],'leader_observation':ack.get('leader_observation'),
                         'gripper_position':ack.get('gripper_position'),'gripper_opening':state.get('gripper_opening'),'images':{}}
-                    row.update(gripper_valid=state.get('gripper_valid'),gripper_feedback_age_s=state.get('gripper_feedback_age_s'))
+                    row.update(gripper_valid=state.get('gripper_valid'),gripper_feedback_age_s=state.get('gripper_feedback_age_s'),
+                        active_side=spec.get('active_side','both'),capture_generation=ack.get('capture_generation'),capture_state=ack.get('capture_state'))
                     # 三相机并行取图:串行时第3路要等前两路,累积时间把对齐
                     # 误差顶爆5Hz的0.2s预算,整段被判仅观测(2026-10-17现场)。
                     def fetch(c):
@@ -170,7 +189,10 @@ class ActionRecorder:
                     'calibration_version':self.session['contract']['calibration_sha256'],'leader_profile_version':spec['leader_profile_version'],
                     'mapping_version':spec['mapping_version'],'start_mode':spec.get('start_mode','absolute'),'held_joint_names':spec.get('held_joint_names',[]),'synthetic':spec['mode']!='hardware','quality':quality,
                     'files':[{'path':str(f.relative_to(self.folder)),'size':f.stat().st_size,'sha256':digest(f)} for f in sorted(self.folder.rglob('*')) if f.is_file() and f.name!='manifest.json']}
+                m['active_side']=spec.get('active_side','both')
                 if spec.get('handheld_capture'):m['policy_features']=POLICY_NAMES
+                # 作业环境快照在录制起点采样(__init__),仅真机示教片段携带。
+                if real_expert and self.environment:m['environment']=self.environment
                 atomic_json(self.folder/'manifest.json',m)
                 self.p.update_job(self.job['id'],state='FAILED' if self.errors else 'SUCCEEDED',progress=100,dataset_id=self.job['id'],quality=quality)
             except Exception as exc:

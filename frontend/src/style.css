@@ -11,5 +11,16 @@ table{width:100%;border-collapse:collapse;font-size:12px;margin:20px 0}td,th{tex
 .leader-status-strip{display:flex;flex-wrap:wrap;gap:16px;padding:14px 18px;border:1px solid #d9e3d4;border-radius:10px;background:white;margin-bottom:18px;font-size:13px}.global-session{position:sticky;top:8px;z-index:5;display:flex;gap:12px;align-items:center;background:#e5efdf;border:1px solid #b7cbae;border-radius:10px;padding:14px;margin-bottom:18px}.global-session span{flex:1;font-size:13px}.title-row{margin:24px 0 20px}h1{font-size:30px}.panel{padding:22px}.inline-check input{flex:none}.stats{margin-top:18px}@media(max-width:760px){.global-session{flex-wrap:wrap}.global-session span{flex-basis:100%}.leader-status-strip{gap:10px}.global-session button{padding:9px 12px}}
 
 .model-table{overflow:auto}.model-table td{white-space:nowrap}.selected-model{background:#eef5e8}.deploy-panel .note p{margin:8px 0 0}.deploy-panel .form-row label{min-width:0}
-.tr-tabs{display:flex;gap:10px;margin:6px 0 18px}.tr-tabs button{background:#e8eee6;color:#254c40;padding:9px 16px;font-size:12px}.tr-tabs button.on{background:#234d40;color:#fff}
 .nav-badge{margin-left:auto;background:#4e7346;color:#fff;border-radius:9px;font-size:9px;padding:2px 7px;min-width:14px;text-align:center}
+.note.warn{border-left-color:#d9a05b;background:#f8f2e6;color:#8a6a3a}
+
+/* Data selection stays available for both local and remote records. */
+.dataset-bulk-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0 10px}.dataset-selection,.dataset-bulk-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.dataset-selection>span{font-size:12px;color:#75836e}.dataset-bulk-toolbar button{font-size:12px;padding:9px 12px}@media(max-width:760px){.dataset-bulk-actions{width:100%}.dataset-bulk-actions button{flex:1}}
+
+/* Record browsing uses the same collapsible groups in both lists. */
+.record-display-tools{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:20px 0 12px}
+.record-display-tools>span{font-size:12px;color:#7a8971;line-height:1.7}.record-display-tools>div{display:flex;gap:10px;flex-wrap:wrap}.record-display-tools button{font-size:12px;padding:9px 13px}
+.dataset-record-time{display:block;margin-top:8px;font-size:12px;color:#496b54;font-variant-numeric:tabular-nums}.dataset-filters{flex-wrap:wrap;gap:16px 20px}.dataset-filters label{min-width:140px}.dataset-filters label:first-child{min-width:220px}
+.data-row{gap:18px;padding:22px 0}.data-row:first-child{border-top:0}.data-row .data-record-main{min-width:180px;overflow-wrap:anywhere;line-height:1.6}.data-row .data-record-actions{display:flex;align-items:center;flex:0 1 auto;gap:10px;flex-wrap:wrap;min-width:0}.data-row .data-record-actions button{white-space:nowrap}.data-row>.pill{white-space:nowrap}.data-row small{line-height:1.7;margin-top:7px}
+.note>button{margin:8px 12px}.section-title{flex-wrap:wrap;row-gap:10px}.section-title>h3{line-height:1.6}
+@media(max-width:760px){.dataset-filters label:first-child{min-width:0}.dataset-filters label{min-width:0}.record-display-tools{align-items:flex-start;gap:10px}.data-row .data-record-main{min-width:0;flex-basis:calc(100% - 40px)}.data-row .data-record-actions{flex-basis:100%;gap:10px}.data-row .data-record-actions button{flex:1}}

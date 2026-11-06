@@ -37,6 +37,7 @@ def inspect(folder,verify_files=True):
             ok=(q is not None and a is not None and type(t) in (int,float) and math.isfinite(t) and t>previous
                 and row.get('joint_names')==JOINT_NAMES and row.get('state_valid')
                 and set(row.get('images',{}))==set(cameras))
+            if row.get('capture_state') is not None and row['capture_state']!='RECORDING':ok=False
             if ok:
                 for im in row['images'].values():
                     bound=im.get('alignment_bound_s')
@@ -49,6 +50,10 @@ def inspect(folder,verify_files=True):
             if m.get('policy_features') is not None:
                 if m['policy_features']!=POLICY_NAMES:raise ValueError('片段策略schema不匹配')
                 feedback(row);grippers(row.get('gripper_position'))
+            # Missing snapshots leave no invalid row to break the run. Never turn
+            # a real camera/state outage into adjacent 5Hz action supervision.
+            if frames and t-frames[-1]['timestamp_s']>2/fps+1e-6:
+                runs.append(frames);frames=[]
             frames.append(row);previous=t
     if frames:runs.append(frames)
     # 2026-10-31 用户定稿:全部合格连续段都导出(每段一个episode),不再只取最长段
@@ -61,6 +66,7 @@ def bundle(folders,verify_files=True):
     if not 2<=len(folders)<=100:raise ValueError('至少两集，才能按episode分离训练/评估')
     values=[inspect(f,verify_files) for f in folders];first=values[0][0]
     for m,_ in values[1:]:
+        if m.get('active_side','both')!=first.get('active_side','both'):raise ValueError('采集范围不同，请将左臂、右臂和双臂片段分开导出')
         for key in ('action_contract','fps','cameras','leader_profile_version','mapping_version','policy_features'):
             if m.get(key)!=first.get(key):raise ValueError('片段合同/频率/标定/映射版本不一致: '+key)
     return values

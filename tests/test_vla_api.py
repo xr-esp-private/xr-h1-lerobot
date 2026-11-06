@@ -44,3 +44,11 @@ def test_unbound_model_rejected_before_driver_access(tmp_path, monkeypatch):
     monkeypatch.setattr(module.subprocess, "run", forbidden)
     result = client.post("/api/v1/vla/actions", json={"confirm": True, "model_id": "model-1"})
     assert result.status_code == 409 and "绑定" in result.json()["detail"]
+
+
+def test_act_offline_diagnosis_uses_existing_job_api_without_hardware(tmp_path,monkeypatch):
+    p,client=setup(tmp_path)
+    atomic_json(p.var/'models/model-1/manifest.json',{'policy':'act','files':[]})
+    launched=[];monkeypatch.setattr(p,'launch',lambda job,fn:launched.append(job))
+    response=client.post('/api/v1/inference-jobs',json={'model_id':'model-1','task':'示教动作检查'})
+    assert response.status_code==200 and launched[0]['kind']=='inference'

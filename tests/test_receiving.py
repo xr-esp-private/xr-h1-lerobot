@@ -10,6 +10,46 @@ from fastapi.testclient import TestClient
 from xr_lerobot.app import create_app
 from xr_lerobot.core import CHUNK, Platform, atomic_json
 from xr_lerobot.receiving import acknowledge, batch_receive, claim, manifest_hash, pending, receive
+
+
+@pytest.mark.parametrize('prior', ['empty', 'different', 'deleted', 'corrupt'])
+def test_rsync_stages_and_verifies_before_publish(p, monkeypatch, prior):
+    from xr_lerobot.receiving import rsync_pull
+    import subprocess
+    from pathlib import Path
+    did = 'staged-receive'
+    target = p.var / 'datasets' / did
+    target.mkdir()
+    if prior == 'different':
+        (target / 'keep.txt').write_text('original')
+        atomic_json(target / 'manifest.json', manifest(b'original', eid=did))
+    if prior == 'deleted':
+        p.db.put('dataset_lifecycle', did, {'state': 'PURGED'})
+    class Process:
+        stdout = []
+        def __init__(self, cmd, **kwargs):
+            assert '-ar' in cmd
+            assert Path(cmd[-1]).parent == p.var / 'uploads'
+            stage = Path(cmd[-1]) / did
+            stage.mkdir()
+            (stage / 'observations.jsonl').write_bytes(b'changed' if prior == 'corrupt' else b'incoming')
+            atomic_json(stage / 'manifest.json', manifest(b'incoming', eid=did))
+        def wait(self): return 0
+    monkeypatch.setattr(subprocess, 'Popen', Process)
+    job, _ = p.new_job('receive', {'episode_ids': [did], 'host': 'test-host'})
+    if prior == 'corrupt':
+        with pytest.raises(ValueError, match='校验失败'):
+            rsync_pull(p, job)
+        assert not list(target.iterdir())
+        return
+    rsync_pull(p, job)
+    if prior == 'different':
+        assert (target / 'keep.txt').read_text() == 'original'
+        assert not (target / 'observations.jsonl').exists()
+    elif prior == 'deleted':
+        assert not list(target.iterdir())
+    else:
+        assert (target / 'observations.jsonl').read_bytes() == b'incoming'
 from xr_lerobot.transfers import commit_upload, create_upload, put_chunk, send
 from test_platform import manifest, p, client_for
 
@@ -169,7 +209,8 @@ def test_expired_code_and_identity_mismatch(p):
     assert response.status_code == 409 and not p.db.all("peer")
 
 
-def test_batch_archive_pull_end_to_end(p, tmp_path):
+@pytest.mark.parametrize('local_state', ['absent', 'empty', 'unsealed'])
+def test_batch_archive_pull_end_to_end(p, tmp_path, local_state):
     # 2026-10-31 用户定稿:批量取回=一次打包全部→单流下载→sha校验→拆包入库。
     from xr_lerobot.core import Platform
     from xr_lerobot.app import create_app
@@ -219,7 +260,18 @@ def test_batch_archive_pull_end_to_end(p, tmp_path):
                 yield _R()
             return _ctx()
     p.peer_client = lambda peer, **k: nullcontext(_C())
+    target = p.var / 'datasets' / 'batch-1'
+    if local_state != 'absent':
+        target.mkdir()
+    if local_state == 'unsealed':
+        (target / 'keep.txt').write_text('do not overwrite')
     job, _ = p.new_job("receive", {"source_device_id": source.device_id, "episode_ids": ["batch-1", "batch-2"], "mode": "batch"})
+    if local_state == 'unsealed':
+        with pytest.raises(ValueError, match='未封存'):
+            batch_receive(p, job)
+        assert (target / 'keep.txt').read_text() == 'do not overwrite'
+        assert not (target / 'manifest.json').exists()
+        return
     batch_receive(p, job)
     state = p.db.get("job", job["id"])
     assert state["state"] == "SUCCEEDED"

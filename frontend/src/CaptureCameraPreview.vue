@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import {onMounted,onUnmounted,ref,watch} from 'vue'
-const props=defineProps<{target:string}>()
+const props=defineProps<{target:string,cameras?:string[]}>()
 const root=ref<HTMLElement>(),enabled=ref(true),visible=ref(false)
-const feeds=ref(['head','left','right'].map(name=>({name,label:({head:'头部相机',left:'左相机',right:'右相机'} as Record<string,string>)[name],url:'',error:'',time:''})))
+const makeFeeds=()=>['head','left','right'].filter(name=>!props.cameras||props.cameras.includes(name)).map(name=>({name,label:({head:'头部相机',left:'左相机',right:'右相机'} as Record<string,string>)[name],url:'',error:'',time:''}))
+const feeds=ref(makeFeeds())
 let observer:IntersectionObserver|undefined,epoch=0,mounted=false
 const requests=new Set<AbortController>(),timers=new Set<ReturnType<typeof setTimeout>>()
 function stop(){epoch++;requests.forEach(c=>c.abort());requests.clear();timers.forEach(clearTimeout);timers.clear()}
@@ -33,16 +34,17 @@ function restart(){
  }
 }
 watch(()=>props.target,()=>{stop();clearFrames();restart()})
+watch(()=>props.cameras,()=>{stop();clearFrames();feeds.value=makeFeeds();restart()},{deep:true})
 watch(enabled,restart)
 onMounted(()=>{mounted=true;observer=new IntersectionObserver(entries=>{visible.value=entries[0]?.isIntersecting??false;restart()});if(root.value)observer.observe(root.value);document.addEventListener('visibilitychange',restart)})
 onUnmounted(()=>{mounted=false;stop();clearFrames();observer?.disconnect();document.removeEventListener('visibilitychange',restart)})
 </script>
 <template>
- <aside ref="root" class="camera-preview" aria-label="三路相机实时预览">
+ <aside ref="root" class="camera-preview" aria-label="录制相机实时预览">
   <div class="preview-heading"><strong>相机实时预览</strong><button type="button" class="secondary" @click="enabled=!enabled">{{enabled?'暂停预览':'恢复预览'}}</button></div>
-  <p class="preview-note">检查取景范围 · 仅预览，不改变录制相机选择</p>
+  <p class="preview-note">仅预览已选录制相机 · 检查完整抓取与放置范围</p>
   <div class="camera-grid">
-   <figure v-for="f in feeds" :key="f.name" :class="{wide:f.name==='head'}">
+   <figure v-for="f in feeds" :key="f.name" :class="{wide:f.name==='head'||feeds.length===1}">
     <div class="frame"><img v-if="f.url" :src="f.url" :alt="f.label+'实时画面'"><span v-else class="placeholder">{{!target?'请选择整机':!enabled?'预览已暂停':f.error||'正在连接相机…'}}</span><span v-if="f.url&&f.error" class="frame-error">{{f.error}} · 显示最后画面</span></div>
     <figcaption><span>{{f.label}}</span><span :class="{live:f.url&&!f.error&&enabled&&visible}">{{!enabled||!visible?'已暂停':f.error?'连接异常':f.time?'实时 · '+f.time:'等待画面'}}</span></figcaption>
    </figure>

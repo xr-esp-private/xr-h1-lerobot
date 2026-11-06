@@ -29,11 +29,28 @@ def export(p,job):
     atomic_json(request,{'folders':[str(f) for f in roots],'output':str(output/'lerobot'),'downsample':ds_spec})
     if worker(p,job,[str(p.root/'.venv-lerobot/bin/python'),str(p.root/'tools/export_demonstrations.py'),str(request)]):
         info=json.loads((output/'lerobot/meta/info.json').read_text())
+        # 2026-11-03 用户要求:作业环境随训练集透传——取源片段一致的环境
+        # (同一起点绑定采集,不一致时拒绝,避免混合环境被误当同一分布)。
+        environments=[]
+        for f in roots:
+            em=json.loads((f/'manifest.json').read_text()).get('environment')
+            if isinstance(em,dict) and any(k in em for k in ('lift_position_m','head','position_rad')):
+                environments.append({k:em[k] for k in ('id','saved_at','lift_position_m','head','position_rad','gripper_opening','return_trajectory','robot_return_trajectory') if em.get(k) is not None})
+        environment=environments[0] if environments else None
+        if meta.get('active_side','both')!='both':
+            from .capture_scope import apply_scope
+            apply_scope({'active_side':meta['active_side'],'work_pose':environment},[0.]*14)
+            if len({e.get('id') for e in environments})>1:raise ValueError('单臂片段作业姿态版本不同，请分开导出')
+        if len(environments)>1:
+            lifts={round(e.get('lift_position_m',0),3) for e in environments}
+            heads={json.dumps(e.get('head'),sort_keys=True) for e in environments}
+            if len(lifts)>1 or len(heads)>1:
+                raise ValueError('所选片段的采集环境不一致（升降/头部不同），请分开导出与训练')
         seal(output,job['id'],{'kind':'dataset','device_id':p.device_id,'source_kind':'h1-demonstration-bundle',
             'source_episode_ids':job['spec']['dataset_ids'],'exported_windows':[{'episode_id':m['episode_id'],'window':wi+1,'samples':len(rows),'first_timestamp_s':rows[0]['timestamp_s'],'last_timestamp_s':rows[-1]['timestamp_s']} for m,runs_ in values for wi,rows in enumerate(runs_)],
             'source_manifest_hashes':[digest(f/'manifest.json') for f in roots],
             'leader_profile_version':meta['leader_profile_version'],'mapping_version':meta['mapping_version'],
-            'downsample':ds_spec,
+            'downsample':ds_spec,'environment':environment,'active_side':meta.get('active_side','both'),
             'robot_model':'xr-aih1','action_contract':meta['action_contract'],'calibration_version':meta['calibration_version'],'policy_features':meta.get('policy_features'),
             'provenance':'real H1 leader accepted actions; cache receipt timing validated','task':meta['task'],
             'fps':meta['fps'],'samples':info['total_frames'],'episodes':info['total_episodes'],'synthetic':False})

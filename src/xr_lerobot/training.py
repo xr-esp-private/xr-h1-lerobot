@@ -100,7 +100,7 @@ def advice(p, did):
         reasons.append("未检测到独立 GPU，按批大小 1 保守训练")
     steps=max(10000,min(50000,round(frames*2/b/5000)*5000))
     tail=f"，按 1~3 步/秒估算约 {steps/3/3600:.1f}~{steps/3600:.1f} 小时" if vram else ""
-    reasons.append(f"{steps} 步 ≈ {frames*2/b/steps:.1f} 个 epoch：先训完看 loss 收敛，效果不足再续训{tail}")
+    reasons.append(f"{steps} 步 ≈ {steps*b/frames:.1f} 遍全部样本（实际按训练子集计）；需对照关节/夹爪误差和保持当前位置基线{tail}")
     return {"available": True, "frames": frames, "episodes": eps, "cameras": cams, "batch_size": b, "steps": steps, "reasons": reasons}
 
 
@@ -116,6 +116,31 @@ def create_sample(p, job):
         p.update_job(job["id"], state="SUCCEEDED", progress=100, dataset_id=job["id"])
 
 
+def continuation_source(p, spec, dataset_manifest, verify=False):
+    """ACT weight continuation on the identical sealed dataset; never edits the source."""
+    mid = spec.get("resume_model_id")
+    if mid is None:
+        return None
+    folder = p.var / "models" / safe_id(mid)
+    source = json.loads((folder / "manifest.json").read_text())
+    if spec["preset"] not in ("act", "act-smoke") or source.get("policy") != spec["preset"]:
+        raise ValueError("续训需要相同 ACT 预设的模型")
+    if source.get("dataset_id") != spec["dataset_id"]:
+        raise ValueError("续训需要使用原模型的同一数据集")
+    dataset = p.var / "datasets" / safe_id(spec["dataset_id"])
+    if source.get("dataset_manifest_sha256") != digest(dataset / "manifest.json"):
+        raise ValueError("续训源数据版本已变化")
+    if source.get("active_side", "both") != dataset_manifest.get("active_side", "both"):
+        raise ValueError("续训活动机械臂不一致")
+    safe_file(folder, "checkpoint/policy/config.json")
+    safe_file(folder, "checkpoint/policy/model.safetensors")
+    if verify:
+        for file in source["files"]:
+            if digest(safe_file(folder, file["path"])) != file["sha256"]:
+                raise ValueError("续训模型哈希校验失败")
+    return folder, source
+
+
 def train(p, job):
     p.free_check(1024**3)
     spec = job["spec"]
@@ -129,6 +154,13 @@ def train(p, job):
             raise ValueError("训练前数据哈希校验失败")
     output = p.var / "jobs" / job["id"] / "checkpoints"
     argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools/ml_worker.py"), "train", str(dataset / "lerobot"), str(output), spec["preset"], str(spec["steps"]), str(spec["batch_size"])]
+    source = continuation_source(p, spec, manifest, verify=True)
+    source_steps = 0
+    if source:
+        source_folder, source_manifest = source
+        previous = source_manifest["training"]
+        source_steps = previous.get("total_steps", previous["steps"])
+        argv += [str(source_folder / "checkpoint/policy"), str(source_steps)]
     if not worker(p, job, argv):
         return
     if spec["preset"] == "smolvla":
@@ -153,12 +185,17 @@ def train(p, job):
     runtime_environment=json.loads((p.var/"ml-status.json").read_text()) if (p.var/"ml-status.json").exists() else {}
     runtime_environment.update(device=actual_device,torch=reload_info.get("torch"),requirements_lock=lock.name)
     if actual_device=="cpu":runtime_environment["gpu"]=None
-    seal(model, job["id"], {"kind": "model", "device_id": p.device_id, "dataset_id": spec["dataset_id"], "dataset_manifest_sha256": digest(dataset / "manifest.json"),
-        "robot_model": manifest.get("robot_model", "unverified"), "calibration_version": manifest.get("calibration_version", "unverified"),
-        "policy": spec["preset"], "training": {**spec,"device":actual_device}, "action_contract": manifest.get("action_contract"), "execution_authorized": False, "architecture": "pytorch-portable", "provenance": manifest.get("provenance"), "installation": "STAGED",
+    # Same-dataset continuation must retain verified deployment metadata, e.g.
+    # converted return paths and recorded task-entry alignment.
+    deployment_environment=source[1].get('environment',manifest.get('environment')) if source else manifest.get('environment')
+    seal(model, job["id"], {"kind": "model", "device_id": p.device_id, "dataset_id": spec["dataset_id"], "dataset_task": manifest.get("task"), "environment": deployment_environment, "dataset_manifest_sha256": digest(dataset / "manifest.json"),
+        "robot_model": manifest.get("robot_model", "unverified"), "calibration_version": manifest.get("calibration_version", "unverified"),"active_side":manifest.get("active_side","both"),
+        "policy": spec["preset"], "policy_fps":info['fps'], "training": {**spec,"device":actual_device,"total_steps":source_steps+spec["steps"]}, "action_contract": manifest.get("action_contract"), "execution_authorized": False, "architecture": "pytorch-portable", "provenance": manifest.get("provenance"), "installation": "STAGED",
         "observation_schema": {k: v for k, v in info["features"].items() if k.startswith("observation.")}, "action_schema": info["features"]["action"],
-        "lerobot_revision": "5e0d14b4244264187964f39540823d46d4014f72", "environment": runtime_environment})
-    p.update_job(job["id"], state="SUCCEEDED", progress=100, model_id=job["id"])
+        "lerobot_revision": "5e0d14b4244264187964f39540823d46d4014f72", "runtime_environment": runtime_environment})
+    evaluation_path=output/'evaluation.json'
+    result={'execution':False,'diagnostics':json.loads(evaluation_path.read_text())} if evaluation_path.exists() else None
+    p.update_job(job["id"], state="SUCCEEDED", progress=100, model_id=job["id"],result=result)
 
 
 def infer(p, job):
@@ -166,14 +203,15 @@ def infer(p, job):
     spec = job["spec"]
     model = p.var / "models" / safe_id(spec["model_id"])
     manifest = json.loads((model / "manifest.json").read_text())
-    if manifest.get("policy") != "smolvla":
-        raise ValueError("该推理入口需要 SmolVLA 模型")
+    if manifest.get("policy") not in ('act','act-smoke','smolvla'):
+        raise ValueError("该推理入口需要 ACT 或 SmolVLA 模型")
     for file in manifest["files"]:
         if digest(safe_file(model, file["path"])) != file["sha256"]:
             raise ValueError("推理模型哈希校验失败")
     dataset = p.var / "datasets" / safe_id(manifest["dataset_id"]) / "lerobot"
     output = p.var / "jobs" / job["id"] / "inference.json"
-    argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools/smolvla_worker.py"), "infer",
+    script='smolvla_worker.py' if manifest['policy']=='smolvla' else 'ml_worker.py'
+    argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / 'tools' / script), "infer",
         str(model / "checkpoint/policy"), str(dataset), str(output), spec["task"]]
     if worker(p, job, argv):
         result = json.loads(output.read_text())

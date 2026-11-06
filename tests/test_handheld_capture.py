@@ -153,38 +153,77 @@ def test_unpower_requires_ended_session_and_releases_sequentially(tmp_path):
 
 def test_robot_park_requires_ended_session_and_proxies(tmp_path):
     # 2026-10-29 拆分:整机回位独立动作;有轨迹走robot-return-safe(映射途经点,
-    # 终点=安全位端),无轨迹回退直线回零。会话未结束拒绝。
+    # 终点=安全位端),无轨迹拒绝回位。会话未结束拒绝。
     from xr_lerobot.action_adapter import JOINT_NAMES
     p=platform(tmp_path,'trainer');calls=[]
     class Target:
-        def driver_state(self):return {'valid':True,'position_rad':[.2,0,0,0,0,0,0]+[-.2,0,0,0,0,0,0]}
+        def driver_state(self):return {'valid':True,'position_rad':[.2,0,0,0,0,0,0]+[-.2,0,0,0,0,0,0],
+            'contract':{'id':'robot-contract'},'joint_limits':[{'minimum_rad':-2.,'maximum_rad':2.}]*14}
         def call(self,path,body=None,**k):calls.append((path,body));return {'accepted':True,'request_id':body.get('request_id')}
     p.leader=SimpleNamespace(capture_hold=SimpleNamespace(active=False,public=lambda:{'state':'RELEASED'}),
         home=SimpleNamespace(active=False,public=lambda:{'state':'IDLE'}),lock=threading.RLock(),
-        following=False,recording=None,
-        calibration=SimpleNamespace(active={'joints':{f'{s}_joint_{i}':{'motor_reference_rad':0.,'direction':1,'joint_reference_rad':0,'joint_rad_per_motor_rad':1} for s in ('left','right') for i in range(1,8)}}),
+        following=False,recording=None,arms={'left':{'device_id':'l'},'right':{'device_id':'r'}},
+        calibration=SimpleNamespace(active={'id':'cal','joints':{f'{s}_joint_{i}':{'motor_reference_rad':0.,'direction':1,'joint_reference_rad':0,'joint_rad_per_motor_rad':1} for s in ('left','right') for i in range(1,8)}}),
         mapping={'id':'m','joints':[{'source':n,'target':n,'ratio':1,'offset_rad':0} for n in JOINT_NAMES]})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{'available':True},interrupt=lambda:None),target_factory=lambda *a:Target())
     c.enabled=True;c.config={'target_device_id':'robot','single_side':True}
     with pytest.raises(ValueError,match='结束会话'):c.robot_park({})
     c.enabled=False
-    # 无轨迹:回退直线回零
+    # 无轨迹:绝不回退到直线归零。
     c.start_pose={'id':'p1'}
-    r=c.robot_park({})
-    assert calls[-1][0]=='robot-park' and r['mode']=='direct_zero'
+    with pytest.raises(ValueError,match='禁止直线回零'):c.robot_park({})
+    assert calls==[]
     # 有轨迹:沿映射途经点回安全位——终点=轨迹安全位端(录制起点=首点)
     c.start_pose={'id':'p2','return_trajectory':{'left':[[0.,0,0,0,0,0],[.2,0,0,0,0,0]],'right':[[0.,0,0,0,0,0],[-.2,0,0,0,0,0]]}}
+    c.start_pose.update(leader_profile_version='cal',mapping_version='m',target_device_id='robot',device_ids={'left':'l','right':'r'},
+                        position_rad=[.2,0,0,0,0,0,0]+[-.2,0,0,0,0,0,0],action_contract={'id':'robot-contract'})
     r=c.robot_park({})
     assert calls[-1][0]=='robot-return-safe' and r['mode']=='trajectory'
     body=calls[-1][1]
     for side in ('left','right'):
         wp=body['sides'][side]
-        assert len(wp['positions'])==3 and len(wp['times'])==3 and wp['times'][0]==0
+        assert len(wp['positions'])>=3 and len(wp['times'])==len(wp['positions']) and wp['times'][0]==0
         assert all(len(row)==7 for row in wp['positions'])
         assert wp['times']==sorted(wp['times'])
     # 终点=HOME端(首帧):left J1=0,right J1=0
     assert body['sides']['left']['positions'][-1][0]==pytest.approx(0.)
     assert body['sides']['right']['positions'][-1][0]==pytest.approx(0.)
+    c.start_pose['mapping_version']='changed'
+    count=len(calls)
+    with pytest.raises(ValueError,match='标定或映射'):c.robot_park({})
+    assert len(calls)==count
+    c.start_pose['mapping_version']='m';c.target=None
+    def enabling_target(*args):
+        c.enabled=True
+        return Target()
+    c.target_factory=enabling_target
+    with pytest.raises(ValueError,match='结束会话'):c.robot_park({})
+    assert len(calls)==count and c.park_id is None
+
+
+def test_end_session_cancels_standalone_robot_home_while_request_is_running(tmp_path,monkeypatch):
+    p=platform(tmp_path,'trainer');entered=threading.Event();stopped=threading.Event();errors=[]
+    p.leader=SimpleNamespace(capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'}),home=SimpleNamespace(active=False))
+    class Target:
+        def driver_state(self):return {'valid':True,'position_rad':[.2]*14}
+        def call(self,path,body=None,**kwargs):
+            if path=='robot-return-safe':
+                assert c.park_id==body['request_id'];entered.set()
+                assert stopped.wait(2)
+                raise ValueError('轨迹已取消')
+            assert path=='robot-park-stop';stopped.set();return {'stopped':True}
+    voice=SimpleNamespace(say=lambda *a,**k:None,status=lambda:{},interrupt=lambda:None)
+    c=HandheldCapture(p,voice=voice,target_factory=lambda *a:Target());c.config={'target_device_id':'robot'}
+    c.start_pose={'return_trajectory':{s:[[0.]*6,[.2]*6] for s in ('left','right')}}
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a:None)
+    monkeypatch.setattr(c,'_mapped_trajectory_sides',lambda *a:{s:{'positions':[[.2]*7,[0.]*7],'times':[0.,2.]} for s in ('left','right')})
+    def run():
+        try:c.robot_park({})
+        except ValueError as exc:errors.append(str(exc))
+    thread=threading.Thread(target=run);thread.start();assert entered.wait(2)
+    c.end_session();thread.join(2);c.cleanup_thread.join(2)
+    assert not thread.is_alive() and stopped.is_set() and c.park_id is None
+    assert errors==['轨迹已取消']
 
 
 def test_json_routes_accept_body_and_restart_is_disarmed(tmp_path,monkeypatch):
@@ -286,14 +325,16 @@ def test_snapshot_advances_cached_gripper_age(tmp_path):
     assert state['gripper_feedback_age_s']==pytest.approx([.06,.06]);e.close()
 
 
-def test_slow_camera_advances_gripper_age_before_policy(tmp_path,monkeypatch):
+def test_slow_camera_samples_current_gripper_after_image_processing(tmp_path,monkeypatch):
     from fastapi.testclient import TestClient
     from xr_lerobot.app import create_app
     import xr_lerobot.follow_execution_api as module
     clock=[10.];p=platform(tmp_path,console_url='http://127.0.0.1:8088');client=TestClient(create_app(p,False),base_url='http://testserver:8092')
     class Driver:
         def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14,'gripper_opening':[.2,.8],'gripper_valid':[True,True],'gripper_feedback_age_s':[.19,.19]}
+        def snapshot(self):
+            assert clock[0]==pytest.approx(10.05)  # Images are fetched before state.
+            return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14,'gripper_opening':[.2,.8],'gripper_valid':[True,True],'gripper_feedback_age_s':[.19,.19]}
         def close(self):pass
     class HTTP:
         def __init__(self,*a,**kw):pass
@@ -305,14 +346,21 @@ def test_slow_camera_advances_gripper_age_before_policy(tmp_path,monkeypatch):
     monkeypatch.setattr(module,'SystemDriver',Driver)
     monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:clock[0]))
     monkeypatch.setattr(module.httpx,'Client',HTTP)
+    # 2026-11-03 重构:硬件观测移至follow_driver.hardware_observation,SystemDriver/time补丁需作用于该模块;
+    # httpx为函数内延迟导入的全局同一模块,上面module.httpx的补丁已覆盖。
+    from xr_lerobot import follow_driver
+    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
+    monkeypatch.setattr(follow_driver,'time',SimpleNamespace(monotonic=lambda:clock[0]))
     result=client.get('/api/v1/follow-observation?cameras=left')
     assert result.status_code==200
-    assert result.json()['gripper_feedback_age_s']==pytest.approx([.24,.24])
-    with pytest.raises(ValueError):feedback(result.json())
+    assert result.json()['gripper_feedback_age_s']==pytest.approx([.19,.19])
+    assert feedback(result.json())==[.2,.8]
+    assert result.json()['image_age_s']['left']==pytest.approx(.05)
 
 
 @pytest.mark.parametrize('failure',['cancel_after_left','right_rejected'])
-def test_park_partial_start_always_halts_both(tmp_path,monkeypatch,failure):
+@pytest.mark.parametrize('operation',['move_zero','move_trajectory'])
+def test_park_partial_start_always_halts_both(tmp_path,monkeypatch,failure,operation):
     import hashlib,importlib.util,json
     from pathlib import Path
     from xr_lerobot.action_adapter import JOINT_NAMES
@@ -325,17 +373,19 @@ def test_park_partial_start_always_halts_both(tmp_path,monkeypatch,failure):
     original=Path.read_bytes
     monkeypatch.setattr(Path,'read_bytes',lambda path:profile if str(path)=='/etc/xr-arm/arm-calibration.json' else original(path))
     cancel=tmp_path/'park.cancel';calls=[]
+    rid='park-test' if operation=='move_zero' else 'ret-test'
     class Backend:
         def call(self,method,signature=None,values=()):
             calls.append((method,values))
             if method=='GetState':return (json.dumps(state),)
-            if method=='MoveJoints':
+            if method in ('MoveJoints','ExecuteTrajectory'):
                 if values[1]=='left' and failure=='cancel_after_left':cancel.touch()
                 if values[1]=='right':return (False,'rejected','')
             return (True,'ok','')
-    with pytest.raises(ValueError):bridge.stream_operation(Backend(),{'operation':'move_zero','id':'park-test','cancel_file':str(cancel)})
-    assert {'park-test-left','park-test-right'}<=set(v[0] for m,v in calls if m=='Halt')
-    if failure=='cancel_after_left':assert not any(m=='MoveJoints' and v[1]=='right' for m,v in calls)
+    sides={side:{'positions':[[0.]*7,[.1]*7],'times':[0.,1.]} for side in ('left','right')}
+    with pytest.raises(ValueError):bridge.stream_operation(Backend(),{'operation':operation,'id':rid,'cancel_file':str(cancel),'sides':sides})
+    assert {rid+'-left',rid+'-right'}<=set(v[0] for m,v in calls if m=='Halt')
+    if failure=='cancel_after_left':assert not any(m in ('MoveJoints','ExecuteTrajectory') and v[1]=='right' for m,v in calls)
 
 
 def test_prepare_accepts_passive_roller_but_keeps_motor_guard():
@@ -370,6 +420,9 @@ def test_saved_pose_prepare_hold_record_and_return_same_session(tmp_path,monkeyp
             if path.startswith('jobs/'):return {'state':'SUCCEEDED','recording_ready':True}
             if path.startswith('datasets/'):return {'category':'trainable'}
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda name,current:events.append('voice:'+name),status=lambda:{}),target_factory=Target)
+    # This orchestration fixture does not model encoders; encoder validation is covered separately.
+    c._refresh_parked=lambda:None
+    c._work_pose_reached=lambda:True
     c.round_pose={'id':'pose','leader_profile_version':'profile','mapping_version':'map','target_device_id':'robot','device_ids':{'left':'left','right':'right'},'position_rad':[.2]*14,'action_contract':{'id':'robot'}}
     c.enabled=True;c.token='token';c.state='PREPARING';c.config={'task':'apples','target_device_id':'robot','cameras':['left']}
     def follow(*a):
@@ -382,7 +435,7 @@ def test_saved_pose_prepare_hold_record_and_return_same_session(tmp_path,monkeyp
     assert c.state=='HOLDING' and hold['state']=='HELD' and c.channel()['holding']
     assert c.last_segment is None and count[0]==0
     assert 'home' not in events and 'release' not in events
-    assert events.index('follow')<events.index('voice:returning')<events.index('return-local')<events.index('voice:at_start')
+    assert events.index('follow')<events.index('voice:going_safe')<events.index('return-local')<events.index('voice:at_start')
     assert c.command('start')['state']=='STARTING'
     c.record_start('token')
     assert c.state=='RECORDING' and events.count('release')==1 and count[0]==1
@@ -592,6 +645,8 @@ def test_single_side_configure_validation_and_toggle(tmp_path,monkeypatch):
             'joints':[{'name':n,'raw_rad':.3,'raw_valid':True,'status':0,'feedback_age_s':.01,'velocity_rad_s':0.} for n in JOINT_NAMES]})
     c.leader=p.leader  # 替换夹具后同步引用
     c.enabled=True;c.token='token';c.state='ADJUSTING';c._channel={'holding':False,'generation':1,'position_rad':[0.]*14}
+    # Simulate the peer generation handshake without opening a real execution session.
+    c.control=lambda action,token=None:c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
     c.toggle_side('left')
     assert sides['left'] is False and c.channel()['sides_held']['left'] is False
     c.toggle_side('left')
@@ -652,6 +707,9 @@ def test_return_timeout_keeps_round_alive(tmp_path,monkeypatch):
         def public(self):return {'state':state['capture'],'error':None,'sides':{}}
     p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock())
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda name,current=None:events.append('voice:'+name),status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    # This orchestration fixture does not model encoders; encoder validation is covered separately.
+    c._refresh_parked=lambda:None
+    c._work_pose_reached=lambda:True
     c.enabled=True;c.token='token';c.round_pose={'id':'pid','leader_profile_version':'p','mapping_version':'m','target_device_id':'robot','device_ids':{'left':'l','right':'r'},'position_rad':[.1]*14,'action_contract':{'id':'r'}}
     c.config={'target_device_id':'robot'}
     class Target:
@@ -665,7 +723,7 @@ def test_return_timeout_keeps_round_alive(tmp_path,monkeypatch):
     assert 'cancel' in events and 'return-local' in events       # 取消返回并就地保持
     assert c.state=='HOLDING' and c.enabled                      # 本轮未中断
     assert '返回起点未完成' in (c.error or '') and '本轮不中断' in c.error
-    assert 'voice:returning' in events and 'voice:at_start' not in events
+    assert 'voice:going_safe' in events and 'voice:at_start' not in events
 
 
 def test_zombie_enabled_motors_released_before_round(tmp_path,monkeypatch):
@@ -700,7 +758,7 @@ def _gesture_env(p,events):
         def owns(self,side):return sides[side]
         def release_side(self,side):sides[side]=False;events.append('free:'+side)
         def hold_side(self,side):sides[side]=True;events.append('lock:'+side)
-        def public(self):return {'state':'HELD' if all(sides.values()) else 'TRANSITION','error':None,'sides':{}}
+        def public(self):return {'state':'HELD' if all(sides.values()) else 'TRANSITION','error':None,'sides':{side:('HELD' if value else 'RELEASED') for side,value in sides.items()}}
     p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),
         mapping={'id':'m','joints':[{'source':n,'target':n} for n in JOINT_NAMES]},
         arms={s:{'connected':True} for s in ('left','right')},samples=joints,handheld={'left':left,'right':right},
@@ -715,6 +773,8 @@ def test_toggle_is_independent_per_side(tmp_path):
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{'available':True},interrupt=lambda:None),target_factory=lambda *a:None)
     c.enabled=True;c.token='token';c.state='ADJUSTING'
     c._channel={'holding':False,'generation':1,'position_rad':[0.]*14}
+    # Simulate the peer generation handshake without opening a real execution session.
+    c.control=lambda action,token=None:c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
     c.toggle_side('left')
     assert sides['left'] is False and sides['right'] is True
     sides['right']=False
@@ -729,6 +789,8 @@ def test_toggle_allowed_while_adjusting(tmp_path):
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{'available':True},interrupt=lambda:None),target_factory=lambda *a:None)
     c.enabled=True;c.token='token';c.state='ADJUSTING'
     c._channel={'holding':False,'generation':1,'position_rad':[0.]*14}
+    # Simulate the peer generation handshake without opening a real execution session.
+    c.control=lambda action,token=None:c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
     c.toggle_side('left')
     assert sides['left'] is False and sides['right'] is True
     c.toggle_side('left')
@@ -963,6 +1025,9 @@ def test_forward_to_safe_and_command_gate(tmp_path,monkeypatch):
     p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),
         samples={f'{s}_joint_{i}':{'raw_rad':0.} for s in ('left','right') for i in range(1,7)})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    # This orchestration fixture does not model encoders; encoder validation is covered separately.
+    c._refresh_parked=lambda:None
+    c._work_pose_reached=lambda:True
     c.enabled=True;c.token='token'
     path=[[.0]*6,[.1]*6,[.2]*6]
     c.round_pose={'id':'pid','leader_profile_version':'p','mapping_version':'m','target_device_id':'robot','device_ids':{'left':'l','right':'r'},'position_rad':[.1]*14,'action_contract':{'id':'r'},
@@ -998,6 +1063,9 @@ def test_replay_return_flow(tmp_path,monkeypatch):
     p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),
         samples={f'{s}_joint_{i}':{'raw_rad':.11} for s in ('left','right') for i in range(1,7)})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:events.append('voice:'+str(a)) if False else None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    # This orchestration fixture does not model encoders; encoder validation is covered separately.
+    c._refresh_parked=lambda:None
+    c._work_pose_reached=lambda:True
     c.enabled=True;c.token='token';c.round_pose={'id':'pid','leader_profile_version':'p','mapping_version':'m','target_device_id':'robot','device_ids':{'left':'l','right':'r'},'position_rad':[.1]*14,'action_contract':{'id':'r'},
         'return_trajectory':{'left':[[.0]*6,[.1]*6],'right':[],'mirrored':False,'duration_s':1.}}
     c.config={'target_device_id':'robot','single_side':True}
@@ -1012,6 +1080,124 @@ def test_replay_return_flow(tmp_path,monkeypatch):
     assert c.state=='HOLDING' and c._replay is False
     assert ('waypoints',['left']) in events          # 仅左侧有轨迹则只回放左侧
     assert calls==['resume','hold']                  # 解除整体保持→跟随回放→到位后保持
+
+
+def test_start_before_work_pose_ready_is_soft_rejected(tmp_path,monkeypatch):
+    # 2026-11-04 现场修复:未回作业姿态时按开始键(物理键绕过前端置灰)只软拒绝
+    # ——置错误提示+语音、保持HOLDING,不得走通用异常分支fault()把整轮杀死
+    # (与"轨迹返回未完成…本轮不中断"的承诺一致)。
+    p=platform(tmp_path,'trainer');events=[]
+    p.leader=SimpleNamespace(lock=threading.RLock(),samples={})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    started=[]
+    monkeypatch.setattr(c,'_say_async',lambda name:events.append('voice:'+name))
+    monkeypatch.setattr(c,'call',lambda *a,**k:started.append(a))
+    c.enabled=True;c.token='token';c.state='HOLDING';c.work_pose_ready=False
+    c.round_pose={'id':'pid','position_rad':[.1]*14,'raw_motor_rad':{'left':[0.]*6,'right':[0.]*6}}
+    c.record_start('token')
+    assert c.state=='HOLDING' and c.enabled is True          # 轮次存活
+    assert '尚未回到固定作业姿态' in (c.error or '') and '本轮不中断' in c.error
+    assert started==[] and events==['voice:failed']           # 未真正开录，语音提示
+    c.work_pose_ready=True;c.error=None                       # 回位后重按即可正常进入开录路径
+    with pytest.raises(Exception):c.record_start('token')     # 后续缺target等因走到真实开录而失败，而非被拦截
+    assert '尚未回到固定作业姿态' not in (c.error or '')
+
+
+def test_work_pose_gap_reports_side_and_robot_deltas(tmp_path):
+    # 2026-11-04 现场排障:到位核验超时须带逐侧最大偏差关节与整机实际偏差，
+    # 旧镜像轨迹姿态(右臂差1.7rad)不再只能靠猜是哪侧哪个关节。
+    p=platform(tmp_path,'trainer');now=time.monotonic()
+    samples={f'left_joint_{i}':{'raw_rad':.01,'received_monotonic':now} for i in range(1,7)}
+    for i in range(1,7):samples[f'right_joint_{i}']={'raw_rad':.9 if i!=4 else 1.2,'received_monotonic':now}
+    samples['left_joint_2']['received_monotonic']=now-5.      # 左侧反馈过期也要点名
+    p.leader=SimpleNamespace(lock=threading.RLock(),samples=samples)
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    c.round_pose={'id':'pid','position_rad':[0.]*14,'raw_motor_rad':{'left':[0.]*6,'right':[0.]*6}}
+    c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':[0.]*7+[.4]*7})
+    gap=c._work_pose_gap()
+    assert '示教left最大偏差0.01rad(J1，反馈过期)' in gap
+    assert '示教right最大偏差1.20rad(J4)' in gap
+    assert '整机最大偏差0.40rad' in gap
+
+
+def test_replay_timeout_error_carries_work_pose_gap(tmp_path,monkeypatch):
+    p=platform(tmp_path,'trainer');events=[]
+    class Hold:
+        error=None
+        def return_to_waypoints(self,paths,period=None,periods=None):events.append('waypoints')
+        def cancel_return(self,clear_error=False):events.append('cancel')
+        def public(self):return {'state':'HELD','error':None,'sides':{}}
+    p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),
+        samples={f'{s}_joint_{i}':{'raw_rad':.0,'received_monotonic':time.monotonic()} for s in ('left','right') for i in range(1,7)})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    c._refresh_parked=lambda:None
+    c.enabled=True;c.token='token'
+    c.round_pose={'id':'pid','position_rad':[0.]*14,'raw_motor_rad':{'left':[0.]*6,'right':[0.]*6},
+        'return_trajectory':{'left':[[.0]*6,[.1]*6],'right':[],'mirrored':False,'duration_s':1.}}
+    c.config={'target_device_id':'robot','single_side':True}
+    c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':[0.]*14})
+    monkeypatch.setattr(c,'control',lambda action,token=None:None)
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**k:None)
+    def wait(predicate,token,timeout=8,message=None):
+        if message and '尚未回到作业姿态' in str(message):raise ValueError(message)  # 模拟到位核验30s超时
+        return True
+    monkeypatch.setattr(c,'wait',wait)
+    c.replay_return('token',{'left':[[.0]*6,[.1]*6]},forward=True)
+    assert '轨迹返回未完成' in c.error and '示教left最大偏差' in c.error and '示教right最大偏差' in c.error
+    assert c.state=='HOLDING' and c.enabled is True            # 超时不杀轮次
+    assert c.work_pose_ready is False
+
+
+def test_legacy_pose_reused_across_scope_modes(tmp_path):
+    # 2026-11-04 用户定稿:同一作业姿态应可跨模式复用——旧"仅录一侧自动镜像"
+    # 姿态的镜像车道(末帧与保存raw差1.7rad)按保存值修复为恒定车道并落库,
+    # 否则到位核验永远无法通过;单臂模式的非活动臂真实轨迹仅本轮收敛为
+    # 恒定车道、不落库——切回该侧模式时原示教轨迹仍可用。
+    p=platform(tmp_path,'trainer')
+    p.leader=SimpleNamespace(lock=threading.RLock(),samples={})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{'available':True},interrupt=lambda:None),target_factory=lambda *a:None)
+    raw_left=[-.41,.57,.30,-1.70,-.81,-1.34];raw_right=[-.15,0.,0.,.06,-.13,0.]
+    mirror_end=[.30,-.57,-.36,1.75,.59,1.24]
+    real_left=[[v*.1*i for v in raw_left] for i in range(1,6)]+[raw_left]
+    mirrored_right=[[v*.1*i for v in mirror_end] for i in range(1,6)]+[mirror_end]
+    pose={'id':'pid','position_rad':[0.]*14,'raw_motor_rad':{'left':raw_left,'right':raw_right},
+        'return_trajectory':{'left':real_left,'right':mirrored_right,'mirrored':True,'duration_s':5.}}
+    p.db.put('leader','capture-start-pose',pose);c.start_pose=copy.deepcopy(pose)
+    c.config={'target_device_id':'robot','active_side':'left','single_side':True}
+    rt=c._sanitize_pose_trajectory(copy.deepcopy(pose))['return_trajectory']
+    assert rt['right']==[raw_right]*6 and rt['mirrored'] is False       # 镜像车道→恒定
+    assert rt['left']==real_left                                         # 活动臂真实轨迹保留
+    stored=p.db.get('leader','capture-start-pose')['return_trajectory']
+    assert stored['right']==[raw_right]*6 and stored['left']==real_left  # 修复落库
+    c.config={'target_device_id':'robot','active_side':'right','single_side':True}
+    rt=c._sanitize_pose_trajectory(copy.deepcopy(pose))['return_trajectory']
+    assert rt['left']==[raw_left]*6                                      # 非活动臂本轮视角恒定
+    assert p.db.get('leader','capture-start-pose')['return_trajectory']['left']==real_left  # 库里原轨迹未动
+    c.config={'target_device_id':'robot','active_side':'both'}
+    rt=c._sanitize_pose_trajectory(copy.deepcopy(pose))['return_trajectory']
+    assert rt['left']==real_left and rt['right']==[raw_right]*6          # 双臂模式同样修复矛盾车道
+    fresh={**copy.deepcopy(pose),'return_trajectory':{'left':real_left,'right':[raw_right]*6,'mirrored':False,'duration_s':5.}}
+    c.config={'target_device_id':'robot','active_side':'left','single_side':True}
+    assert c._sanitize_pose_trajectory(copy.deepcopy(fresh))==fresh      # 新口径幂等不改写
+
+
+def test_scope_spec_persists_filled_gripper_for_legacy_pose(tmp_path):
+    # 2026-11-04 旧姿态复用:旧姿态无夹爪初态,scope_spec首次按整机当前夹爪
+    # 反馈补齐并随姿态落库——之后control()/work_environment自带夹爪,整机端
+    # scope校验不再拒绝(整机拒绝: 需要左右夹爪开度),反馈过期也不再依赖。
+    p=platform(tmp_path,'trainer')
+    p.leader=SimpleNamespace(lock=threading.RLock(),samples={})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{'available':True},interrupt=lambda:None),target_factory=lambda *a:None)
+    c.config={'target_device_id':'robot','active_side':'left','single_side':True}
+    c.round_pose={'id':'pid','position_rad':[.1]*14,'raw_motor_rad':{'left':[0.]*6,'right':[0.]*6}}
+    robot={'valid':True,'position_rad':[.1]*14,'gripper_valid':[True,True],
+        'gripper_feedback_age_s':[.05,.05],'gripper_opening':[.2,.8]}
+    assert c.scope_spec(robot)['work_pose']['gripper_opening']==[.2,.8]
+    assert c.round_pose['gripper_opening']==[.2,.8]                              # 随姿态落库
+    assert p.db.get('leader','capture-start-pose')['gripper_opening']==[.2,.8]
+    assert c._work_grippers==[.2,.8]
+    stale={**robot,'gripper_feedback_age_s':[9.,9.],'gripper_opening':[.9,.1]}
+    assert c.scope_spec(stale)['work_pose']['gripper_opening']==[.2,.8]          # 已持久化:过期反馈不再影响
 
 
 def test_release_slow_tolerates_droop(controller):
@@ -1077,3 +1263,20 @@ def test_loose_settle_ends_replay_without_fault(controller):
         if h.public()['state']=='HELD':break
     assert h.public()['state']=='HELD' and h.error is None
     assert h.arms['left']['target'][0]==pytest.approx(.1,abs=1e-6)
+
+
+
+def test_preparation_halt_waits_for_native_async_completion():
+    import importlib.util,json
+    from pathlib import Path
+    spec=importlib.util.spec_from_file_location('halt_bridge',Path(__file__).parents[1]/'tools/driver_bridge.py')
+    bridge=importlib.util.module_from_spec(spec);spec.loader.exec_module(bridge)
+    class Backend:
+        reads=0;halts=0
+        def call(self,method,signature=None,values=()):
+            if method=='Halt':self.halts+=1;return (True,'halt_requested')
+            self.reads+=1
+            return (json.dumps({'active_commands':{'left':{'request_id':'ret-test-left'}} if self.reads<3 else {}}),)
+    backend=Backend()
+    assert bridge.halt_preparation(backend,'ret-test','test')['stopped'] is True
+    assert backend.halts==2 and backend.reads==3

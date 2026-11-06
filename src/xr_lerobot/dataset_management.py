@@ -13,6 +13,32 @@ def manifest_hash(manifest):
     return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
 
+def _legacy_inventory(payload):
+    entries = []
+    for item in sorted(payload.rglob('*')):
+        if item == payload / 'manifest.json' or (item.is_dir() and not item.is_symlink()): continue
+        stat = item.lstat()
+        entries.append({'path':str(item.relative_to(payload)), 'size':stat.st_size,
+            'mtime_ns':stat.st_mtime_ns, 'mode':stat.st_mode})
+    return entries
+
+
+def metadata(p, did):
+    """Use the storage key for management URLs; never rewrite a legacy manifest."""
+    manifest = json.loads((folder(p, did) / 'manifest.json').read_text())
+    if not isinstance(manifest.get('files'), list):
+        inventory = _legacy_inventory(folder(p, did))
+        manifest = {**manifest, 'storage_bytes':sum(e['size'] for e in inventory), 'storage_files':len(inventory)}
+    if manifest.get('episode_id') != did:
+        return {**manifest, 'stored_episode_id': manifest.get('episode_id'), 'episode_id': did}
+    return manifest
+
+
+def list_datasets(p):
+    with p.lock:
+        return [metadata(p, f.parent.name) for f in sorted((p.var / 'datasets').glob('*/manifest.json'))]
+
+
 def folder(p, did, trash=False):
     base = p.var / ("trash" if trash else "datasets")
     if base.is_symlink() or not base.resolve().is_relative_to(p.var.resolve()):
@@ -65,9 +91,24 @@ def summary(p, did, trash=False):
         manifest = record["manifest"]
     else:
         raise FileNotFoundError(did)
-    return {"episode_id": did, "task": manifest.get("task", did), "manifest_hash": manifest_hash(manifest),
-        "bytes": sum(f["size"] for f in manifest["files"]), "files": len(manifest["files"]),
-        "blockers": blockers(p, did), "deleted_at": record.get("deleted_at"),
+    legacy = not isinstance(manifest.get('files'), list)
+    inventory = None
+    if legacy:
+        # Recovery-era manifests may omit files entirely. Bind confirmation to
+        # actual directory entries without following links or changing the data.
+        inventory = record.get('legacy_inventory') if record.get('state') == 'PURGING' else None
+        if inventory is None:
+            inventory = _legacy_inventory(payload)
+    entries = inventory if legacy else manifest['files']
+    version = manifest_hash({'manifest':manifest, 'inventory':inventory}) if legacy else manifest_hash(manifest)
+    dependencies = blockers(p, did)
+    stored_id = manifest.get('episode_id')
+    if isinstance(stored_id, str) and stored_id != did:
+        dependencies += [b for b in blockers(p, stored_id) if b not in dependencies]
+    return {"episode_id": did, "task": manifest.get("task", did), "manifest_hash": version,
+        "bytes": sum(f["size"] for f in entries), "files": len(entries),
+        **({'legacy_inventory':inventory} if legacy else {}),
+        "blockers": dependencies, "deleted_at": record.get("deleted_at"),
         "state": "PURGING" if record.get("state") == "PURGING" else "TRASHED" if trash else "ACTIVE",
         "manifest": manifest}
 

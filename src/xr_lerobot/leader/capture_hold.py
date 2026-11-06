@@ -134,6 +134,22 @@ class CaptureHold:
                     a['target']=[j['raw_rad'] for j in rows]
             if clear_error:self.error=None  # 恢复性取消：就地保持是有效状态，清掉故障显示
 
+    def discard_disconnected(self):
+        """After explicit support confirmation, retire dead USB leases only.
+
+        This cannot confirm physical motor disable; return affected sides.
+        """
+        with self.leader.lock:
+            dropped=[]
+            for side,a in list(self.arms.items()):
+                device=self.leader.arms.get(side,{})
+                if device.get('connected'):continue
+                transport=device.get('transport')
+                if transport:transport.end_home(a['token'])
+                del self.arms[side];dropped.append(side)
+            if dropped and not any(a['phase']=='FAULT' for a in self.arms.values()):self.error=None
+            return dropped
+
     def supported_release(self):
         with self.leader.lock:
             now=self.clock()

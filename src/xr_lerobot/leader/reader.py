@@ -183,6 +183,9 @@ class Leader:
                     if name in required:control_received.append(v["received_monotonic"])
                 velocity_samples=[h[2] for h in hist if h[0]>=now-.12]
                 motor_velocity=sum(velocity_samples)/len(velocity_samples) if velocity_samples else None
+                # The latest measured velocity has the same freshness contract
+                # as its position; a shorter smoothing window must not erase it.
+                if motor_velocity is None and valid:motor_velocity=v.get('velocity_rad_s')
                 logical_velocity=motor_velocity*c['direction']*c.get('joint_rad_per_motor_rad',1) if valid and c and motor_velocity is not None else None
                 if logical_velocity is not None and abs(logical_velocity)<.01:logical_velocity=0.
                 joints.append({"name":name,**v,"logical_velocity_rad_s":logical_velocity,"mapped":name not in held,"feedback_age_s":age,"feedback_fresh":feedback_fresh,"raw_valid":raw_valid,"valid":bool(valid),"position_rad":position,"calibrated":bool(c),"feedback_hz":frequency,"capture_ready":not reason,"capture_reason":reason,"direction_capture_ready":direction_ready,"feedback_gap_count":sum(d>.05 for d in diffs)})

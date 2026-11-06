@@ -59,6 +59,16 @@ class CameraFeed:
         # (2026-10-17:预热线程自锁导致首个录制会话begin永久挂起)。
         self.lock = threading.RLock()
         self.failed = False
+        self.last_observation_at = None
+
+    def expire_observation(self):
+        """Release an idle read-only subscriber without interrupting execution/recording."""
+        with self.lock:
+            at=self.last_observation_at
+            if at is None or time.monotonic()-at<10:return
+            if getattr(getattr(self.p,'follow_execution',None),'live_id',None):return
+            self.last_observation_at=None
+            self.set_subscription(False)
 
     @property
     def ready(self):

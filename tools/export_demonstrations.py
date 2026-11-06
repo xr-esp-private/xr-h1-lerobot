@@ -12,6 +12,8 @@ from xr_lerobot.artifacts import safe_file
 
 
 def export(folders,output,downsample='none'):
+    from dataset_stats import enable_safe_statistics
+    enable_safe_statistics()
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     values=bundle(folders,verify_files=False);m=values[0][0];cameras=m['cameras']
     # 2026-11-02 用户定稿:导出可选降采样(仅缩小,绝不放大)。源尺寸逐相机

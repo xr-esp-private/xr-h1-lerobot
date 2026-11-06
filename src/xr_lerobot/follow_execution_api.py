@@ -1,4 +1,4 @@
-import base64
+import json
 import math
 import threading
 import time
@@ -7,53 +7,8 @@ from fastapi import Depends,Header,Body
 from pydantic import BaseModel,Field
 from .core import safe_id
 from .follow_execution import Execution
-from .follow_driver import SystemDriver
-from .follow_sender import run
-
-
-def lift_state(p):
-    """Read the whole-robot lift height from the console; 1s cache, absent on failure.
-
-    2026-10-27 用户要求：升降高度影响抓取几何，必须随采集起点绑定。
-    """
-    cached=getattr(p,'_lift_cache',None)
-    now=time.monotonic()
-    if cached and now-cached[0]<1.:return cached[1]
-    value={}
-    try:
-        with httpx.Client(base_url=p.config.get('console_url','http://127.0.0.1:8088'),timeout=2,trust_env=False) as client:
-            data=client.get('/api/lift/status').json()
-        position=data.get('position_m')
-        if isinstance(position,(int,float)) and math.isfinite(position):
-            value={'lift_position_m':float(position),
-                'lift_fresh':bool(data.get('fresh') and data.get('received'))}
-    except Exception:
-        value={}
-    p._lift_cache=(now,value)
-    return value
-
-
-def head_state(p):
-    """Read the whole-robot head pan/tilt from the console; 1s cache, absent on failure.
-
-    2026-10-29 用户要求：头部角度是采集初始环境的一部分，随起点记录并在
-    启用时恢复（固定环境，不入训练数据）。
-    """
-    cached=getattr(p,'_head_cache',None)
-    now=time.monotonic()
-    if cached and now-cached[0]<1.:return cached[1]
-    value={}
-    try:
-        with httpx.Client(base_url=p.config.get('console_url','http://127.0.0.1:8088'),timeout=2,trust_env=False) as client:
-            data=client.get('/api/body/head/status').json()
-        pitch=data.get('pitch_deg');yaw=data.get('yaw_deg')
-        if isinstance(pitch,(int,float)) and isinstance(yaw,(int,float)):
-            value={'head_pitch_deg':float(pitch),'head_yaw_deg':float(yaw),
-                'head_fresh':bool(data.get('fresh')),'head_commands_enabled':bool(data.get('commands_enabled'))}
-    except Exception:
-        value={}
-    p._head_cache=(now,value)
-    return value
+from .follow_driver import SystemDriver,lift_state,head_state,hardware_observation
+from .follow_sender import run,LocalTarget
 
 
 class FollowJob(BaseModel):
@@ -62,6 +17,8 @@ class FollowJob(BaseModel):
     source:str='synthetic'
     task:str=Field(default='双臂跟随软件演练',min_length=1,max_length=500)
     duration_s:float=Field(default=10,ge=1,le=60)
+    open_ended:bool=False
+    observe_only:bool=False
     fps:float=Field(default=5,ge=1,le=5)
     velocity:float=Field(default=.05,ge=.01745329252,le=.1745329252)
     ttl_ms:int=Field(default=1000,ge=100,le=1000)
@@ -76,6 +33,170 @@ class FollowJob(BaseModel):
     continuous:bool=False
     speed_mode:str='limited'
     handheld_capture:bool=False
+    active_side:str='both'
+    work_pose:dict|None=None
+
+
+def body_restore(p,body):
+    """2026-10-29 用户要求:启用已存起点时自动恢复采集初始环境——先升降后
+    头部(操作者空间绝对角),到位校验。能力不支持(404)返回skipped不报错;
+    运动失败抛错由调用方决定是否中止。策略真机运行前同样走这里恢复环境。"""
+    if body.get('confirm') is not True:raise ValueError('需要确认环境恢复运动')
+    lift=body.get('lift') or {};head=body.get('head') or {}
+    result={'lift':None,'head':None}
+    base=p.config.get('console_url','http://127.0.0.1:8088')
+    with httpx.Client(base_url=base,timeout=6,trust_env=False) as client:
+        if isinstance(lift.get('position_m'),(int,float)) and math.isfinite(lift['position_m']):
+            target_m=float(lift['position_m'])
+            r=client.post('/api/lift/move',json={'confirm':True,'target_m':target_m},
+                headers={'X-XR-Lift-Intent':'lift-motion'})
+            if r.status_code==404:
+                result['lift']={'skipped':True,'message':'整机不支持升降控制'}
+            elif r.status_code>=400:
+                raise ValueError('升降恢复被拒绝：'+r.text[:200])
+            else:
+                time.sleep(.6)  # 202下发后session进入starting/moving
+                deadline=time.monotonic()+90;final=None
+                while time.monotonic()<deadline:
+                    final=client.get('/api/lift/status').json()
+                    session=final.get('session') or {}
+                    position=final.get('position_m')
+                    if not final.get('busy') and isinstance(position,(int,float)) and abs(position-target_m)<=.008:break
+                    if not final.get('busy') and time.monotonic()>deadline-85:break  # 长时间空闲仍未达标→失败
+                    time.sleep(.3)
+                position=(final or {}).get('position_m')
+                if not isinstance(position,(int,float)) or abs(position-target_m)>.01:
+                    raise ValueError('升降未恢复到记录高度（目标%.3fm，当前%s）：%s'%(
+                        target_m,('%.3fm'%position if isinstance(position,(int,float)) else '未知'),
+                        str((final or {}).get('session',{}).get('message') or '')[:120]))
+                result['lift']={'position_m':position}
+        if isinstance(head,dict) and (head.get('pitch_deg') is not None or head.get('yaw_deg') is not None):
+            payload={'confirm':True,'mode':'absolute'}
+            for k in ('pitch_deg','yaw_deg'):
+                if head.get(k) is not None:payload[k]=float(head[k])
+            r=client.post('/api/body/head/move',json=payload,
+                headers={'X-XR-Body-Intent':'head-motion'})
+            if r.status_code==404:
+                result['head']={'skipped':True,'message':'整机不支持头部控制'}
+            elif r.status_code>=400:
+                raise ValueError('头部恢复被拒绝：'+r.text[:200])
+            else:
+                deadline=time.monotonic()+25;final=None
+                while time.monotonic()<deadline:
+                    final=client.get('/api/body/head/status').json()
+                    pitch=final.get('pitch_deg');yaw=final.get('yaw_deg')
+                    ok=True
+                    for k,v in (('pitch_deg',pitch),('yaw_deg',yaw)):
+                        if payload.get(k) is not None and (not isinstance(v,(int,float)) or abs(v-payload[k])>2.5):ok=False
+                    if ok and final.get('fresh'):break
+                    time.sleep(.3)
+                if final is None:raise ValueError('头部状态不可用，无法确认恢复')
+                for k,v in (('pitch',final.get('pitch_deg')),('yaw',final.get('yaw_deg'))):
+                    if payload.get(k+'_deg') is not None and (not isinstance(v,(int,float)) or abs(v-payload[k+'_deg'])>3.):
+                        raise ValueError('头部未恢复到记录角度（%s 当前%s，目标%.1f°）'%(
+                            '俯仰' if k=='pitch' else '偏航',('%.1f°'%v if isinstance(v,(int,float)) else '未知'),payload[k+'_deg']))
+                result['head']={'pitch_deg':final.get('pitch_deg'),'yaw_deg':final.get('yaw_deg')}
+    return result
+
+
+def robot_return_safe(p,engine,body,owner='admin'):
+    """2026-10-29 用户要求:整机沿已录安全轨迹返回安全位(途经点ExecuteTrajectory,
+    不再直线回0°扫桌)。需会话已结束;sides={side:{positions:[[7]...],times:[...]}}。
+    2026-11-03 起策略真机运行前也走这里按作业轨迹回到作业姿态。"""
+    if body.get('confirm') is not True:raise ValueError('请确认整机沿轨迹返回安全位')
+    if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先结束会话')
+    if engine.sealing():raise ValueError('正在封存录制，请稍后几秒重试')
+    import uuid as _uuid
+    sides=body.get('sides')
+    if not isinstance(sides,dict) or set(sides)!={'left','right'}:raise ValueError('需要双侧轨迹数据')
+    for side in ('left','right'):
+        wp=sides[side]
+        if not isinstance(wp,dict) or not isinstance(wp.get('positions'),list) or not isinstance(wp.get('times'),list) or len(wp['positions'])!=len(wp['times']) or len(wp['times'])<2 or any(not isinstance(r,list) or len(r)!=7 for r in wp['positions']):
+            raise ValueError(side+'：轨迹需要≥2个途经点且每点7关节')
+    velocity=float(body.get('velocity',.10))
+    rid=safe_id(body.get('request_id') or 'ret-'+_uuid.uuid4().hex[:12])
+    if not rid.startswith('ret-'):raise ValueError('轨迹回位请求标识错误')
+    cancel_file=p.var/'jobs'/(rid+'.cancel')
+    with engine.lock,p.lock:
+        if engine.live_id:raise ValueError('跟随会话进行中，请先结束会话')
+        if cancel_file.exists():raise ValueError('本轮轨迹回位已取消')
+        if getattr(p,'park_active',None):raise ValueError('整机正在准备运动')
+        p.park_active=(rid,owner)
+        if not hasattr(p,'preparation_running'):p.preparation_running=set()
+        p.preparation_running.add(rid)
+    driver=SystemDriver(p)
+    try:
+        state=driver.snapshot()
+        if not state['valid']:raise ValueError('整机反馈陈旧，不能沿轨迹返回')
+        total=max(max(sides[s]['times']) for s in ('left','right'))
+        return driver.call('move_trajectory',id=rid,cancel_file=str(cancel_file),
+            timeout_s=total+40,sides=sides,velocity=velocity)
+    finally:
+        release_preparation(p,engine,driver,rid)
+
+
+def release_preparation(p,engine,driver,rid):
+    try:
+        state=driver.snapshot().get('state',{})
+        stopped='active_commands' in state and not any(state['active_commands'].values())
+    except Exception:stopped=False
+    finally:driver.close()
+    with engine.lock,p.lock:
+        getattr(p,'preparation_running',set()).discard(rid)
+        current=getattr(p,'park_active',None)
+        if stopped and current and current[0]==rid:p.park_active=None
+    if not stopped:raise ValueError('准备运动停止未确认，禁止开始下一次运动；请先停止并核查驱动状态')
+
+
+def park_robot(p,engine,body,owner='admin'):
+    if body.get('confirm') is not True:raise ValueError('请确认整机回到0°标准位')
+    if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回零')
+    if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
+    import uuid as _uuid
+    rid=safe_id(body.get('request_id') or 'park-'+_uuid.uuid4().hex[:12])
+    if not rid.startswith('park-'):raise ValueError('回零请求标识错误')
+    cancel_file=p.var/'jobs'/(rid+'.cancel')
+    with engine.lock,p.lock:
+        if engine.live_id:raise ValueError('跟随会话进行中，请先结束会话')
+        if cancel_file.exists():raise ValueError('本轮回零已取消')
+        if getattr(p,'park_active',None):raise ValueError('整机正在回零')
+        p.park_active=(rid,owner)
+        if not hasattr(p,'preparation_running'):p.preparation_running=set()
+        p.preparation_running.add(rid)
+    driver=SystemDriver(p)
+    try:
+        state=driver.snapshot()
+        if not state['valid']:raise ValueError('整机反馈陈旧，不能回零')
+        if max(abs(q) for q in state['position_rad'])<.02:
+            return {'accepted':True,'already_parked':True,'sides':[{'side':s,'accepted':True,'code':'already_at_zero'} for s in ('left','right')]}
+        if cancel_file.exists():raise ValueError('本轮回零已取消')
+        return driver.call('move_zero',id=rid,timeout_s=70,cancel_file=str(cancel_file),
+            velocity=float(body.get('velocity',.17)),timeout_ms=int(body.get('timeout_ms',20000)))
+    finally:
+        release_preparation(p,engine,driver,rid)
+
+def stop_preparation(p,body,owner='admin',engine=None):
+    rid=safe_id(body.get('request_id'))
+    if not rid.startswith(('park-','ret-')):raise ValueError('准备请求标识错误')
+    engine=engine or p.follow_execution
+    with engine.lock,p.lock:
+        current=getattr(p,'park_active',None)
+        if current is None:
+            (p.var/'jobs'/(rid+'.cancel')).touch(exist_ok=True)
+            return {'accepted':True,'already_finished':True}
+        if current!=(rid,owner) and owner!='admin':raise ValueError('无权停止其他准备请求')
+        if current[0]!=rid:raise ValueError('准备请求不匹配')
+        (p.var/'jobs'/(rid+'.cancel')).touch(exist_ok=True)
+    driver=SystemDriver(p)
+    try:
+        result=driver.call('halt_park',id=rid)
+        if result.get('stopped') is not True:raise ValueError('准备运动停止未确认')
+        with engine.lock,p.lock:
+            current=getattr(p,'park_active',None)
+            if current and current[0]==rid and rid not in getattr(p,'preparation_running',set()):
+                p.park_active=None
+        return result
+    finally:driver.close()
 
 
 def register(app,p,collector,trainer):
@@ -120,132 +241,56 @@ def register(app,p,collector,trainer):
         try:return {**driver.snapshot(),**lift_state(p),**head_state(p)}
         finally:driver.close()
     @app.post('/api/v1/body-restore')
-    def body_restore(body:dict,who=Depends(collector)):
-        """2026-10-29 用户要求:启用已存起点时自动恢复采集初始环境——先升降后
-        头部(操作者空间绝对角),到位校验。能力不支持(404)返回skipped不报错;
-        运动失败抛错由调用方决定是否中止。"""
-        if body.get('confirm') is not True:raise ValueError('需要确认环境恢复运动')
-        lift=body.get('lift') or {};head=body.get('head') or {}
-        result={'lift':None,'head':None}
-        base=p.config.get('console_url','http://127.0.0.1:8088')
-        with httpx.Client(base_url=base,timeout=6,trust_env=False) as client:
-            if isinstance(lift.get('position_m'),(int,float)) and math.isfinite(lift['position_m']):
-                target_m=float(lift['position_m'])
-                r=client.post('/api/lift/move',json={'confirm':True,'target_m':target_m},
-                    headers={'X-XR-Lift-Intent':'lift-motion'})
-                if r.status_code==404:
-                    result['lift']={'skipped':True,'message':'整机不支持升降控制'}
-                elif r.status_code>=400:
-                    raise ValueError('升降恢复被拒绝：'+r.text[:200])
-                else:
-                    time.sleep(.6)  # 202下发后session进入starting/moving
-                    deadline=time.monotonic()+90;final=None
-                    while time.monotonic()<deadline:
-                        final=client.get('/api/lift/status').json()
-                        session=final.get('session') or {}
-                        position=final.get('position_m')
-                        if not final.get('busy') and isinstance(position,(int,float)) and abs(position-target_m)<=.008:break
-                        if not final.get('busy') and time.monotonic()>deadline-85:break  # 长时间空闲仍未达标→失败
-                        time.sleep(.3)
-                    position=(final or {}).get('position_m')
-                    if not isinstance(position,(int,float)) or abs(position-target_m)>.01:
-                        raise ValueError('升降未恢复到记录高度（目标%.3fm，当前%s）：%s'%(
-                            target_m,('%.3fm'%position if isinstance(position,(int,float)) else '未知'),
-                            str((final or {}).get('session',{}).get('message') or '')[:120]))
-                    result['lift']={'position_m':position}
-            if isinstance(head,dict) and (head.get('pitch_deg') is not None or head.get('yaw_deg') is not None):
-                payload={'confirm':True,'mode':'absolute'}
-                for k in ('pitch_deg','yaw_deg'):
-                    if head.get(k) is not None:payload[k]=float(head[k])
-                r=client.post('/api/body/head/move',json=payload,
-                    headers={'X-XR-Body-Intent':'head-motion'})
-                if r.status_code==404:
-                    result['head']={'skipped':True,'message':'整机不支持头部控制'}
-                elif r.status_code>=400:
-                    raise ValueError('头部恢复被拒绝：'+r.text[:200])
-                else:
-                    deadline=time.monotonic()+25;final=None
-                    while time.monotonic()<deadline:
-                        final=client.get('/api/body/head/status').json()
-                        pitch=final.get('pitch_deg');yaw=final.get('yaw_deg')
-                        ok=True
-                        for k,v in (('pitch_deg',pitch),('yaw_deg',yaw)):
-                            if payload.get(k) is not None and (not isinstance(v,(int,float)) or abs(v-payload[k])>2.5):ok=False
-                        if ok and final.get('fresh'):break
-                        time.sleep(.3)
-                    if final is None:raise ValueError('头部状态不可用，无法确认恢复')
-                    for k,v in (('pitch',final.get('pitch_deg')),('yaw',final.get('yaw_deg'))):
-                        if payload.get(k+'_deg') is not None and (not isinstance(v,(int,float)) or abs(v-payload[k+'_deg'])>3.):
-                            raise ValueError('头部未恢复到记录角度（%s 当前%s，目标%.1f°）'%(
-                                '俯仰' if k=='pitch' else '偏航',('%.1f°'%v if isinstance(v,(int,float)) else '未知'),payload[k+'_deg']))
-                    result['head']={'pitch_deg':final.get('pitch_deg'),'yaw_deg':final.get('yaw_deg')}
-        return result
+    def body_restore_route(body:dict,who=Depends(collector)):return body_restore(p,body)
+
     @app.post('/api/v1/robot-return-safe')
-    def robot_return_safe(body:dict,who=Depends(collector)):
-        """2026-10-29 用户要求:整机沿已录安全轨迹返回安全位(途经点ExecuteTrajectory,
-        不再直线回0°扫桌)。需会话已结束;sides={side:{positions:[[7]...],times:[...]}}。"""
-        if body.get('confirm') is not True:raise ValueError('请确认整机沿轨迹返回安全位')
-        if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先结束会话')
+    def robot_return_safe_route(body:dict,who=Depends(collector)):return robot_return_safe(p,engine,body,who['id'])
+    @app.post('/api/v1/robot-home')
+    def robot_home(body:dict,who=Depends(collector)):
+        """2026-11-03 用户要求:整机网页提供"安全回HOME"——优先沿当前已安装
+        模型记录的作业轨迹反向(作业位→HOME)途经点执行;无轨迹时拒绝运动。需无进行中的跟随/策略任务。"""
+        if body.get('confirm') is not True:raise ValueError('请确认整机回HOME')
+        if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回HOME')
         if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
-        import uuid as _uuid
-        sides=body.get('sides')
-        if not isinstance(sides,dict) or set(sides)!={'left','right'}:raise ValueError('需要双侧轨迹数据')
-        for side in ('left','right'):
-            wp=sides[side]
-            if not isinstance(wp,dict) or not isinstance(wp.get('positions'),list) or not isinstance(wp.get('times'),list) or len(wp['positions'])!=len(wp['times']) or len(wp['times'])<2 or any(not isinstance(r,list) or len(r)!=7 for r in wp['positions']):
-                raise ValueError(side+'：轨迹需要≥2个途经点且每点7关节')
-        velocity=float(body.get('velocity',.10))
+        if any(j['kind']=='follow-control' and j['state'] in ('QUEUED','RUNNING','VALIDATING') for j in p.db.all('job')):
+            raise ValueError('策略任务进行中，请先停止再回HOME')
+        trajectory=None
+        current_install=p.db.get('installation','current') or {}
+        mid=body.get('model_id') or current_install.get('model_id')
+        if mid:
+            manifest_path=p.var/'models'/safe_id(mid)/'manifest.json'
+            if manifest_path.is_file():
+                environment=(json.loads(manifest_path.read_text()) or {}).get('environment') or {}
+                from .work_trajectory import deployment_trajectory
+                trajectory=deployment_trajectory(environment)
         driver=SystemDriver(p)
         try:
             state=driver.snapshot()
-            if not state['valid']:raise ValueError('整机反馈陈旧，不能沿轨迹返回')
-            total=max(max(sides[s]['times']) for s in ('left','right'))
-            return driver.call('move_trajectory',id='ret-'+_uuid.uuid4().hex[:12],
-                timeout_s=total+40,sides=sides,velocity=velocity)
-        finally:
-            driver.close()
+            if not state['valid']:raise ValueError('整机反馈陈旧，不能沿轨迹回HOME')
+            current=state['position_rad']
+        finally:driver.close()
+        from .work_trajectory import safe_home_trajectory,PREPARATION_VELOCITY
+        sides=safe_home_trajectory(trajectory,current)
+        if sides is None:return {'accepted':True,'already_parked':True,'mode':'trajectory','note':'当前已在HOME'}
+        result=robot_return_safe(p,engine,{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY},who['id'])
+        result['mode']='trajectory';result['note']='沿已录作业轨迹反向安全回HOME'
+        return result
     @app.post('/api/v1/robot-park')
     def robot_park(body:dict,who=Depends(collector)):
-        if body.get('confirm') is not True:raise ValueError('请确认整机回到0°标准位')
-        if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回零')
-        if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
-        import uuid as _uuid
-        rid=safe_id(body.get('request_id') or 'park-'+_uuid.uuid4().hex[:12])
-        if not rid.startswith('park-'):raise ValueError('回零请求标识错误')
-        cancel_file=p.var/'jobs'/(rid+'.cancel')
-        with p.lock:
-            if cancel_file.exists():raise ValueError('本轮回零已取消')
-            if getattr(p,'park_active',None):raise ValueError('整机正在回零')
-            p.park_active=(rid,who['id'])
-        driver=SystemDriver(p)
-        try:
-            state=driver.snapshot()
-            if not state['valid']:raise ValueError('整机反馈陈旧，不能回零')
-            if max(abs(q) for q in state['position_rad'])<.02:
-                return {'accepted':True,'already_parked':True,'sides':[{'side':s,'accepted':True,'code':'already_at_zero'} for s in ('left','right')]}
-            if cancel_file.exists():raise ValueError('本轮回零已取消')
-            return driver.call('move_zero',id=rid,timeout_s=70,cancel_file=str(cancel_file),
-                velocity=float(body.get('velocity',.17)),timeout_ms=int(body.get('timeout_ms',20000)))
-        finally:
-            driver.close()
-            with p.lock:p.park_active=None
+        return park_robot(p,engine,body,who['id'])
     @app.post('/api/v1/robot-park-stop')
     def robot_park_stop(body:dict,who=Depends(collector)):
-        rid=safe_id(body.get('request_id'))
-        if not rid.startswith('park-'):raise ValueError('回零请求标识错误')
-        with p.lock:
-            current=getattr(p,'park_active',None)
-            if current is None:
-                (p.var/'jobs'/(rid+'.cancel')).touch(exist_ok=True)
-                return {'accepted':True,'already_finished':True}
-            if current!=(rid,who['id']) and who['id']!='admin':raise ValueError('无权停止其他回零请求')
-            if current[0]!=rid:raise ValueError('回零请求不匹配')
-            (p.var/'jobs'/(rid+'.cancel')).touch(exist_ok=True)
-        return {'accepted':True,'stopping':True}
+        return stop_preparation(p,body,who['id'],engine)
     @app.get('/api/v1/follow-observation')
-    def observation(cameras:str='left',mode:str='hardware',sid:str|None=None,who=Depends(collector)):
+    def observation(cameras:str='left',mode:str='hardware',sid:str|None=None,size:str|None=None,who=Depends(collector)):
         names=cameras.split(',')
         if not 1<=len(names)<=3 or any(n not in ('left','right','head') for n in names) or len(set(names))!=len(names):raise ValueError('相机选择错误')
+        frame_size=None
+        if size:
+            import re as _re
+            m=_re.fullmatch(r'(\d{2,4})x(\d{2,4})',size)
+            if not m:raise ValueError('尺寸参数需为WxH')
+            frame_size=(int(m.group(1)),int(m.group(2)))
         if mode=='rehearsal':
             from .follow_driver import rehearsal_observation
             q=[0.]*14
@@ -256,29 +301,20 @@ def register(app,p,collector,trainer):
                     q=engine.snapshot()['position_rad']
             return rehearsal_observation(q,names)
         if mode!='hardware':raise ValueError('观测模式错误')
-        driver=SystemDriver(p)
-        try:state=driver.snapshot()
-        finally:driver.close()
-        images={};ages={};started=time.monotonic()
-        with httpx.Client(base_url=p.config['console_url'],timeout=1,trust_env=False) as c:
-            for name in names:
-                before=time.monotonic();r=c.get('/api/cameras/'+name+'/frame.jpg');r.raise_for_status()
-                age=float(r.headers['X-XR-Frame-Age'])+time.monotonic()-before
-                if age<0 or age>.2 or len(r.content)>4*1024*1024 or not r.content.startswith(b'\xff\xd8'):raise ValueError('相机缓存陈旧/格式错误')
-                images[name]=base64.b64encode(r.content).decode();ages[name]=age
-        state.update(images=images,image_age_s=ages,observation_elapsed_s=time.monotonic()-started)
-        if state.get('gripper_feedback_age_s') is not None:
-            state['gripper_feedback_age_s']=[v+state['observation_elapsed_s'] if isinstance(v,(int,float)) else None for v in state['gripper_feedback_age_s']]
-        if not state['valid'] or state['feedback_age_s']<0 or state['feedback_age_s']+state['observation_elapsed_s']>.2:raise ValueError('关节反馈陈旧')
-        return state
+        return hardware_observation(p,names,frame_size)
     @app.post('/api/v1/follow-jobs',dependencies=[Depends(trainer)])
     def start(body:FollowJob,x_idempotency_key:str|None=Header(None)):
         spec=body.model_dump()
+        # 2026-11-03 用户定稿:策略试跑与整机本地运行一致——开放时长,由用户停止
+        if spec.get('open_ended'):
+            if spec['source']=='leader':raise ValueError('示教会话时长由采集流程管理')
+            spec['duration_s']=60.  # 占位:run()按open_ended取inf
         if spec['handheld_capture']:
             capture=getattr(p,'handheld_capture',None)
             if not capture or not capture.enabled or capture.state!='PREPARING' or capture.token!=x_idempotency_key:raise ValueError('请通过本轮手柄采集准备启动会话')
         if spec['mode'] not in ('rehearsal','hardware') or spec['source'] not in ('synthetic','leader','policy'):raise ValueError('模式或来源错误')
-        if spec['mode']=='hardware' and (not body.target_device_id or body.source=='synthetic' or body.confirm is not True):raise ValueError('真机需显式目标、真实来源和确认')
+        if spec['observe_only'] and (spec['source']!='policy' or spec['mode']!='hardware' or spec['record']):raise ValueError('真实观测只推理仅支持不录制的策略任务')
+        if spec['mode']=='hardware' and (not body.target_device_id or body.source=='synthetic' or not spec['observe_only'] and body.confirm is not True):raise ValueError('真机需显式目标、真实来源和确认')
         if spec['transport'] not in ('http','ros2') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
         if spec['transport']=='ros2' and (spec['source']!='leader' or spec['mode']!='hardware'):raise ValueError('ROS2随动目前使用示教真机')
         if spec['speed_mode'] not in ('limited','source'):raise ValueError('速度模式错误')
@@ -303,3 +339,48 @@ def register(app,p,collector,trainer):
                 p.launch(job,lambda j:run(p,j))
             return job
     p.start_follow_job=lambda spec,key:start(FollowJob(**spec),key)
+    @app.post('/api/v1/local-policy-jobs')
+    def local_policy(body:dict,who=Depends(collector),x_idempotency_key:str|None=Header(None)):
+        """2026-11-03 用户要求:整机端自主运行已部署模型——推理与执行都在本机,
+        不依赖训练端在线。环境恢复/合同校验/起始对齐/任务互斥与训练端试跑一致。"""
+        mode=body.get('mode','rehearsal')
+        observe_only=body.get('observe_only',False)
+        if type(observe_only) is not bool or observe_only and mode!='hardware':raise ValueError('真实观测只推理需要硬件观测模式')
+        if mode not in ('rehearsal','hardware'):raise ValueError('运行模式错误')
+        if mode=='hardware' and not observe_only and (p.config.get('allow_hardware_execution') is not True or body.get('confirm') is not True):
+            raise ValueError('真机运行尚未启用或未确认；当前阶段请使用软件演练')
+        if not body.get('model_id'):raise ValueError('请选择模型')
+        mid=safe_id(body['model_id']);model=p.var/'models'/mid
+        if not (model/'manifest.json').is_file():raise ValueError('本机未找到该模型，请先从训练端部署')
+        manifest=json.loads((model/'manifest.json').read_text())
+        if manifest.get('kind')!='model':raise ValueError('不是模型包')
+        if manifest.get('policy') not in ('act','act-smoke','smolvla'):raise ValueError('仅支持ACT/SmolVLA策略')
+        if mode=='hardware' and (str(manifest.get('robot_model','')).startswith('synthetic') or str(manifest.get('policy','')).endswith('smoke')):
+            raise ValueError('合成样例模型禁止真机执行')
+        fps=float(body.get('fps',5));ttl=int(body.get('ttl_ms',1000))
+        if not 1<=fps<=5 or not 100<=ttl<=1000:raise ValueError('频率/TTL超出范围')
+        if ttl<=1000/fps+100:raise ValueError('策略发送间隔需小于TTL并留出网络余量')
+        task=body.get('task') or manifest.get('dataset_task') or '整机本地策略运行'
+        if not isinstance(task,str) or not 1<=len(task)<=500:raise ValueError('任务文本长度错误')
+        cameras=body.get('cameras')
+        if not isinstance(cameras,list) or not cameras:
+            cameras=[k[len('observation.images.'):] for k in (manifest.get('observation_schema') or {}) if k.startswith('observation.images.')] or ['left']
+        if any(c not in ('left','right','head') for c in cameras) or len(set(cameras))!=len(cameras) or not 1<=len(cameras)<=3:raise ValueError('相机选择错误')
+        open_ended=body.get('open_ended',True) is True
+        if open_ended:duration=0.
+        else:
+            duration=min(59,float(body.get('duration_s',10)))
+            if not 1<=duration:raise ValueError('运行时长错误')
+        spec={'mode':mode,'source':'policy','model_id':mid,'task':task,'duration_s':duration,'fps':fps,'observe_only':observe_only,
+            'cameras':cameras,'record':False,'confirm':body.get('confirm') is True,'velocity':.1745,'ttl_ms':ttl,
+            'leader_profile_version':'local','mapping_version':'local','start_mode':'absolute','purpose':'debug',
+            'velocity_mode':'constant','transport':'http','continuous':False,'speed_mode':'limited','handheld_capture':False,
+            'local':True,'open_ended':open_ended,'action_contract':manifest.get('action_contract')}
+        with p.lock:
+            job,new=p.new_job('follow-control',spec,x_idempotency_key)
+            if new:
+                if any(j['kind'] in ('training','inference','follow-control') and j['id']!=job['id'] and j['state'] in ('QUEUED','RUNNING','VALIDATING') for j in p.db.all('job')):
+                    p.update_job(job['id'],state='FAILED',error='已有训练/推理/跟随任务进行中');raise ValueError('请先结束其他任务')
+                hardware=mode=='hardware'
+                p.launch(job,lambda j:run(p,j,target_factory=lambda:LocalTarget(p,allow_hardware=hardware)))
+            return job

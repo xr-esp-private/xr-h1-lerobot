@@ -279,7 +279,7 @@ def batch_receive(p, job):
                     manifest = json.loads(tar.extractfile(mroot).read())
                     entries = {f["path"]: f for f in manifest["files"] if not f["path"].endswith(".mp4")}
                     target = p.var / "datasets" / episode
-                    if target.exists():
+                    if (target / "manifest.json").is_file():
                         if json.loads((target / "manifest.json").read_text()) != manifest:
                             done.append((did, "已存在不同版本跳过")); continue
                         done.append((did, "本机已有跳过")); continue
@@ -298,7 +298,14 @@ def batch_receive(p, job):
                         if size != entry["size"] or fh.hexdigest() != entry["sha256"]:
                             raise ValueError(f"批量包内容校验失败:{path}")
                     atomic_json(stage / "manifest.json", manifest)
-                    shutil.move(str(stage), str(target))
+                    with p.lock:
+                        if deleted(p, episode):
+                            done.append((did, "已删除跳过")); continue
+                        if target.exists():
+                            if any(target.iterdir()):
+                                raise ValueError(f"本地存在未封存数据，保留原文件，请检查:{episode}")
+                            target.rmdir()
+                        stage.rename(target)
                     done.append((did, "ok"))
             p.update_job(jid, state="SUCCEEDED", progress=100,
                 result={"datasets": done, "bundle_sha256": bundle_sha})
@@ -329,7 +336,7 @@ def rsync_pull(p, job):
     jid, spec = job["id"], job["spec"]
     host = spec.get("host")
     remote = f"wlab@{host}:/home/wlab/xr-h1-lerobot/var/datasets/"
-    local = p.var / "datasets"
+    local = p.var / "uploads" / f"rsync-{safe_id(jid)}.stage"
     local.mkdir(parents=True, exist_ok=True)
     # 只同步勾选清单:--files-from按数据集目录精确拉取,整机上未勾选的
     # 数据集(如历史坏数据)绝不会被带下来——此前整目录同步就多拉过2个。
@@ -338,7 +345,7 @@ def rsync_pull(p, job):
     list_path.parent.mkdir(parents=True, exist_ok=True)
     list_path.write_text("\n".join(ids))
     p.update_job(jid, state="TRANSFERRING")
-    cmd = ["rsync","-a","--partial","--append-verify","--info=progress2",
+    cmd = ["rsync","-ar","--partial","--append-verify","--info=progress2",
            "--exclude=*.mp4","--files-from",str(list_path),
            "-e","ssh -o BatchMode=yes -o ConnectTimeout=8",remote,str(local)]
     try:
@@ -361,6 +368,35 @@ def rsync_pull(p, job):
         p.update_job(jid, state="RETRYABLE", error=err)
         return
     p.update_job(jid, state="VERIFYING", progress=97)
+    from .artifacts import validate_manifest, digest
+    from .dataset_management import deleted, folder
+    results = []
+    for did in ids:
+        stage = local / did
+        if stage.is_symlink():
+            raise ValueError('接收数据目录不能是符号链接')
+        manifest = json.loads((stage / 'manifest.json').read_text())
+        validate_manifest(manifest)
+        if manifest['episode_id'] != did:
+            raise ValueError('接收清单ID与所选数据不一致')
+        for entry in manifest['files']:
+            if entry['path'].endswith('.mp4'): continue
+            path = safe_file(stage, entry['path'])
+            if path.stat().st_size != entry['size'] or digest(path) != entry['sha256']:
+                raise ValueError('接收文件校验失败: ' + entry['path'])
+        with p.lock:
+            if deleted(p, did):
+                results.append((did, '已删除跳过')); continue
+            target = folder(p, did)
+            if (target / 'manifest.json').is_file():
+                status = '本机已有跳过' if json.loads((target / 'manifest.json').read_text()) == manifest else '已存在不同版本跳过'
+                results.append((did, status)); continue
+            if target.exists():
+                if any(target.iterdir()):
+                    raise ValueError('本地存在未封存数据，保留原文件，请检查:' + did)
+                target.rmdir()
+            stage.rename(target)
+            results.append((did, 'ok'))
     # 新入库数据集补生成预览(传输已排除mp4);失败不影响数据
     import threading as _th
     def _previews():
@@ -370,7 +406,7 @@ def rsync_pull(p, job):
                 generate_previews(p.var / "datasets" / safe_id(did))
             except Exception: pass
     _th.Thread(target=_previews, daemon=True, name=f"rsync-previews-{jid[:8]}").start()
-    p.update_job(jid, state="SUCCEEDED", progress=100)
+    p.update_job(jid, state="SUCCEEDED", progress=100, result={"datasets": results})
 
 
 def receive(p, job):

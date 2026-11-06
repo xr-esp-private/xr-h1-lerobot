@@ -49,6 +49,7 @@ class Training(BaseModel):
     preset: str = "act-smoke"
     steps: int = Field(default=5, ge=1, le=100000)
     batch_size: int = Field(default=2, ge=1, le=8)
+    resume_model_id: str | None = None
 
 
 class Inference(BaseModel):
@@ -96,7 +97,10 @@ def create_app(p: Platform, discovery=True):
         if getattr(p,"follow_execution",None):
             def execution_watchdog():
                 while not p.closing.wait(.05):
-                    try:p.follow_execution.poll()
+                    try:
+                        p.follow_execution.poll()
+                        feed=getattr(p,'camera_feed',None)
+                        if feed:feed.expire_observation()
                     except Exception as exc:p.db.event({'type':'follow_watchdog_error','error':str(exc)[:200]})
             threading.Thread(target=execution_watchdog,daemon=True,name="follow-execution-watchdog").start()
         if discovery:
@@ -112,6 +116,8 @@ def create_app(p: Platform, discovery=True):
                 os.killpg(proc.pid, signal.SIGTERM)
         if getattr(p,"follow_execution",None):
             await asyncio.to_thread(p.follow_execution.close)
+        if getattr(p,'observation_driver',None):
+            await asyncio.to_thread(p.observation_driver.close)
         await asyncio.to_thread(p.ros_transport.close)
         feed = getattr(p, "camera_feed", None)
         if feed:
@@ -275,14 +281,15 @@ def create_app(p: Platform, discovery=True):
             return {"state": state.json(), "peripherals": peripheral.json()}
 
     @app.get("/api/v1/cameras/{name}", dependencies=[Depends(collector)])
-    def camera(name: str):
+    def camera(name: str,size: str='480x360'):
         if name not in ("left", "right", "head"):
             raise HTTPException(404)
-        with httpx.Client(timeout=5, trust_env=False) as client:
-            response = client.get(p.config["console_url"] + f"/api/cameras/{name}/frame.jpg")
-            response.raise_for_status()
-            from fastapi.responses import Response
-            return Response(response.content, media_type="image/jpeg")
+        from .follow_driver import camera_preview
+        from fastapi.responses import Response
+        sizes={'480x360':(480,360),'640x480':(640,480)}
+        if size not in sizes:raise ValueError('预览尺寸仅支持480x360或640x480')
+        jpeg,headers=camera_preview(p,name,sizes[size])
+        return Response(jpeg,media_type='image/jpeg',headers=headers)
 
     @app.post("/api/v1/collections", dependencies=[Depends(collector)])
     def start_collection(body: Collection, x_idempotency_key: str | None = Header(None)):
@@ -317,11 +324,13 @@ def create_app(p: Platform, discovery=True):
 
     @app.get("/api/v1/datasets", dependencies=[Depends(auth)])
     def datasets():
-        return [json.loads(f.read_text()) for f in sorted((p.var / "datasets").glob("*/manifest.json"))]
+        from .dataset_management import list_datasets
+        return list_datasets(p)
 
     @app.get("/api/v1/datasets/{did}", dependencies=[Depends(auth)])
     def dataset(did: str):
-        return json.loads((p.var / "datasets" / safe_id(did) / "manifest.json").read_text())
+        from .dataset_management import metadata
+        return metadata(p, safe_id(did))
 
     @app.post("/api/v1/datasets/{did}/archive-prepare", dependencies=[Depends(auth)])
     def dataset_archive_prepare(did: str):
@@ -809,12 +818,14 @@ def create_app(p: Platform, discovery=True):
                     headers={k: v for k, v in upstream.headers.items() if k.lower() in ("content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified", "content-encoding")},
                     background=BackgroundTask(cleanup))
             with client:
-                response = client.request(request.method, "/api/v1/" + path, json=body, headers=headers)
+                params={'size':request.query_params.get('size','480x360')} if camera_read else None
+                response = client.request(request.method, "/api/v1/" + path, json=body, headers=headers,params=params)
                 if camera_read:
                     from fastapi.responses import Response
                     return Response(response.content, status_code=response.status_code,
                         media_type=response.headers.get("content-type", "application/octet-stream"),
-                        headers={"Cache-Control": "no-store"})
+                        headers={"Cache-Control": "no-store",**{key:value for key,value in response.headers.items()
+                            if key.lower() in ('x-xr-frame-age','x-xr-frame-sequence','x-xr-preview-source')}})
                 return JSONResponse(response.json(), status_code=response.status_code)
         # 2026-10-31 现场加固:代理上游中断(如整机服务重启/无线闪断)返回可读
         # JSON错误而非500纯文本——此前前端JSON解析报"Unexpected token 'I'"。
@@ -825,7 +836,7 @@ def create_app(p: Platform, discovery=True):
                 raise HTTPException(502, "整机连接中断（可能正在重启或无线闪断），请稍候刷新重试")
         return await call_safe()
 
-    from .training import create_sample, train, infer, install_model
+    from .training import create_sample, train, infer, install_model, continuation_source
 
     @app.post("/api/v1/datasets/sample", dependencies=[Depends(trainer)])
     def sample(body: dict | None = None, x_idempotency_key: str | None = Header(None)):
@@ -852,6 +863,7 @@ def create_app(p: Platform, discovery=True):
             raise ValueError("缺少有效动作标签，不能训练")
         if data.get("source_kind")=="h1-follow":
             raise ValueError("原始示教片段请先在示教页合并导出 LeRobot 训练集")
+        continuation_source(p, body.model_dump(), data)
         with p.lock:
             if not (folder / "manifest.json").is_file():
                 raise ValueError("数据已删除或移入回收站")
@@ -867,8 +879,8 @@ def create_app(p: Platform, discovery=True):
     def inference(body: Inference, x_idempotency_key: str | None = Header(None)):
         model = p.var / "models" / safe_id(body.model_id)
         manifest = json.loads((model / "manifest.json").read_text())
-        if manifest.get("policy") != "smolvla":
-            raise ValueError("请选择已训练的 SmolVLA 模型")
+        if manifest.get("policy") not in ('act','act-smoke','smolvla'):
+            raise ValueError("请选择已训练的 ACT 或 SmolVLA 模型")
         with p.lock:
             job, new = p.new_job("inference", body.model_dump(), x_idempotency_key)
             if new:
@@ -936,6 +948,51 @@ def create_app(p: Platform, discovery=True):
     @app.get("/api/v1/models", dependencies=[Depends(auth)])
     def models():
         return [json.loads(f.read_text()) for f in (p.var / "models").glob("*/manifest.json")]
+
+    @app.post("/api/v1/models/{mid}/environment", dependencies=[Depends(admin)])
+    def register_model_environment(mid: str, body: dict):
+        """2026-11-03 用户要求:旧模型补登记采集作业环境(升降/头部),登记后
+        策略运行前自动body-restore。新模型由训练封存自动携带,无需此接口。"""
+        folder = p.var / "models" / safe_id(mid)
+        path = folder / "manifest.json"
+        if not path.is_file():
+            raise HTTPException(404)
+        if body.get("confirm") is not True:
+            raise ValueError("需要确认登记采集环境")
+        manifest = json.loads(path.read_text())
+        if manifest.get("kind") != "model":
+            raise ValueError("不是模型包")
+        # 增量合并:单独补登记轨迹(或升降/头部)不清掉已登记的其他字段
+        environment = dict(manifest.get("environment") or {})
+        lift = body.get("lift_position_m")
+        if isinstance(lift, (int, float)) and not isinstance(lift, bool) and 0.0 <= float(lift) <= 2.5:
+            environment["lift_position_m"] = float(lift)
+        head = body.get("head")
+        if isinstance(head, dict) and any(isinstance(head.get(k), (int, float)) for k in ("pitch_deg", "yaw_deg")):
+            environment["head"] = {k: float(head[k]) for k in ("pitch_deg", "yaw_deg") if isinstance(head.get(k), (int, float))}
+        position = body.get("position_rad")
+        if isinstance(position, list) and len(position) == 14 and all(isinstance(v, (int, float)) for v in position):
+            environment["position_rad"] = [float(v) for v in position]
+        trajectory = body.get("return_trajectory")
+        if isinstance(trajectory, dict):
+            # 整机侧作业轨迹(途经点):与robot-return-safe同构 {left/right:{positions[[7]],times[]}}
+            if set(trajectory) != {"left", "right"} or any(
+                not isinstance(trajectory[s], dict)
+                or not isinstance(trajectory[s].get("positions"), list)
+                or not isinstance(trajectory[s].get("times"), list)
+                or len(trajectory[s]["positions"]) != len(trajectory[s]["times"])
+                or len(trajectory[s]["times"]) < 2
+                or any(not isinstance(r, list) or len(r) != 7 for r in trajectory[s]["positions"])
+                for s in ("left", "right")):
+                raise ValueError("作业轨迹需要双侧各≥2个途经点且每点7关节")
+            environment["return_trajectory"] = trajectory
+        if not any(k in environment for k in ("lift_position_m", "head")):
+            raise ValueError("至少登记升降高度或头部角度之一")
+        manifest["environment"] = environment
+        manifest["environment_registered_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        atomic_json(path, manifest)
+        p.db.event({"type": "model_environment_registered", "model_id": mid, "actor": "admin"})
+        return {"model_id": mid, "environment": environment}
 
     @app.post("/api/v1/model-installations", dependencies=[Depends(collector)])
     def installation(body: dict):

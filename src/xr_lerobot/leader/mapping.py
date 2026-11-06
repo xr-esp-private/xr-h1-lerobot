@@ -71,13 +71,19 @@ def preview(state,mapping,hold_positions=None):
         'requires_follower_positions':bool(held and hold_positions is None),'execution':False}
 
 
-def preview_velocity(state,mapping):
+class VelocityNotReady(ValueError):
+    pass
+
+
+def preview_velocity(state,mapping,held_sides=()):
     held=held_names(mapping);by_name={j['name']:j for j in state.get('joints',[])};mapped={}
     for row in mapping['joints']:
         target=row['target']
-        if target in held:mapped[target]=0.;continue
+        if target in held or target.split('_')[0] in held_sides:mapped[target]=0.;continue
         v=by_name.get(row['source'],{}).get('logical_velocity_rad_s')
-        if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v):raise ValueError('示教逻辑速度尚未就绪')
+        if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v):
+            joint=by_name.get(row['source'],{})
+            raise VelocityNotReady('示教逻辑速度尚未就绪：%s，反馈年龄=%s秒'%(row['source'],joint.get('feedback_age_s')))
         mapped[target]=v*row.get('ratio',1)
     return [mapped[n] for n in NAMES]
 

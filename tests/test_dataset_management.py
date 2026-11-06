@@ -206,3 +206,66 @@ def test_direct_delete_rejects_active_dependency(setup):
     p.new_job("training", {"dataset_id": "data-1"})
     assert c.post("/api/v1/datasets/data-1/delete-permanently", json=request).status_code == 409
     assert (p.var / "datasets/data-1/state.jsonl").exists()
+
+
+def test_legacy_short_id_and_missing_files_can_delete_and_restore(setup):
+    p, c, original = setup
+    legacy = {k:v for k,v in original.items() if k != 'files'}
+    legacy['episode_id'] = 'data'
+    manifest = p.var / 'datasets/data-1/manifest.json'
+    atomic_json(manifest, legacy)
+    before = manifest.read_bytes()
+    row = c.get('/api/v1/datasets').json()[0]
+    assert row['episode_id'] == 'data-1' and row['stored_episode_id'] == 'data'
+    assert row['storage_bytes'] == len(b'test-video-and-state')
+    assert c.get('/api/v1/datasets/data-1').json() == row
+    request = body(p)
+    assert c.post('/api/v1/datasets/data-1/trash', json=request).status_code == 200
+    assert not c.get('/api/v1/datasets').json()
+    trashed = c.get('/api/v1/dataset-trash').json()[0]
+    assert trashed['manifest_hash'] == request['manifest_hash']
+    assert trashed['bytes'] == len(b'test-video-and-state')
+    assert c.post('/api/v1/datasets/data-1/restore', json=request).status_code == 200
+    assert manifest.read_bytes() == before
+
+
+def test_legacy_inventory_change_requires_new_confirmation(setup):
+    p, c, m = setup
+    atomic_json(p.var/'datasets/data-1/manifest.json', {k:v for k,v in m.items() if k!='files'})
+    request = body(p)
+    (p.var/'datasets/data-1/state.jsonl').write_bytes(b'changed')
+    assert c.post('/api/v1/datasets/data-1/trash',json=request).status_code == 409
+    assert (p.var/'datasets/data-1/state.jsonl').read_bytes() == b'changed'
+
+
+def test_legacy_purge_can_resume_after_payload_was_removed(setup, monkeypatch):
+    import xr_lerobot.dataset_management as module
+    p, c, m = setup
+    atomic_json(p.var/'datasets/data-1/manifest.json', {k:v for k,v in m.items() if k!='files'})
+    request = {**body(p), 'episode_id':'data-1'}
+    move_to_trash(p,'data-1',request,'admin')
+    remove = module.shutil.rmtree
+    def interrupted(path):
+        remove(path)
+        raise OSError('interrupted after removal')
+    monkeypatch.setattr(module.shutil,'rmtree',interrupted)
+    with pytest.raises(OSError):purge(p,'data-1',request,'admin')
+    assert trash_list(p)[0]['manifest_hash'] == request['manifest_hash']
+    monkeypatch.setattr(module.shutil,'rmtree',remove)
+    assert purge(p,'data-1',request,'admin')['state'] == 'PURGED'
+
+
+def test_legacy_alias_dependency_is_still_blocked(setup):
+    p,c,m=setup
+    atomic_json(p.var/'datasets/data-1/manifest.json',{k:v for k,v in {**m,'episode_id':'old-short-id'}.items() if k!='files'})
+    p.new_job('training',{'dataset_id':'old-short-id'})
+    assert summary(p,'data-1')['blockers']
+    assert c.post('/api/v1/datasets/data-1/trash',json=body(p)).status_code == 409
+
+
+def test_zero_file_manifest_can_be_removed(setup):
+    p,c,m=setup
+    (p.var/'datasets/data-1/state.jsonl').unlink()
+    atomic_json(p.var/'datasets/data-1/manifest.json',{**m,'files':[],'samples':0})
+    assert summary(p,'data-1')['bytes'] == 0
+    assert c.post('/api/v1/datasets/data-1/trash',json=body(p)).status_code == 200

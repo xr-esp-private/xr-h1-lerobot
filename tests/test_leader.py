@@ -363,6 +363,12 @@ def test_velocity_feedback_uses_active_calibration_and_short_filter(leader):
         state=leader.state();assert state['joints'][0]['logical_velocity_rad_s']==pytest.approx(-.4)
         leader.history[n].clear();leader.history[n].append((now,0.,.002))
         assert leader.state()['joints'][0]['logical_velocity_rad_s']==0.
+        # A valid 150ms-old measurement outlives the 120ms smoothing window.
+        # Retain its measured velocity instead of producing a fatal None gap.
+        now=time.monotonic();leader.history[n].clear()
+        leader.history[n].append((now-.15,0.,.1))
+        leader.samples[n].update(received_monotonic=now-.15,velocity_rad_s=.1)
+        assert leader.state()['joints'][0]['logical_velocity_rad_s']==pytest.approx(-.2)
     time.sleep(.23)
     assert leader.state()['joints'][0]['logical_velocity_rad_s'] is None
 

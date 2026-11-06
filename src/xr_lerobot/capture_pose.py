@@ -79,6 +79,9 @@ def record(p,leader,target,state,*,following_job=None):
         pitch=state.get('head_pitch_deg');yaw=state.get('head_yaw_deg')
         if isinstance(pitch,(int,float)) and isinstance(yaw,(int,float)):
             pose['head']={'pitch_deg':float(pitch),'yaw_deg':float(yaw)}
+        from .policy_schema import feedback
+        try:pose['gripper_opening']=feedback(state)
+        except ValueError:pass
         p.db.put('leader','capture-start-pose',pose)
         return pose
 

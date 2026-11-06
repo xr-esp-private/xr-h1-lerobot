@@ -14,6 +14,7 @@ from .follow_driver import FakeDriver,SystemDriver,vector
 from .action_recording import ActionRecorder
 from .follow_audit import DiagnosticAudit
 from .leader.mapping import source_vector
+from .capture_scope import active_side, apply_scope
 
 ACTIVE={'STARTING','ACTIVE','STOPPING'}
 
@@ -45,12 +46,18 @@ class Execution:
         spec['start_mode']=body.get('start_mode','absolute')
         spec['purpose']=body.get('purpose','record')
         spec['handheld_capture']=body.get('handheld_capture',False)
+        spec['active_side']=active_side(body.get('active_side'))
+        spec['work_pose']=copy.deepcopy(body.get('work_pose') or {})
+        spec['scope_ready']=not spec['handheld_capture']
+        if spec['active_side']!='both':apply_scope({**spec,'scope_ready':True},[0.]*14)
         if type(spec['handheld_capture']) is not bool or spec['handheld_capture'] and (source!='leader' or spec['purpose']!='record' or spec['record']):raise ValueError('手柄采集需要示教片段模式')
         if spec['purpose'] not in ('debug','record'):raise ValueError('会话用途错误')
         if spec['start_mode'] not in ('absolute','relative') or spec['start_mode']=='relative' and source!='leader':raise ValueError('跟随起始模式错误')
         spec['transport']=body.get('transport','http')
         spec['velocity_mode']=body.get('velocity_mode','constant')
         spec['speed_mode']=body.get('speed_mode','limited');spec['continuous']=body.get('continuous',False)
+        spec['open_ended']=body.get('open_ended',False) is True
+        spec['local']=body.get('local',False) is True
         if spec['speed_mode'] not in ('limited','source') or type(spec['continuous']) is not bool:raise ValueError('持续跟随配置错误')
         if spec['continuous'] and spec['speed_mode']!='source':raise ValueError('持续模式需原速随动接口')
         if (spec['speed_mode']=='source' or spec['continuous']) and (source!='leader' or spec['transport'] not in ('ros2','http') or spec['velocity_mode']!='adaptive'):raise ValueError('持续原速模式需ROS2示教动态跟随')
@@ -77,6 +84,7 @@ class Execution:
                 if old['spec']!=spec:raise ValueError('幂等键参数冲突')
                 return old
             if self.live_id:raise ValueError('已有执行会话，请先结束')
+            if spec['mode']=='hardware' and getattr(self.p,'park_active',None):raise ValueError('整机准备运动进行中，不能启动执行会话')
             if self.sealing():raise ValueError('上一集正在封存，请稍后开始')
             if self.last_recorder and self.last_recorder.thread.is_alive():raise ValueError('上一集正在封存，请稍后开始')
             self.recorder=None;self.last_recorder=None;self.audit=None;self.live_record=None
@@ -104,13 +112,13 @@ class Execution:
                 if spec['speed_mode']=='source':self.driver.begin(s['id'],q,spec['velocity'],spec['ttl_ms'],dynamic=True)
                 else:self.driver.begin(s['id'],q,spec['velocity'],spec['ttl_ms'])
                 self.last_snapshot=None
-                s.update(state='ACTIVE',last_target_rad=q,held_positions={n:q[i] for i,n in enumerate(JOINT_NAMES) if n in spec['held_joint_names']});self.deadline=lease_started+spec['ttl_ms']/1000;self.session_deadline=float('inf') if spec['continuous'] else lease_started+60
+                s.update(state='ACTIVE',last_target_rad=q,held_positions={n:q[i] for i,n in enumerate(JOINT_NAMES) if n in spec['held_joint_names']});self.deadline=lease_started+spec['ttl_ms']/1000;self.session_deadline=float('inf') if spec['continuous'] or spec.get('open_ended') else lease_started+60
                 if spec['handheld_capture']:s.update(capture_generation=0,capture_hold={'position_rad':q[:],'gripper_position':None})
                 if spec['record']:
                     self.recorder=self.recorder_factory(self.p,s,self.driver.snapshot)
                     s['dataset_id']=self.recorder.job['id']
                 self.save(s)
-                if spec.get('speed_mode')=='source' and not spec['record']:self.audit=DiagnosticAudit(self.p.var/'jobs'/s['id'])
+                if (spec.get('speed_mode')=='source' or spec['source']=='policy') and not spec['record']:self.audit=DiagnosticAudit(self.p.var/'jobs'/s['id'])
             except Exception as exc:
                 try:self.driver.finish(s['id'])
                 except Exception:pass
@@ -207,15 +215,28 @@ class Execution:
                 if h!=s.get('target_hash'):raise ValueError('同序号内容冲突')
                 return s['last_ack']
             if seq<s['seq']:raise ValueError('目标序号过旧')
-            if s['spec'].get('speed_mode')!='source' and any(abs(a-b)>.35 for a,b in zip(q,s['last_target_rad'])):raise ValueError('目标跳变超过0.35rad，请先进行起始对齐')
+            # 2026-11-03 用户定稿:策略运行(PC推理或整机本地)取消对齐阶段,允许
+            # 首块动作大幅跳变——驱动流按velocity限速平滑跟进,物理安全不受影响。
+            if s['spec'].get('speed_mode')!='source' and s['spec'].get('source')!='policy' and any(abs(a-b)>.35 for a,b in zip(q,s['last_target_rad'])):raise ValueError('目标跳变超过0.35rad，请先进行起始对齐')
             try:
                 folder=self.p.var/'jobs'/sid;folder.mkdir(exist_ok=True)
                 lease_started=self.clock()
                 if s.get('capture_return'):
                     q=self._return_step(s);velocities=[0.]*14;phase='aligning';gripper=s['capture_hold']['gripper_position']
+                q,gripper,velocities=apply_scope(s['spec'],q,gripper,velocities)
+                for i,n in enumerate(JOINT_NAMES):
+                    if n in held:
+                        q[i]=s['held_positions'][n]
+                        if velocities is not None:velocities[i]=0.
+                    elif s['spec'].get('speed_mode')=='source':
+                        bound=s['joint_limits'][i]
+                        q[i]=max(bound['minimum_rad'],min(bound['maximum_rad'],q[i]))
+                if gripper is not None and velocities is None:
+                    if self.snapshot(.1).get('stream_gripper_protocol')!=1:raise ValueError('整机夹爪流接口未就绪')
+                    velocities=[0.]*14
                 result=self.driver.update(sid,seq,q,velocities,gripper=gripper) if gripper is not None else (self.driver.update(sid,seq,q,velocities) if velocities is not None else self.driver.update(sid,seq,q))
                 if not result.get('accepted') or result.get('seq')!=seq:raise ValueError('驱动未确认目标')
-                ack={'session_id':sid,'seq':seq,'position_rad':q,'joint_names':JOINT_NAMES,'unit':'rad','accepted_at':utc(),
+                ack={'capture_state':body.get('capture_state'),'capture_generation':body.get('capture_generation'),'active_side':s['spec'].get('active_side','both'),'session_id':sid,'seq':seq,'position_rad':q,'joint_names':JOINT_NAMES,'unit':'rad','accepted_at':utc(),
                     'accepted_monotonic_s':self.clock(),'received_count':s['received_count']+1,'update_ms':(self.clock()-lease_started)*1000,'phase':phase,'driver':result,'execution':s['execution'],'leader_observation':trace}
                 if velocities is not None:ack['velocity_rad_s']=velocities
                 if gripper is not None:ack['gripper_position']=gripper
@@ -326,6 +347,19 @@ class Execution:
                 live_source=s['spec']['source']=='leader' and s['spec']['continuous'] and s['spec']['speed_mode']=='source'
                 if not live_source and max(abs(a-b) for a,b in zip(q,state['position_rad']))>.1:raise ValueError('双方姿态差过大，请检查后重新准备')
                 s.pop('capture_hold',None)
+            if isinstance(body.get('work_pose'),dict):
+                # 2026-11-04 旧姿态复用:work_pose按字段增量合并——示教端
+                # control()只带姿态记录里实际存在的字段(旧姿态无夹爪初态),
+                # 整份替换会让scope校验以"需要左右夹爪开度"拒绝整个
+                # capture-control;合并以会话既有值兜底后再校验合并结果。
+                base=s['spec'].get('work_pose')
+                merged={**base,**body['work_pose']} if isinstance(base,dict) else copy.deepcopy(body['work_pose'])
+                updated={**s['spec'],'work_pose':merged}
+                if updated.get('active_side','both')!='both':apply_scope({**updated,'scope_ready':True},[0.]*14)
+                s['spec']['work_pose']=merged
+            if 'scope_ready' in body:
+                if type(body['scope_ready']) is not bool:raise ValueError('作业范围就绪状态错误')
+                s['spec']['scope_ready']=body['scope_ready']
             s['capture_generation']=s.get('capture_generation',0)+1
             s.setdefault('capture_events',{})[event]=action
             self.save(s);return s

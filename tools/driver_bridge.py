@@ -2,6 +2,7 @@
 import json
 import hashlib
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -25,17 +26,36 @@ class Backend:
         return result.unpack()
 
 
+def halt_preparation(backend,rid,reason):
+    errors=[]
+    for side in ('left','right'):
+        try:
+            reply=backend.call('Halt','(ss)',(rid+'-'+side,reason))
+            if not reply or reply[0] is not True:errors.append(side)
+        except Exception:errors.append(side)
+    deadline=time.monotonic()+2.
+    while time.monotonic()<deadline:
+        try:state=json.loads(backend.call('GetState')[0])
+        except Exception as exc:raise ValueError('准备运动停止状态无法确认') from exc
+        if not any(state.get('active_commands',{}).get(side) for side in ('left','right')):
+            return {'accepted':True,'stopped':True}
+        time.sleep(.02)
+    raise ValueError('准备运动部分停止未确认：'+','.join(errors or ['active_commands']))
+
+
+def check_preparation_cancel(backend,request):
+    cancel=request.get('cancel_file')
+    if cancel and Path(cancel).exists():
+        halt_preparation(backend,request['id'],'capture_prepare_cancelled')
+        raise ValueError('准备运动已取消')
+
+
 def stream_operation(backend, request):
     try:return _stream_operation(backend,request)
     except Exception as exc:
-        if request.get('operation')=='move_zero':
-            errors=[]
-            for side in ('left','right'):
-                try:
-                    reply=backend.call('Halt','(ss)',(request['id']+'-'+side,'capture_prepare_failed'))
-                    if not reply or reply[0] is not True:errors.append(side)
-                except Exception:errors.append(side)
-            if errors:raise ValueError(str(exc)+'；部分停止未确认：'+','.join(errors)) from exc
+        if request.get('operation') in ('move_zero','move_trajectory'):
+            try:halt_preparation(backend,request['id'],'capture_prepare_failed')
+            except Exception as halt_error:raise ValueError(str(exc)+'；'+str(halt_error)) from exc
         raise
 
 
@@ -43,11 +63,8 @@ def _stream_operation(backend, request):
     if request.get('operation')=='halt_park':
         from xr_lerobot.artifacts import safe_id
         rid=safe_id(request['id'])
-        if not rid.startswith('park-'):raise ValueError('只能停止本轮回零')
-        for side in ('left','right'):
-            reply=backend.call('Halt','(ss)',(rid+'-'+side,'capture_prepare_cancelled'))
-            if not reply or reply[0] is not True:raise ValueError('停止回零未确认：'+str(reply))
-        return {'accepted':True}
+        if not rid.startswith(('park-','ret-')):raise ValueError('只能停止本轮准备运动')
+        return halt_preparation(backend,rid,'capture_prepare_cancelled')
     # Stopping never depends on calibration files, state freshness or model bindings.
     if request.get('operation')=='stream_finish':
         from xr_lerobot.artifacts import safe_id
@@ -65,6 +82,7 @@ def _stream_operation(backend, request):
     # every target and its feedback at 50Hz; explicit snapshots still read fresh state.
     state=getattr(backend,'stream_state',None) if request.get('operation')=='stream_update' else None
     if state is None:
+        backend.snapshot_monotonic_s=time.monotonic()
         state=json.loads(backend.call("GetState")[0]);backend.stream_state=state
     profile=Path("/etc/xr-arm/arm-calibration.json").read_bytes()
     current=contract(profile)
@@ -82,7 +100,7 @@ def _stream_operation(backend, request):
         ids=[active.get(side,{}).get('request_id') if active.get(side) else None for side in ('left','right')]
         bases=[v.rsplit('-',1)[0] if v else None for v in ids]
         grippers={g.get('side'):g for g in state.get('grippers',[]) if isinstance(g,dict)}
-        return {'contract':current,'position_rad':[by_name[n].get('joint_position_rad') for n in JOINT_NAMES],
+        return {'contract':current,'snapshot_monotonic_s':backend.snapshot_monotonic_s,'position_rad':[by_name[n].get('joint_position_rad') for n in JOINT_NAMES],
             'valid':all(by_name[n].get('valid') for n in JOINT_NAMES),
             'feedback_age_s':max(by_name[n].get('feedback_age_us',-1) for n in JOINT_NAMES)/1e6,
             'stream_protocol':1,'stream_velocity_protocol':state.get('stream_velocity_protocol',0),'active_id':bases[0] if bases[0] and bases[0]==bases[1] else None,
@@ -100,22 +118,12 @@ def _stream_operation(backend, request):
         velocity=finite(request.get("velocity",.17));timeout=int(request.get('timeout_ms',20000))
         if not .01745329252<=velocity<=.1745329252 or not 500<=timeout<=60000:raise ValueError('回零速度/超时参数错误')
         results=[]
-        def check_park_cancel():
-            cancel=request.get('cancel_file')
-            if cancel and Path(cancel).exists():
-                errors=[]
-                for side in ('left','right'):
-                    try:
-                        reply=backend.call('Halt','(ss)',(request['id']+'-'+side,'capture_prepare_cancelled'))
-                        if not reply or reply[0] is not True:errors.append(side)
-                    except Exception:errors.append(side)
-                raise ValueError('回零已取消'+('，部分停止未确认：'+','.join(errors) if errors else ''))
         for side in ('left','right'):
-            check_park_cancel()
+            check_preparation_cancel(backend,request)
             rid=request['id']+'-'+side
             rows=[[i+1,0.,velocity,by_name[f'{side}_joint_{i+1}']['rated_effort_nm']] for i in range(7)]
             reply=backend.call('MoveJoints','(ssa(yddd)bu)',(rid,side,rows,True,timeout))
-            check_park_cancel()
+            check_preparation_cancel(backend,request)
             if not reply or not reply[0]:raise ValueError('Driver1拒绝回零 '+side+': '+str(reply))
             results.append({'side':side,'accepted':True,'code':reply[1]})
         # MoveJoints是异步的:轮询到双臂命令结束且实际到达0°附近才返回,
@@ -123,7 +131,7 @@ def _stream_operation(backend, request):
         import time as _time
         deadline=_time.monotonic()+timeout/1000.+5.
         while _time.monotonic()<deadline:
-            check_park_cancel()
+            check_preparation_cancel(backend,request)
             state=json.loads(backend.call('GetState')[0])
             active=state.get('active_commands',{})
             if all(not active.get(s) for s in ('left','right')):
@@ -150,6 +158,7 @@ def _stream_operation(backend, request):
         clamped=0
         results=[];longest=0.
         for side in ('left','right'):
+            check_preparation_cancel(backend,request)
             wp=sides[side]
             times=[finite(t) for t in wp.get('times',[])]
             positions=[[finite(v) for v in row] for row in wp.get('positions',[])]
@@ -167,6 +176,7 @@ def _stream_operation(backend, request):
             # 用普通类型串ad并直接传list(线上签名=ssadadadbu)。
             reply=backend.call('ExecuteTrajectory','(ssadadadbu)',
                 (request['id']+'-'+side,side,times,flat,feed,True,timeout))
+            check_preparation_cancel(backend,request)
             if not reply or reply[0] is not True:
                 raise ValueError('Driver1拒绝轨迹 '+side+': '+str(reply[2] if len(reply)>2 else reply))
             results.append({'side':side,'accepted':True,'code':reply[1]})
@@ -174,6 +184,7 @@ def _stream_operation(backend, request):
         import time as _time
         deadline=_time.monotonic()+longest+20.
         while _time.monotonic()<deadline:
+            check_preparation_cancel(backend,request)
             state=json.loads(backend.call('GetState')[0])
             if all(not state.get('active_commands',{}).get(s) for s in ('left','right')):
                 off=max(abs(j.get('joint_position_rad',1.)-sides[j['side']]['positions'][-1][j['index']-1])

@@ -22,6 +22,17 @@ def platform(tmp_path,role='collector',**extra):return Platform(tmp_path,{'role'
 def body(seq=1,**extra):return {'seq':seq,'joint_names':JOINT_NAMES,'position_rad':[.02]*14,'unit':'rad','leader_profile_version':'leader-v1','mapping_version':'map-v1',**extra}
 
 
+def test_policy_trace_retains_accepted_gripper_targets_with_async_audit(tmp_path):
+    p=platform(tmp_path);e=Execution(p);s=e.begin(SPEC|{'source':'policy'},'admin','policy-trace')
+    assert e.audit is not None
+    for sequence,opening in enumerate(([1.,1.],[.2,1.],[0.,1.]),1):
+        ack=e.update(s['id'],body(sequence,gripper_position=opening),'admin')
+        assert ack['gripper_position']==opening
+    e.stop(s['id'],'admin')
+    rows=[json.loads(line) for line in (p.var/'jobs'/s['id']/'accepted-actions.jsonl').read_text().splitlines()]
+    assert [r['gripper_position'][0] for r in rows]==[1.,.2,0.]
+
+
 def test_execution_ownership_retries_restart(tmp_path):
     p=platform(tmp_path);clock=[10.];e=Execution(p,clock=lambda:clock[0]);s=e.begin(SPEC,'peer','key')
     assert s['execution'] is False
@@ -106,8 +117,14 @@ def test_policy_sender_uses_same_stream(tmp_path):
         def __init__(self,*a):pass
         def predict(self,obs,task):assert obs['valid'] and task=='test';return [[.01]*14,[.02]*14]
         def close(self):pass
-    spec={'mode':'rehearsal','source':'policy','model_id':mid,'task':'test','duration_s':.3,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
-    j,_=p.new_job('follow-control',spec);run(p,j,policy_factory=Policy)
+    spec={'mode':'rehearsal','source':'policy','model_id':mid,'task':'test','duration_s':2.,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
+    j,_=p.new_job('follow-control',spec);target=LocalTarget(p);original_update=target.update
+    def update(sid,payload):
+        ack=original_update(sid,payload)
+        if payload['position_rad']==[.02]*14:p.stops[j['id']].set()
+        return ack
+    target.update=update
+    run(p,j,target_factory=lambda:target,policy_factory=Policy)
     assert p.db.get('job',j['id'])['result']['sent']==2
 
 
@@ -165,6 +182,17 @@ def test_export_alignment_matches_recorder_and_skips_bad_frame(tmp_path):
     ts=[f['timestamp_s'] for r in runs for f in r]
     assert rows[1]['timestamp_s'] not in ts and rows[2]['timestamp_s'] in ts
     assert ts==pytest.approx([.4,.6]) and all(len(r)>=2 for r in runs)
+
+
+@pytest.mark.parametrize('times,expected', [([0,.2,4,4.2],[[0,.2],[4,4.2]]),
+    ([0,.2,.6000000001,.8],[[0,.2,.6000000001,.8]])])
+def test_export_never_compresses_missing_snapshot_time_gap(tmp_path,times,expected):
+    p=platform(tmp_path,'trainer');a=expert_fixture(p,'a')
+    rows=[json.loads(l) for l in (a/'observations.jsonl').read_text().splitlines()]
+    for row,t in zip(rows,times):row['timestamp_s']=t
+    (a/'observations.jsonl').write_text(''.join(json.dumps(v)+'\n' for v in rows))
+    _,runs=inspect(a,verify_files=False)
+    assert [[r['timestamp_s'] for r in run] for run in runs]==expected
 
 
 def test_sender_cancel_does_not_leave_active_session(tmp_path):
@@ -577,3 +605,448 @@ def test_inspect_fast_path_skips_hash(tmp_path):
     (a/'frames/left/0.jpg').write_bytes(b'corrupted')
     with pytest.raises(ValueError,match='哈希'):bundle([a,b])
     assert len(bundle([a,b],verify_files=False))==2
+
+
+def test_hardware_observation_prefers_ros_feed(tmp_path,monkeypatch):
+    # 2026-11-03 用户要求:策略观测优先ROS直订阅(与录制同一条feed);未订阅时
+    # 先补开订阅再取帧,帧龄用采集时刻估计,不再走HTTP。
+    from xr_lerobot import follow_driver,camera_feed
+    import base64 as _b64
+    p=platform(tmp_path);jpeg=b'\xff\xd8ros-frame'
+    class Driver:
+        def __init__(self,p):pass
+        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14,
+            'gripper_feedback_age_s':[.05,.05],'gripper_valid':[True,True],'gripper_opening':[.2,.8]}
+        def close(self):pass
+    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
+    class Feed:
+        def __init__(self):self.subscribed=0
+        def set_subscription(self,on,timeout=3.0):
+            if on:self.subscribed+=1
+        def frame(self,camera,timeout=1.5):
+            if self.subscribed==0:return None  # 未订阅:首次取帧失败,触发补开
+            return {'jpeg':jpeg,'seq':1,'stamp_ns':0,'recv_mono':time.monotonic()-.01,'pipeline_s':.02}
+    feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
+    obs=follow_driver.hardware_observation(p,['left'])
+    assert obs['observation_transport']=='ros' and feed.subscribed==1
+    assert _b64.b64decode(obs['images']['left'])==jpeg
+    assert 0.<=obs['image_age_s']['left']<=.2
+    assert obs['gripper_feedback_age_s'][0]>=.05  # elapsed计入夹爪龄
+
+
+def test_hardware_observation_falls_back_to_http_without_feed(tmp_path,monkeypatch):
+    # feed不可用时回退HTTP控制台缓存,行为与旧路径一致
+    from xr_lerobot import follow_driver,camera_feed
+    import xr_lerobot.follow_execution_api as fea
+    p=platform(tmp_path,console_url='http://127.0.0.1:8088')
+    monkeypatch.setattr(camera_feed,'ensure',lambda p:None)
+    class Driver:
+        def __init__(self,p):pass
+        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14}
+        def close(self):pass
+    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
+    class Reply:
+        headers={'X-XR-Frame-Age':'0'}
+        content=b'\xff\xd8httpjpeg'
+        def raise_for_status(self):pass
+    class Client:
+        def __init__(self,**k):pass
+        def __enter__(self):return self
+        def __exit__(self,*a):return False
+        def get(self,path):return Reply()
+    monkeypatch.setattr(fea.httpx,'Client',Client)  # 全局同一httpx模块,惰性导入同样生效
+    obs=follow_driver.hardware_observation(p,['left'])
+    assert obs['observation_transport']=='http' and obs['images']['left']
+
+
+@pytest.mark.parametrize('age,valid,passes',[(.01,True,True),(.3,True,False),(.01,False,False)])
+def test_processed_images_keep_fresh_state_and_reject_bad_gripper(tmp_path,monkeypatch,age,valid,passes):
+    from xr_lerobot import follow_driver
+    from xr_lerobot.policy_schema import feedback
+    clock=[10.]
+    monkeypatch.setattr(follow_driver,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+    def resize(jpeg,size):clock[0]+=.1;return jpeg
+    monkeypatch.setattr(follow_driver,'_resize_jpeg',resize)
+    class Driver:
+        def __init__(self,p):pass
+        def snapshot(self):
+            assert clock[0]==pytest.approx(10.3)
+            clock[0]+=.01
+            return {'valid':True,'feedback_age_s':.01,'gripper_valid':[valid,valid],
+                'gripper_feedback_age_s':[age,age],'gripper_opening':[.2,.8]}
+        def close(self):clock[0]+=.01
+    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
+    obs=follow_driver._finish_observation(platform(tmp_path),{n:b'jpeg' for n in ['left','right','head']},
+        {n:.02 for n in ['left','right','head']},10.,10.,'ros',(640,480))
+    assert obs['image_age_s']['left']==pytest.approx(.33)
+    assert obs['gripper_feedback_age_s']==pytest.approx([age+.01,age+.01])
+    if passes:assert feedback(obs)==[.2,.8]
+    else:
+        with pytest.raises(ValueError,match='夹爪反馈'):feedback(obs)
+
+
+@pytest.mark.parametrize('transient',[False,True,'image'])
+def test_policy_observe_only_never_restores_or_creates_execution(tmp_path,monkeypatch,transient):
+    from xr_lerobot.policy_schema import feedback
+    from xr_lerobot import follow_sender
+    monkeypatch.setattr(follow_sender,'validate_model',lambda *args:16)
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    contract=FakeDriver().contract
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],
+        'action_schema':{'shape':[16]},'action_contract':contract,'environment':{'lift_position_m':1.2}}))
+    calls=[]
+    class Target:
+        def observation(self,*a):
+            calls.append('observe')
+            return {'valid':True,'contract':contract,'position_rad':[0.]*14,
+                'gripper_valid':[True,True],'gripper_source_feedback_age_s':[.01,.01],
+                'image_age_s':{'left':1.2 if transient=='image' and calls.count('observe')==1 else .01},
+                'gripper_feedback_age_s':([1.2,1.2] if transient is True and calls.count('observe')==1 else [.01,.01]),'gripper_opening':[.2,.8]}
+        def close(self):calls.append('close')
+        def __getattr__(self,name):raise AssertionError('Must not call '+name)
+    class Policy:
+        def __init__(self,*a):pass
+        def predict(self,obs,task):return [[.01]*14+feedback(obs)]
+        def close(self):calls.append('policy-close')
+    spec={'source':'policy','mode':'hardware','observe_only':True,'model_id':'m','record':False,
+        'task':'test','cameras':['left'],'fps':5,'duration_s':.01}
+    job,_=p.new_job('follow-control',spec);run(p,job,target_factory=Target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='SUCCEEDED' and done['result']['execution'] is False
+    assert done['result']['sent']==0 and done['result']['inference_chunks']==1
+    assert calls==['observe']*(2 if transient else 1)+['policy-close','close']
+
+
+def test_policy_preflight_failure_prevents_restoring_pose(tmp_path):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    contract=FakeDriver().contract
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],
+        'action_contract':contract,'environment':{'lift_position_m':1.2}}))
+    class Target:
+        def observation(self,*a):return {'valid':True,'contract':contract}
+        def close(self):pass
+        def __getattr__(self,name):raise AssertionError('Must not call '+name)
+    class Policy:
+        def __init__(self,*a):pass
+        def predict(self,*a):raise ValueError('推理未反归一化或失败: bad model')
+        def close(self):pass
+    spec={'source':'policy','mode':'hardware','model_id':'m','task':'test','cameras':['left'],'fps':5}
+    job,_=p.new_job('follow-control',spec);run(p,job,target_factory=Target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='FAILED' and 'bad model' in done['error']
+
+
+def test_first_slow_chunk_reports_timing_without_unbound_variable(tmp_path,monkeypatch):
+    from xr_lerobot import follow_sender
+    real_monotonic=time.monotonic;offset=[0.]
+    monkeypatch.setattr(follow_sender,'time',SimpleNamespace(monotonic=lambda:real_monotonic()+offset[0]))
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[]}))
+    class Policy:
+        def __init__(self,*a):self.n=0
+        def predict(self,*a):
+            self.n+=1
+            if self.n==1:offset[0]+=2.1
+            return [[.01]*14]
+        def close(self):pass
+    spec={'mode':'rehearsal','source':'policy','local':True,'model_id':'m','task':'test',
+        'duration_s':.05,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
+    job,_=p.new_job('follow-control',spec);run(p,job,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='SUCCEEDED',done.get('error')
+    assert '推理 2.10s' in (p.var/'jobs'/job['id']/'output.log').read_text()
+
+
+
+def test_peer_observation_counts_transit_without_cross_machine_clocks(monkeypatch):
+    from xr_lerobot import follow_sender
+    clock=iter([10.,10.15]);monkeypatch.setattr(follow_sender,'time',SimpleNamespace(monotonic=lambda:next(clock)))
+    target=follow_sender.PeerTarget.__new__(follow_sender.PeerTarget)
+    target.mode='hardware';target.session_id=None
+    target.call=lambda query:{'observation_elapsed_s':.1,'gripper_feedback_age_s':[.01,.02],
+        'feedback_age_s':.01,'image_age_s':{'left':.1}}
+    obs=target.observation(['left'])
+    assert obs['gripper_feedback_age_s']==pytest.approx([.06,.07])
+    assert obs['image_age_s']['left']==pytest.approx(.15)
+
+
+def test_observation_feed_idle_expiry_keeps_active_recording(monkeypatch):
+    from xr_lerobot import camera_feed
+    from pathlib import Path
+    p=SimpleNamespace(root=Path('/tmp'),follow_execution=SimpleNamespace(live_id='recording'))
+    feed=camera_feed.CameraFeed(p);calls=[];feed.set_subscription=lambda on:calls.append(on)
+    feed.last_observation_at=10.;monkeypatch.setattr(camera_feed,'time',SimpleNamespace(monotonic=lambda:21.))
+    feed.expire_observation();assert calls==[]
+    p.follow_execution.live_id=None;feed.expire_observation()
+    assert calls==[False] and feed.last_observation_at is None
+    feed.expire_observation();assert calls==[False]
+
+
+@pytest.mark.parametrize('source,received,valid,passes',[(.02,.35,True,True),(.25,.35,True,False),(.02,1.1,True,False),(.02,.35,False,False)])
+def test_inference_checks_source_and_pipeline_ages_independently(source,received,valid,passes):
+    from xr_lerobot.policy_schema import inference_feedback,feedback
+    obs={'gripper_source_feedback_age_s':[source,source],'gripper_feedback_age_s':[received,received],
+        'gripper_valid':[valid,valid],'gripper_opening':[.2,.8]}
+    if passes:assert inference_feedback(obs)==[.2,.8]
+    else:
+        with pytest.raises(ValueError):inference_feedback(obs)
+    # Training remains on the stricter sample alignment contract.
+    with pytest.raises(ValueError):feedback(obs)
+
+
+
+def test_camera_reopens_subscription_with_old_cached_frames_after_return(tmp_path,monkeypatch):
+    from xr_lerobot import follow_driver,camera_feed
+    p=platform(tmp_path)
+    class Feed:
+        subscribed=False
+        def set_subscription(self,on,timeout=3.):self.subscribed=on
+        def frame(self,name,timeout=.4):
+            return {'jpeg':b'\xff\xd8ros-frame','recv_mono':time.monotonic()-(.01 if self.subscribed else 30.),'pipeline_s':.02}
+    feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
+    class Driver:
+        def __init__(self,p):pass
+        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14}
+        def close(self):pass
+    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
+    import httpx
+    def no_http(*a,**kw):raise AssertionError('Old ROS cache must resubscribe instead of using HTTP')
+    monkeypatch.setattr(httpx,'Client',no_http)
+    obs=follow_driver.hardware_observation(p,['left','right','head'])
+    assert feed.subscribed and obs['observation_transport']=='ros'
+    assert max(obs['image_age_s'].values())<.2
+
+
+@pytest.mark.parametrize('begin_delay,infer_s,duration',[(2.3,.65,1.6),(0.,2.1,4.4)])
+def test_hardware_policy_samples_after_begin_and_refreshes_lease_while_computing(tmp_path,monkeypatch,begin_delay,infer_s,duration):
+    from xr_lerobot import follow_sender
+    real_monotonic=time.monotonic;offset=[0.]
+    monkeypatch.setattr(follow_sender,'time',SimpleNamespace(monotonic=lambda:real_monotonic()+offset[0]))
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir();contract=FakeDriver().contract
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract}))
+    events=[];accepted=[]
+    class Target:
+        began=False
+        def home(self,rid):raise AssertionError('Policy must never call direct zero')
+        def driver_state(self):events.append('home-verified');return {'valid':True,'position_rad':[0.]*14}
+        def observation(self,*args):
+            events.append('observation_after_begin' if self.began else 'preflight')
+            return {'valid':True,'contract':contract,'position_rad':[0.]*14}
+        def begin(self,*args):
+            events.append('begin');offset[0]+=begin_delay;self.began=True;self.last=real_monotonic()
+            return {'id':'session','last_target_rad':[0.]*14}
+        def update(self,sid,body):
+            assert real_monotonic()-self.last<1.,'native TTL expired while waiting/playing'
+            self.last=real_monotonic();accepted.append(body)
+            return {'seq':body['seq']}
+        def stop(self,sid):return {'state':'STOPPED'}
+        def close(self):pass
+    target=Target()
+    class Policy:
+        def __init__(self,*args):pass
+        def predict(self,*args):
+            if target.began:time.sleep(infer_s)
+            return [[.01]*14+[.4,.6]]
+        def close(self):pass
+    spec={'mode':'hardware','source':'policy','model_id':'m','task':'test','duration_s':duration,
+        'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
+    job,_=p.new_job('follow-control',spec)
+    run(p,job,target_factory=lambda:target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='SUCCEEDED',done.get('error')
+    assert done['result']['sent']>=1 and done['result']['held_updates']>=2
+    assert events[:4]==['preflight','home-verified','begin','observation_after_begin']
+    assert any(body.get('phase')=='aligning' for body in accepted)
+    assert any(body['position_rad']==[.01]*14 for body in accepted)
+    first_action=next(i for i,body in enumerate(accepted) if body['position_rad']==[.01]*14)
+    assert all(body.get('gripper_position')==[.4,.6] for body in accepted[first_action:])
+
+
+@pytest.mark.parametrize('values,expected',[([-.50390625,.61],[0.,.61]),([1.51,-.51],[1.,0.]),([0.,1.],[0.,1.])])
+def test_policy_regression_grippers_project_to_physical_interval(values,expected):
+    from xr_lerobot.policy_schema import project_policy_grippers
+    assert project_policy_grippers(values)==expected
+
+@pytest.mark.parametrize('values',[[float('nan'),.5],[float('inf'),.5],[.5]])
+def test_policy_regression_grippers_reject_nonfinite_or_wrong_shape(values):
+    from xr_lerobot.policy_schema import project_policy_grippers
+    with pytest.raises(ValueError):project_policy_grippers(values)
+
+
+@pytest.mark.parametrize('home_ok,valid_origin,reaches_work',[(True,True,True),(False,True,True),(True,False,True),(True,True,False)])
+def test_policy_requires_home_before_environment_trajectory_and_execution(tmp_path,home_ok,valid_origin,reaches_work):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir();contract=FakeDriver().contract
+    traj={side:{'positions':[[0. if valid_origin else .3]*6+[0.],[.2]*7],'times':[0.,1.]} for side in ('left','right')}
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract,
+        'environment':{'lift_position_m':1.2,'return_trajectory':traj}}))
+    events=[]
+    class Target:
+        at_home=False;at_work=False
+        def observation(self,*args):return {'valid':True,'contract':contract}
+        def home(self,rid):raise AssertionError('Policy must never call direct zero')
+        def driver_state(self):
+            events.append('state')
+            return {'valid':True,'position_rad':[.2 if self.at_work else 0. if self.at_home else .2]*14}
+        def body_restore(self,body):assert self.at_home;events.append('environment')
+        def return_safe(self,sides,rid):
+            if rid.startswith('ret-home-'):
+                events.append('home');self.at_home=home_ok
+                assert all(sides[side]['positions'][-1]==[0.]*7 for side in sides)
+                return {'accepted':True}
+            assert self.at_home and rid.startswith('ret-');events.append('trajectory');self.at_work=reaches_work
+            assert all(sides[side]['positions'][0]==[0.]*7 for side in sides)
+            return {'accepted':True}
+        def begin(self,*args):
+            assert self.at_work;events.append('begin');return {'id':'session','last_target_rad':[.2]*14}
+        def update(self,sid,body):return {'seq':body['seq']}
+        def stop(self,sid):return {'state':'STOPPED'}
+        def close(self):pass
+    class Policy:
+        def __init__(self,*args):pass
+        def predict(self,*args):return [[.21]*14]
+        def close(self):pass
+    spec={'mode':'hardware','source':'policy','model_id':'m','task':'test','duration_s':.05,
+        'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
+    job,_=p.new_job('follow-control',spec);run(p,job,target_factory=Target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    if home_ok and valid_origin and reaches_work:
+        assert done['state']=='SUCCEEDED',done.get('error')
+        assert events.index('home')<events.index('environment')<events.index('trajectory')<events.index('begin')
+        assert done['home_verified'] is True
+        assert done['work_pose_verified'] is True
+    elif home_ok and valid_origin and not reaches_work:
+        assert done['state']=='FAILED' and '尚未到达模型作业姿态' in done['error']
+        assert 'begin' not in events and done['work_pose_verified'] is False
+    else:
+        assert done['state']=='FAILED' and 'HOME' in done['error']
+        assert 'trajectory' not in events and 'begin' not in events
+        if not home_ok:assert 'environment' not in events
+
+
+@pytest.mark.parametrize('stop_confirmed',[True,False])
+def test_cancelling_policy_home_reaches_preparation_stop(tmp_path,stop_confirmed):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir();contract=FakeDriver().contract
+    trajectory={side:{'positions':[[0.]*7,[.2]*7],'times':[0.,1.]} for side in ('left','right')}
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract,'environment':{'position_rad':[.2]*14,'robot_return_trajectory':trajectory}}))
+    cancel=threading.Event();events=[]
+    class Target:
+        def observation(self,*args):return {'valid':True,'contract':contract}
+        def driver_state(self):return {'valid':True,'position_rad':[.2]*14}
+        def return_safe(self,sides,rid):
+            events.append(('home',rid))
+            p.stops[job['id']].set()
+            assert cancel.wait(5),'cancel did not reach hardware preparation'
+            raise ValueError('回零已取消')
+        def cancel_preparation(self,rid):
+            events.append(('stop',rid));cancel.set();return {'accepted':True,'stopped':stop_confirmed}
+        def close(self):pass
+        def __getattr__(self,name):raise AssertionError('Must not call '+name)
+    class Policy:
+        def __init__(self,*args):pass
+        def predict(self,*args):return [[0.]*14]
+        def close(self):pass
+    spec={'mode':'hardware','source':'policy','model_id':'m','task':'test','cameras':['left'],'fps':5}
+    job,_=p.new_job('follow-control',spec)
+    run(p,job,target_factory=Target,policy_factory=Policy)
+    assert p.db.get('job',job['id'])['state']==('CANCELLED' if stop_confirmed else 'FAILED')
+    assert events==[('home','ret-home-'+job['id'][:16]),('stop','ret-home-'+job['id'][:16])]
+
+
+
+def test_stop_during_home_verification_prevents_peripheral_restore(tmp_path):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir();contract=FakeDriver().contract
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract,'environment':{'lift_position_m':1.2}}))
+    class Target:
+        def observation(self,*args):return {'valid':True,'contract':contract}
+        def home(self,rid):return {'accepted':True}
+        def driver_state(self):p.stops[job['id']].set();return {'valid':True,'position_rad':[0.]*14}
+        def close(self):pass
+        def __getattr__(self,name):raise AssertionError('Must not start '+name)
+    class Policy:
+        def __init__(self,*args):pass
+        def predict(self,*args):return [[0.]*14]
+        def close(self):pass
+    job,_=p.new_job('follow-control',{'mode':'hardware','source':'policy','model_id':'m','task':'test','cameras':['left'],'fps':5})
+    run(p,job,target_factory=Target,policy_factory=Policy)
+    assert p.db.get('job',job['id'])['state']=='CANCELLED'
+
+
+
+def test_preparation_stop_keeps_slot_until_original_call_has_finished(tmp_path,monkeypatch):
+    from xr_lerobot import follow_execution_api as api
+    p=platform(tmp_path);engine=Execution(p);p.follow_execution=engine
+    p.park_active=('ret-test','owner');p.preparation_running={'ret-test'}
+    class Driver:
+        def __init__(self,p):pass
+        def call(self,*a,**kw):return {'accepted':True,'stopped':True}
+        def snapshot(self):return {'state':{'active_commands':{}}}
+        def close(self):pass
+    monkeypatch.setattr(api,'SystemDriver',Driver)
+    assert api.stop_preparation(p,{'request_id':'ret-test'},'owner')['stopped'] is True
+    assert p.park_active==('ret-test','owner')
+    api.release_preparation(p,engine,Driver(p),'ret-test')
+    assert p.park_active is None and not p.preparation_running
+
+
+def test_unconfirmed_preparation_release_keeps_execution_blocked(tmp_path):
+    from xr_lerobot.follow_execution_api import release_preparation
+    p=platform(tmp_path);engine=Execution(p)
+    p.park_active=('ret-test','owner');p.preparation_running={'ret-test'}
+    class Driver:
+        def snapshot(self):return {'state':{'active_commands':{'left':{'request_id':'ret-test-left'}}}}
+        def close(self):pass
+    with pytest.raises(ValueError,match='停止未确认'):release_preparation(p,engine,Driver(),'ret-test')
+    assert p.park_active==('ret-test','owner') and not p.preparation_running
+
+
+def test_capture_control_work_pose_merges_over_session_scope(tmp_path):
+    # 2026-11-04 旧姿态复用:control()携带的work_pose缺夹爪初态(旧姿态)时按
+    # 字段合并进会话scope,不再整份替换导致apply_scope以"需要左右夹爪开度"
+    # 拒绝整个capture-control——会话开始时已带夹爪,增量更新保留兜底。
+    p=platform(tmp_path);e=Execution(p)
+    p.ros_transport=SimpleNamespace(ready=True)
+    spec=SPEC|{'handheld_capture':True,'continuous':True,'speed_mode':'source','transport':'ros2','velocity_mode':'adaptive',
+        'active_side':'left','work_pose':{'position_rad':[.1]*14,'gripper_opening':[.3,.6]}}
+    s=e.begin(spec,'peer','scope');sid=s['id']
+    goal=[0.]*14;goal[6]=.5;goal[13]=.5
+    e.capture_control(sid,{'action':'resume','event_id':'legacy','position_rad':goal,
+        'work_pose':{'position_rad':[.12]*14}},'peer')  # 旧姿态:无gripper_opening
+    wp=e.get(sid,'peer')['spec']['work_pose']
+    assert wp['gripper_opening']==[.3,.6] and wp['position_rad']==[.12]*14  # 合并:夹爪保留,新字段生效
+    e.close()
+
+
+def test_policy_playback_respects_selected_velocity_without_changing_goals():
+    from xr_lerobot.follow_sender import policy_action_intervals
+    goals=[[.05]*14+[0.,1.],[.1]*14+[1.,0.]]
+    original=copy.deepcopy(goals)
+    assert policy_action_intervals(goals,[0.]*14,.2,.05)==pytest.approx([1.,1.])
+    assert goals==original
+    assert policy_action_intervals([[0.]*14+[1.,0.]],[0.]*14,.2,.05)==[.2]
+    assert policy_action_intervals([[.01]*14],[0.]*14,.4,.05)==[.4]
+    for invalid in [0.,-1.,float('nan')]:
+        with pytest.raises(ValueError):policy_action_intervals(goals,[0.]*14,.2,invalid)
+
+
+def test_retimed_policy_wait_renews_ttl_and_cancel_skips_next_waypoint(tmp_path):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[]}))
+    target=LocalTarget(p);accepted=[]
+    original=target.update
+    def update(sid,b):
+        result=original(sid,b);accepted.append(b)
+        if len(accepted)==6:p.stops[job['id']].set()
+        return result
+    target.update=update
+    class Policy:
+        def __init__(self,*a):pass
+        def predict(self,*a):return [[.05]*14,[.1]*14,[.15]*14]
+        def close(self):pass
+    spec={'mode':'rehearsal','source':'policy','local':True,'model_id':'m','task':'test','duration_s':4.,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':100}
+    job,_=p.new_job('follow-control',spec);run(p,job,target_factory=lambda:target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='CANCELLED',done.get('error')
+    assert done['result']['sent']==1 and done['result']['held_updates']>=5
+    assert done['policy_playback_points']==2 and done['policy_predicted_points']==3
+    assert len(accepted)==6 and all(b['position_rad']==[.05]*14 for b in accepted)
+    assert done['result']['session_state']=='STOPPED' and target.engine.driver is None
