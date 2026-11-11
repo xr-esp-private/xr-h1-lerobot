@@ -9,6 +9,7 @@ import json
 import socket
 import threading
 import time
+import traceback
 
 TOPICS = {"left": "/left/camera/rgb", "right": "/right/camera/rgb", "head": "/head/camera/rgb"}
 # Pipeline delay estimate: (recv_mono - stamp) is [clock_offset + delay]; the
@@ -40,7 +41,8 @@ def main():
     # 订阅只在录制期间开启:3路30Hz压缩流常驻反序列化要吃掉近一个核。
     # IPC线程只置标志,由spin线程内的定时器执行图的创建/销毁(rclpy非线程安全)。
     subscriptions = []
-    desired = {"on": False}
+    # cameras=None订阅全部(录制语义)；策略观测只订所需相机，省反序列化CPU
+    desired = {"on": False, "cameras": None}
 
     def on_frame(message, name):
         recv = time.monotonic_ns()
@@ -58,16 +60,21 @@ def main():
                 # delay = current surplus over the fastest observed transit
                 s["delay_ns"] = s["raw_off"][-1] - min(s["raw_off"])
 
+    def _wanted():
+        names = desired.get("cameras")
+        return {n: t for n, t in TOPICS.items() if names is None or n in names}
+
     def apply_subscriptions():
-        if desired["on"] and not subscriptions:
-            for name, topic in TOPICS.items():
-                subscriptions.append(node.create_subscription(
+        wanted = _wanted() if desired["on"] else {}
+        current = {sub[0] for sub in subscriptions}
+        if current != set(wanted):
+            while subscriptions:
+                node.destroy_subscription(subscriptions.pop()[1])
+            for name, topic in wanted.items():
+                subscriptions.append((name, node.create_subscription(
                     CompressedImage, topic,
                     lambda m, n=name: on_frame(m, n),
-                    qos_profile_sensor_data))
-        elif not desired["on"] and subscriptions:
-            while subscriptions:
-                node.destroy_subscription(subscriptions.pop())
+                    qos_profile_sensor_data)))
 
     node.create_timer(0.1, apply_subscriptions)
 
@@ -75,7 +82,9 @@ def main():
         try:
             rclpy.spin(node)
         except Exception:
-            pass
+            traceback.print_exc()
+            # A live IPC loop with a dead ROS thread would serve stale frames forever.
+            ipc.shutdown(socket.SHUT_RDWR)
 
     threading.Thread(target=spin, daemon=True).start()
 
@@ -101,7 +110,11 @@ def main():
             continue
         if packet.get("kind") == "sub":
             desired["on"] = packet.get("on") is True
-            send({"kind": "ack", "on": desired["on"]})
+            cameras = packet.get("cameras")
+            if cameras is not None:
+                cameras = [c for c in cameras if c in TOPICS] or None
+            desired["cameras"] = cameras
+            send({"kind": "ack", "on": desired["on"], "cameras": desired["cameras"]})
             continue
         if packet.get("kind") != "frame":
             continue

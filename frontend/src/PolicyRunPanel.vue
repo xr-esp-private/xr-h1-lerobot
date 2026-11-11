@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {ref,computed,onMounted,onUnmounted} from 'vue'
 import PolicyRunMonitor from './PolicyRunMonitor.vue'
+import {policyRunParams} from './policy-run-params'
 import {api,type Item} from './platform-api'
 // 2026-11-03 用户定稿:运行面板统一——训练端=本机GPU推理+整机执行;整机端=本机执行。
 // 两端同一套UI/语义(开放时长、停止按钮、监控页、环境恢复提示)。
@@ -24,16 +25,24 @@ const envText=(m:Item|null)=>{
 }
 const modelTime=(m:Item)=>m.created_at?new Date(m.created_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'—'
 const modelLabel=(m:Item)=>sampleModel(m)?`环境验收样例（${m.policy==='smolvla'?'SmolVLA':'ACT'}） / ${m.episode_id.slice(0,12)} · ${modelTime(m)}`:`${m.dataset_task||m.episode_id.slice(0,12)} / ${m.episode_id.slice(0,12)} · ${m.policy==='smolvla'?'SmolVLA':'ACT 基线'} · ${modelTime(m)}`
-const homeArmed=ref(false),homing=ref(false),homeNote=ref('')
+const homeArmed=ref(false),homing=ref(false),homeNote=ref(''),homeRequest=ref(''),stoppingHome=ref(false)
 let homeTimer:ReturnType<typeof setTimeout>|null=null
 function armHome(){
   if(homing.value||active.value)return
   if(!homeArmed.value){homeArmed.value=true;homeNote.value='';homeTimer=setTimeout(()=>{homeArmed.value=false},6000);return}
   if(homeTimer)clearTimeout(homeTimer);homeArmed.value=false;homing.value=true;homeNote.value='正在回HOME…'
-  api('robot-home','POST',{confirm:true})
-    .then((r:any)=>{homeNote.value=r.mode==='trajectory'?'已沿作业轨迹安全回到HOME':'已回零（'+(r.note||'直线回零')+'）'})
+  homeRequest.value='ret-'+Array.from(crypto.getRandomValues(new Uint8Array(8)),v=>v.toString(16).padStart(2,'0')).join('')
+  api('robot-home','POST',{confirm:true,workspace_clear:true,request_id:homeRequest.value})
+    .then((r:any)=>{homeNote.value=r.already_parked?'当前已在 HOME':r.mode==='planned'?'已按规划路径回到 HOME':'已沿作业轨迹回到 HOME'})
     .catch((e:any)=>{homeNote.value='回HOME失败：'+e.message})
     .finally(()=>{homing.value=false})
+}
+async function stopHome(){
+  if(!homeRequest.value||stoppingHome.value)return
+  stoppingHome.value=true
+  try{await api('robot-park-stop','POST',{request_id:homeRequest.value});homeNote.value='已确认停止'}
+  catch(e:any){homeNote.value='停止未确认：'+e.message}
+  finally{stoppingHome.value=false}
 }
 async function refresh(){
   if(busy.value||monitor.value)return
@@ -58,21 +67,27 @@ function restoreRun(spec:Item){
 async function retry(){
   if(busy.value||active.value||!job.value)return
   restoreRun(job.value.spec)
+  await start(job.value.spec)
+}
+async function freshRound(){
+  if(busy.value||active.value||!job.value)return
+  restoreRun(job.value.spec)
   await start()
 }
-async function start(){
+async function start(previous?:Item){
   revision++
   busy.value=true;error.value=''
   try{
+    const runtime=policyRunParams(mode.value!=='rehearsal',previous)
     if(isTrainer.value){
       if(!target.value)throw Error('请选择目标整机')
       const obsKeys=Object.keys(chosen.value?.observation_schema||{})
       const cameras=obsKeys.filter(k=>k.startsWith('observation.images.')).map(k=>k.slice('observation.images.'.length))
       job.value=await api('follow-jobs','POST',{target_device_id:target.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',source:'policy',
         model_id:model.value,task:task.value||chosen.value?.dataset_task||undefined,cameras:cameras.length?cameras:['left'],
-        fps:5,ttl_ms:1000,record:false,confirm:confirmed.value,open_ended:true})
+        fps:5,ttl_ms:1000,record:false,confirm:confirmed.value,...runtime})
     }else{
-      job.value=await api('local-policy-jobs','POST',{model_id:model.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',task:task.value||undefined,confirm:confirmed.value})
+      job.value=await api('local-policy-jobs','POST',{model_id:model.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',task:task.value||undefined,confirm:confirmed.value,...runtime})
     }
     monitor.value=true
   }catch(e:any){error.value=e.message}finally{revision++;busy.value=false}
@@ -89,7 +104,7 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
 
 <template><section class="panel">
   <div class="section-title"><h3>运行模型</h3><span class="pill">{{isTrainer?'本机推理 · 整机执行':'整机执行 · 本机推理'}}</span></div>
-  <p class="muted">{{isTrainer?'相机观测与执行在整机，推理在本机，页面显示实际观测与推理耗时。':'整机加载模型在本机完成观测与推理，不依赖训练端在线。'}}启动后持续运行，直到按下"停止运行"。真机运行前先验证真实观测和模型，再回HOME并确认到位，随后按采集环境恢复升降与头部，手臂沿已录作业轨迹回位后直接执行（无对齐阶段）。</p>
+  <p class="muted">{{isTrainer?'相机观测与执行在整机，推理在本机，页面显示实际观测与推理耗时。':'整机加载模型在本机完成观测与推理，不依赖训练端在线。'}}启动后持续运行，直到按下"停止运行"。新的真机任务使用运动中持续观测与推理、每块16点交接；先恢复升降与头部，再从当前位置就近接入已录作业轨迹。持续运行不代表自动识别每轮完成；需要下一轮时，停止后重新启动回到示教起点。</p>
   <div class="form-row">
     <label v-if="isTrainer">目标整机<select v-model="target" :disabled="active">
       <option value="" disabled>选择已配对整机</option>
@@ -107,25 +122,26 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
   </div>
   <label v-if="chosen&&!sampleModel(chosen)&&chosen.policy==='smolvla'">任务文字（SmolVLA 用）<input v-model="task" maxlength="500" :placeholder="chosen.dataset_task||'默认为训练任务'"></label>
   <div v-if="chosen&&mode==='hardware'" class="note" :class="{warn:!envText(chosen)}">
-    <template v-if="envText(chosen)"><strong>将自动恢复采集环境：{{envText(chosen)}}</strong><span>（先回HOME并确认到位，再升降和头部{{chosen.environment?.return_trajectory?'，手臂沿已录作业轨迹回位':''}}；整机需先处于回零/HOME 位置）</span></template>
+    <template v-if="envText(chosen)"><strong>将自动恢复采集环境：{{envText(chosen)}}</strong><span>（恢复升降和头部后就近接入{{chosen.environment?.return_trajectory?'，手臂沿已录作业轨迹回位':''}}；无需先手动回HOME）</span></template>
     <template v-else><strong>此模型未记录采集环境</strong><span> —— 无法自动恢复升降/头部。请人工把升降和头部调回采集时的位置后再真机运行。</span></template>
   </div>
-  <p v-if="mode==='hardware'&&!active"><label class="inline-check"><input v-model="confirmed" type="checkbox"> 已确认回HOME及作业轨迹空间清空，本次运行将驱动真实机械臂</label></p>
+  <p v-if="mode==='hardware'&&!active"><label class="inline-check"><input v-model="confirmed" type="checkbox"> 已确认接入路径及作业轨迹空间清空，本次运行将驱动真实机械臂</label></p>
   <div class="form-row">
     <template v-if="active">
       <button class="danger" :disabled="stopping" @click="stopRun">{{stopping?'正在停止…':'■ 停止运行'}}</button>
       <button class="secondary" @click="monitor=true">实时监控 · {{job!.state}}</button>
     </template>
     <template v-else>
-      <button :disabled="busy||!model||(mode==='hardware'&&!confirmed)||(isTrainer&&!target)" @click="start">{{busy?'正在启动…':mode==='hardware'?'真机运行':mode==='observe'?'开始真实观测推理':'开始演练'}}</button>
+      <button :disabled="busy||!model||(mode==='hardware'&&!confirmed)||(isTrainer&&!target)" @click="start()">{{busy?'正在启动…':mode==='hardware'?'真机运行':mode==='observe'?'开始真实观测推理':'开始演练'}}</button>
       <button v-if="job" class="secondary" @click="monitor=true">查看上次任务 · {{job.state}}</button>
       <button class="secondary" @click="refresh">刷新状态</button>
     </template>
   </div>
   <div v-if="!active&&!isTrainer" class="form-row" style="margin-top:4px">
-    <button class="secondary" :class="{danger:homeArmed}" :disabled="homing" @click="armHome">{{homing?'回HOME中…':homeArmed?'再次点击确认（沿轨迹回HOME，约30秒）':'整机安全回 HOME'}}</button>
+    <button class="secondary" :class="{danger:homeArmed}" :disabled="homing" @click="armHome">{{homing?'回HOME中…':homeArmed?'再次点击确认回程空间无干涉':'整机安全回 HOME'}}</button>
+    <button v-if="homing" type="button" class="danger" :disabled="stoppingHome" @click="stopHome">{{stoppingHome?'正在停止…':'停止回 HOME'}}</button>
     <span v-if="homeNote" class="muted small" style="align-self:center">{{homeNote}}</span>
   </div>
   <p v-if="error" class="error" role="alert">{{error}}</p>
-  <PolicyRunMonitor v-if="monitor&&job" :key="job.id" :job="job" :busy="busy" :error="error" @retry="retry" @updated="value=>job=value" :target="isTrainer?target||undefined:undefined" @close="monitor=false;refresh()"/>
+  <PolicyRunMonitor v-if="monitor&&job" :key="job.id" :job="job" :busy="busy" :error="error" @retry="retry" @fresh="freshRound" @updated="value=>job=value" :target="isTrainer?target||undefined:undefined" @close="monitor=false;refresh()"/>
 </section></template>

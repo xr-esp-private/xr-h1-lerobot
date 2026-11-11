@@ -314,7 +314,10 @@ class Execution:
     def capture_control(self,sid,body,owner):
         with self.lock:
             s=self.get(sid,owner)
-            if self.live_id!=sid or s['state']!='ACTIVE' or not s['spec'].get('handheld_capture'):raise ValueError('没有活动的手柄采集会话')
+            if not s['spec'].get('handheld_capture'):raise ValueError('没有活动的手柄采集会话')
+            if self.live_id!=sid or s['state']!='ACTIVE':
+                reason=s.get('reason')
+                raise ValueError('手柄采集会话已结束'+('：'+reason if reason else ''))
             if self.clock()>=self.deadline:raise ValueError('会话已过期，禁止恢复运动')
             action=body.get('action'); event=safe_id(body.get('event_id'))
             if action not in ('hold','resume','return'):raise ValueError('采集控制动作错误')

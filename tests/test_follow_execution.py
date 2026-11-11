@@ -115,7 +115,7 @@ def test_policy_sender_uses_same_stream(tmp_path):
     p=platform(tmp_path,'trainer');mid='model';m=p.var/'models'/mid;m.mkdir();(m/'manifest.json').write_text(json.dumps({'policy':'smolvla','files':[]}))
     class Policy:
         def __init__(self,*a):pass
-        def predict(self,obs,task):assert obs['valid'] and task=='test';return [[.01]*14,[.02]*14]
+        def predict(self,obs,task,obs_id=None):assert obs['valid'] and task=='test';return [[.01]*14,[.02]*14]
         def close(self):pass
     spec={'mode':'rehearsal','source':'policy','model_id':mid,'task':'test','duration_s':2.,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
     j,_=p.new_job('follow-control',spec);target=LocalTarget(p);original_update=target.update
@@ -453,7 +453,7 @@ def test_ros_feed_frames_use_acquisition_alignment(tmp_path):
     p=platform(tmp_path);t=LocalTarget(p);jpeg=base64.b64decode(t.observation(['left'])['images']['left'])
     class FakeFeed:
         def __init__(self):self.n=0
-        def set_subscription(self,on):pass
+        def set_subscription(self,on,cameras=None):pass
         def frame(self,c,timeout=1.):
             self.n+=1
             now=time.monotonic()
@@ -537,7 +537,7 @@ def test_recording_waits_for_fresh_action_and_frames(tmp_path):
         def frame(self,camera,timeout=1.5):
             seq[0]+=1
             return {'jpeg':jpeg,'seq':seq[0],'recv_mono':time.monotonic(),'pipeline_s':.01,'stamp_ns':0}
-        def set_subscription(self,on,timeout=3.0):pass
+        def set_subscription(self,on,timeout=3.0,cameras=None):pass
     def make(p,s,snapshot):return ActionRecorder(p,s,snapshot,ros_feed=Feed())
     e=Execution(p,recorder_factory=make);s=e.begin({**SPEC,'record':True},'admin','key')
     for i in range(1,7):e.update(s['id'],body(i),'admin');time.sleep(.12)
@@ -621,7 +621,7 @@ def test_hardware_observation_prefers_ros_feed(tmp_path,monkeypatch):
     monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
     class Feed:
         def __init__(self):self.subscribed=0
-        def set_subscription(self,on,timeout=3.0):
+        def set_subscription(self,on,timeout=3.0,cameras=None):
             if on:self.subscribed+=1
         def frame(self,camera,timeout=1.5):
             if self.subscribed==0:return None  # 未订阅:首次取帧失败,触发补开
@@ -706,7 +706,7 @@ def test_policy_observe_only_never_restores_or_creates_execution(tmp_path,monkey
         def __getattr__(self,name):raise AssertionError('Must not call '+name)
     class Policy:
         def __init__(self,*a):pass
-        def predict(self,obs,task):return [[.01]*14+feedback(obs)]
+        def predict(self,obs,task,obs_id=None):return [[.01]*14+feedback(obs)]
         def close(self):calls.append('policy-close')
     spec={'source':'policy','mode':'hardware','observe_only':True,'model_id':'m','record':False,
         'task':'test','cameras':['left'],'fps':5,'duration_s':.01}
@@ -800,7 +800,7 @@ def test_camera_reopens_subscription_with_old_cached_frames_after_return(tmp_pat
     p=platform(tmp_path)
     class Feed:
         subscribed=False
-        def set_subscription(self,on,timeout=3.):self.subscribed=on
+        def set_subscription(self,on,timeout=3.,cameras=None):self.subscribed=on
         def frame(self,name,timeout=.4):
             return {'jpeg':b'\xff\xd8ros-frame','recv_mono':time.monotonic()-(.01 if self.subscribed else 30.),'pipeline_s':.02}
     feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
@@ -817,7 +817,7 @@ def test_camera_reopens_subscription_with_old_cached_frames_after_return(tmp_pat
     assert max(obs['image_age_s'].values())<.2
 
 
-@pytest.mark.parametrize('begin_delay,infer_s,duration',[(2.3,.65,1.6),(0.,2.1,4.4)])
+@pytest.mark.parametrize('begin_delay,infer_s,duration',[(2.3,.65,1.6),(0.,2.1,4.4),(58.,.05,2.)])
 def test_hardware_policy_samples_after_begin_and_refreshes_lease_while_computing(tmp_path,monkeypatch,begin_delay,infer_s,duration):
     from xr_lerobot import follow_sender
     real_monotonic=time.monotonic;offset=[0.]
@@ -833,13 +833,17 @@ def test_hardware_policy_samples_after_begin_and_refreshes_lease_while_computing
             events.append('observation_after_begin' if self.began else 'preflight')
             return {'valid':True,'contract':contract,'position_rad':[0.]*14}
         def begin(self,*args):
+            self.requested=real_monotonic()+offset[0]
             events.append('begin');offset[0]+=begin_delay;self.began=True;self.last=real_monotonic()
             return {'id':'session','last_target_rad':[0.]*14}
         def update(self,sid,body):
             assert real_monotonic()-self.last<1.,'native TTL expired while waiting/playing'
             self.last=real_monotonic();accepted.append(body)
             return {'seq':body['seq']}
-        def stop(self,sid):return {'state':'STOPPED'}
+        def stop(self,sid):
+            if begin_delay>50:
+                assert real_monotonic()+offset[0]-self.requested<60.,'collector duration limit reached'
+            return {'state':'STOPPED'}
         def close(self):pass
     target=Target()
     class Policy:
@@ -1013,6 +1017,9 @@ def test_capture_control_work_pose_merges_over_session_scope(tmp_path):
         'work_pose':{'position_rad':[.12]*14}},'peer')  # 旧姿态:无gripper_opening
     wp=e.get(sid,'peer')['spec']['work_pose']
     assert wp['gripper_opening']==[.3,.6] and wp['position_rad']==[.12]*14  # 合并:夹爪保留,新字段生效
+    e.stop(sid,'peer','capture_fault: Driver1 left stream_not_active')
+    with pytest.raises(ValueError,match='手柄采集会话已结束.*Driver1 left stream_not_active'):
+        e.capture_control(sid,{'action':'hold','event_id':'after-stop'},'peer')
     e.close()
 
 
@@ -1050,3 +1057,326 @@ def test_retimed_policy_wait_renews_ttl_and_cancel_skips_next_waypoint(tmp_path)
     assert done['policy_playback_points']==2 and done['policy_predicted_points']==3
     assert len(accepted)==6 and all(b['position_rad']==[.05]*14 for b in accepted)
     assert done['result']['session_state']=='STOPPED' and target.engine.driver is None
+
+
+@pytest.mark.parametrize("stale,slow", [(False,False), (True,False), (False,True)])
+def test_async_policy_observes_during_slow_motion_and_replaces_before_arrival(tmp_path,stale,slow):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[]}))
+    target=LocalTarget(p);observed=[];accepted=[]
+    original_obs=target.observation;original_update=target.update
+    def observation(*args):
+        observed.append((time.monotonic(),len(accepted)))
+        obs=original_obs(*args)
+        if stale:obs['image_age_s']={'left':.99}
+        return obs
+    def update(sid,body):
+        result=original_update(sid,body)
+        accepted.append((time.monotonic(),body))
+        return result
+    target.observation=observation;target.update=update
+    class Policy:
+        def __init__(self,*a):self.calls=0
+        def predict(self,*a):
+            self.calls+=1
+            time.sleep(1.4 if slow and self.calls>2 else .04)
+            return [[.05]*14,[.1]*14,[.15]*14]
+        def close(self):pass
+    spec={'mode':'rehearsal','source':'policy','model_id':'m','task':'async test','duration_s':1.3 if slow else .85,
+        'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000,'async_replan':True}
+    job,_=p.new_job('follow-control',spec)
+    run(p,job,target_factory=lambda:target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='SUCCEEDED',done.get('error')
+    actions=[t for t,b in accepted if b.get('phase')!='aligning']
+    if stale:
+        assert not actions
+        assert done['result']['sent']==0
+        return
+    if slow:
+        assert done['result']['sent']==1  # Keepalives may repeat the first target; no second waypoint.
+        assert all(b['position_rad']==[.05]*14 for _,b in accepted)
+        return
+    assert done['result']['sent']>=3
+    assert len(actions)>=3  # Serial playback would spend one second on the first point.
+    assert max(b-a for a,b in zip(actions,actions[1:]))<.6
+    assert any(actions[0]<t<actions[-1] for t,count in observed if count>0)
+    assert all(b['position_rad']==[.05]*14 for _,b in accepted)
+    assert target.engine.live_id is None
+
+
+def test_explicit_nearest_entry_skips_home_and_verifies_work_before_policy(tmp_path):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir();contract=FakeDriver().contract
+    traj={s:{'positions':[[0.]*7,[.2]*7],'times':[0.,1.]} for s in ('left','right')}
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract,
+        'environment':{'return_trajectory':traj}}))
+    events=[];goal=[.2]*14;goal[6]=.007;goal[13]=.0145
+    class Target:
+        q=[0.,0.,.99,0.,-.65,0.,.99]+[0.]*7
+        def observation(self,*args):return {'valid':True,'contract':contract,'position_rad':self.q[:]}
+        def driver_state(self):return {'valid':True,'position_rad':self.q[:]}
+        def return_safe(self,sides,rid):
+            assert not rid.startswith('ret-home-')
+            assert sides['left']['positions'][0]==self.q[:7]
+            self.q=sides['left']['positions'][-1]+sides['right']['positions'][-1]
+            events.append('work')
+        def begin(self,*args):
+            assert self.q==goal
+            events.append('begin');return {'id':'s','last_target_rad':self.q[:]}
+        def update(self,sid,b):return {'seq':b['seq']}
+        def stop(self,sid):return {'state':'STOPPED'}
+        def close(self):pass
+    class Policy:
+        info={'fixed_wrist_targets':{'left':.007,'right':.0145}}
+        def __init__(self,*a):pass
+        def predict(self,*a):return [goal[:]]
+        def close(self):pass
+    spec={'mode':'hardware','source':'policy','model_id':'m','task':'nearest','work_entry':'nearest',
+        'duration_s':.05,'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000}
+    j,_=p.new_job('follow-control',spec);run(p,j,target_factory=Target,policy_factory=Policy)
+    done=p.db.get('job',j['id'])
+    assert done['state']=='SUCCEEDED',done.get('error')
+    assert events==['work','begin'] and done['work_pose_verified']
+    assert done['home_verified'] is False
+    assert done['preparation_fixed_wrists']=={'left':.007,'right':.0145}
+
+
+@pytest.mark.parametrize("parallel,stall",[(False,False),(True,False),(True,True)])
+def test_full_chunk_diagnostic_executes_late_grip_without_skipping_waypoints(tmp_path,parallel,stall):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[]}))
+    target=LocalTarget(p);original=target.update;actions=[]
+    def update(sid,body):
+        result=original(sid,body)
+        if body.get('phase')!='aligning':actions.append(body)
+        return result
+    target.update=update
+    class Policy:
+        def __init__(self,*a):self.calls=0
+        def predict(self,*a):
+            self.calls+=1
+            if stall and self.calls>2:time.sleep(1.3)
+            return [[.05]*14+[1.-i/7,1.] for i in range(8)]
+        def close(self):pass
+    spec={'mode':'rehearsal','source':'policy','model_id':'m','task':'full chunk','duration_s':2.5,
+        'record':False,'fps':5,'cameras':['left'],'velocity':.05,'ttl_ms':1000,'policy_chunk_points':8,'async_replan':parallel}
+    job,_=p.new_job('follow-control',spec)
+    run(p,job,target_factory=lambda:target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    if stall:
+        assert done['state']=='FAILED' and '并行闭环观测超过1秒' in done['error']
+        assert target.engine.live_id is None
+        assert all(b['gripper_position'][0]>0 for b in actions)
+        return
+    assert done['state']=='SUCCEEDED',done.get('error')
+    # Keepalive copies preserve the current claw; the sequence must visit every predicted opening.
+    openings=[r['gripper_position'][0] for r in actions]
+    unique=[v for i,v in enumerate(openings) if i==0 or v!=openings[i-1]]
+    assert unique[:8]==pytest.approx([1.-i/7 for i in range(8)])
+    assert done['policy_playback_points']==8 and done['result']['sent']>=8
+
+@pytest.mark.parametrize('stall,cancel,read_delay',[(False,False,0),(True,False,0),(False,True,0),(False,False,.3),(False,True,.3)])
+def test_hardware_policy_defers_claw_until_actual_feedback_settles(tmp_path,stall,cancel,read_delay):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir()
+    contract=FakeDriver().contract
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract}))
+    profiles=p.var/'policy-tracking';profiles.mkdir()
+    (profiles/'m.json').write_text(json.dumps({'model_id':'m','calibration_sha256':contract['calibration_sha256'],
+        'tolerance_rad':[.01]*14}))
+    events=[]
+    class Target:
+        q=[0.]*14;opening=[1.,1.];approach_at=None;closed_at=None;stopped=False;last_update=None
+        def observation(self,*a):return {'valid':True,'contract':contract,'position_rad':self.q[:],
+                                        'gripper_opening':self.opening[:],'feedback_age_s':0.}
+        def driver_state(self):
+            if self.approach_at is not None:
+                if cancel:p.stops[job['id']].set()
+                if not stall and time.monotonic()-self.approach_at>.3:self.q=[.03]*7+[0.]*7
+            return {'valid':True,'feedback_age_s':.01,'position_rad':self.q[:],'gripper_opening':self.opening[:]}
+        def motion_state(self):
+            time.sleep(read_delay)
+            return self.driver_state()
+        def begin(self,*a):return {'id':'s','last_target_rad':self.q[:]}
+        def update(self,sid,b):
+            now=time.monotonic()
+            if self.last_update is not None and read_delay:assert now-self.last_update<.15,'watchdog'
+            self.last_update=now
+            g=b.get('gripper_position',[1.,1.]);events.append((now,b))
+            if b['position_rad'][0]==.03 and g[0]>=.9 and self.approach_at is None:self.approach_at=time.monotonic()
+            if g[0]<.9:self.closed_at=time.monotonic();self.opening=g[:]
+            return {'seq':b['seq']}
+        def stop(self,sid):self.stopped=True;return {'state':'STOPPED'}
+        def close(self):pass
+    target=Target()
+    class Policy:
+        def __init__(self,*a):pass
+        def predict(self,*a):return [[.03]*7+[0.]*7+[.5,1.]]
+        def close(self):pass
+    spec={'mode':'hardware','source':'policy','model_id':'m','task':'feedback','duration_s':3.,
+          'fps':5,'velocity':.05,'ttl_ms':150 if read_delay else 1000,'cameras':['left'],'async_replan':True,'policy_chunk_points':1}
+    job,_=p.new_job('follow-control',spec)
+    run(p,job,target_factory=lambda:target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    if stall:
+        assert done['state']=='FAILED' and '实际姿态未稳定' in done['error'],done
+        assert target.closed_at is None
+    elif cancel:
+        assert done['state']=='CANCELLED',done
+        assert target.closed_at is None
+    else:
+        assert done['state']=='SUCCEEDED',done
+        assert target.closed_at-target.approach_at>=.5
+        assert done['grasp_sync_wait_ms']>=500
+    assert target.stopped
+
+def test_motion_only_state_does_not_read_lift_or_head(tmp_path,monkeypatch):
+    import xr_lerobot.follow_execution_api as module
+    p=platform(tmp_path)
+    fake=FakeDriver();fake.close=lambda:None
+    monkeypatch.setattr(module,'SystemDriver',lambda p:fake)
+    def unexpected(*a):raise AssertionError('slow body query on motion-only path')
+    monkeypatch.setattr(module,'lift_state',unexpected);monkeypatch.setattr(module,'head_state',unexpected)
+    with TestClient(create_app(p,False),base_url='http://testserver:8092') as client:
+        r=client.get('/api/v1/follow-driver-state?motion_only=true')
+        assert r.status_code==200,r.text
+        assert r.json()['position_rad']==[0.]*14
+
+def test_motion_only_reuses_session_bridge(tmp_path,monkeypatch):
+    import xr_lerobot.follow_execution_api as module
+    p=platform(tmp_path);app=create_app(p,False)
+    fake=FakeDriver();p.follow_execution.driver=fake
+    def unexpected(*a):raise AssertionError('starting another driver bridge')
+    monkeypatch.setattr(module,'SystemDriver',unexpected)
+    with TestClient(app,base_url='http://testserver:8092') as client:
+        r=client.get('/api/v1/follow-driver-state?motion_only=true')
+        assert r.status_code==200,r.text
+        assert r.json()['position_rad']==[0.]*14
+    p.follow_execution.driver=None
+
+@pytest.mark.parametrize('cancel',[False,True])
+def test_policy_restores_recorded_gripper_before_post_begin_inference(tmp_path,cancel):
+    p=platform(tmp_path,'trainer');model=p.var/'models/m';model.mkdir();contract=FakeDriver().contract
+    (model/'manifest.json').write_text(json.dumps({'policy':'act','files':[],'action_contract':contract,
+                                                 'environment':{'gripper_opening':[.97,1.]}}))
+    accepted=[];observed=[]
+    class Target:
+        opening=[.27,1.];requested=None;started=None;begun=False;stopped=False
+        def observation(self,*a):
+            observed.append(self.opening[:])
+            return {'valid':True,'contract':contract,'position_rad':[0.]*14,'feedback_age_s':0.}
+        def driver_state(self):return {'valid':True,'position_rad':[0.]*14}
+        def motion_state(self):
+            if cancel:p.stops[job['id']].set()
+            if self.started is not None and time.monotonic()-self.started>.2:self.opening=self.requested[:]
+            return {'valid':True,'position_rad':[0.]*14,'feedback_age_s':0.,'gripper_opening':self.opening[:],
+                    'gripper_valid':[True,True],'gripper_feedback_age_s':[0.,0.]}
+        def begin(self,*a):self.begun=True;return {'id':'s','last_target_rad':[0.]*14}
+        def update(self,sid,b):
+            accepted.append(b)
+            if b.get('gripper_position') is not None:
+                self.requested=b['gripper_position'][:]
+                if self.started is None:self.started=time.monotonic()
+            return {'seq':b['seq']}
+        def stop(self,sid):self.stopped=True;return {'state':'STOPPED'}
+        def close(self):pass
+    target=Target()
+    class Policy:
+        def __init__(self,*a):pass
+        def predict(self,*a):return [[0.]*14+[.97,1.]]
+        def close(self):pass
+    spec={'mode':'hardware','source':'policy','model_id':'m','task':'reset grip','duration_s':.8,
+          'fps':5,'velocity':.05,'ttl_ms':1000,'cameras':['left'],'async_replan':True,'policy_chunk_points':1}
+    job,_=p.new_job('follow-control',spec);run(p,job,target_factory=lambda:target,policy_factory=Policy)
+    done=p.db.get('job',job['id'])
+    assert accepted[0]['gripper_position']==[.97,1.]
+    assert target.stopped
+    if cancel:
+        assert done['state']=='CANCELLED',done
+        assert len(observed)==1
+    else:
+        assert done['state']=='SUCCEEDED',done
+        assert done['start_gripper_verified'] is True
+        assert observed[0][0]==.27 and all(o[0]>.9 for o in observed[1:])
+
+
+@pytest.mark.parametrize('persistent',[False,True])
+def test_leader_sample_skew_skips_bad_frames_and_recovers(tmp_path,persistent):
+    p=platform(tmp_path,'trainer');accepted=[];state_calls=0;started=None
+    class Target:
+        def begin(self,*args):
+            nonlocal started
+            started=time.monotonic()
+            return {'id':'session','last_target_rad':[0.]*14}
+        def update(self,sid,payload):
+            accepted.append((time.monotonic()-started,payload))
+            return {'seq':payload['seq']}
+        def stop(self,sid):return {'state':'STOPPED'}
+        def close(self):pass
+    def state():
+        nonlocal state_calls
+        state_calls+=1
+        elapsed=0. if started is None else time.monotonic()-started
+        skew=elapsed>.08 and (persistent or elapsed<.32)
+        q=.01 if elapsed>.08 and not skew else .0
+        return {'valid':not skew,'leader_profile_version':'profile','mapping_version':'map','seq':state_calls,
+                'joint_names':JOINT_NAMES,'position_rad':[q]*14,'control_frame_span_s':.125 if skew else .005,
+                'frame_span_s':.125 if skew else .005,'controlled_joint_names':JOINT_NAMES,
+                'joints':[{'name':name,'valid':True,'raw_valid':True,'raw_rad':q,'position_rad':q,'feedback_age_s':.15 if skew else .01} for name in JOINT_NAMES]}
+    p.leader=SimpleNamespace(lock=threading.RLock(),following=None,recording=None,
+        home=SimpleNamespace(active=False),state=state,mapping={'id':'map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]})
+    spec={'mode':'rehearsal','source':'leader','task':'skew','duration_s':.8,
+          'fps':5,'velocity':.05,'ttl_ms':1000,'cameras':['left']}
+    job,_=p.new_job('follow-control',spec)
+    run(p,job,target_factory=Target)
+    done=p.db.get('job',job['id'])
+    assert accepted and all(elapsed<.09 or elapsed>=.32 for elapsed,_ in accepted)
+    assert all(x['leader_observation']['frame_span_s']<=.1 for _,x in accepted)
+    if persistent:
+        assert done['state']=='FAILED' and '未恢复' in done['error']
+        assert all(x['position_rad']==[0.]*14 for _,x in accepted)
+    else:
+        assert done['state']=='SUCCEEDED',done.get('error')
+        assert any(x['position_rad']==[.01]*14 for _,x in accepted)
+
+
+def test_explicit_planned_home_checks_clearance_and_verifies_actual_home(tmp_path,monkeypatch):
+    import xr_lerobot.follow_execution_api as module
+    from xr_lerobot import guarded_home
+    p=platform(tmp_path,'collector');app=create_app(p,False)
+    positions=[.7]+[0.]*13;calls=[]
+    class Driver:
+        def __init__(self,p):pass
+        def snapshot(self):return {'valid':True,'position_rad':positions[:],'state':{'active_commands':{'left':None,'right':None}}}
+        def close(self):pass
+    def planned(p,sides,cancel_file):
+        assert not cancel_file.exists()
+        calls.append(sides)
+        positions[0]=0.
+    monkeypatch.setattr(module,'SystemDriver',Driver)
+    monkeypatch.setattr(guarded_home,'run_guarded_home',planned)
+    c=TestClient(app,base_url='http://testserver:8092')
+    assert c.post('/api/v1/robot-home',json={'confirm':True}).status_code==409
+    assert not calls
+    result=c.post('/api/v1/robot-home',json={'confirm':True,'workspace_clear':True})
+    assert result.status_code==200,result.text
+    assert result.json()['mode']=='planned' and calls==[['left']]
+    assert p.park_active is None
+
+
+def test_planned_home_uncertain_stop_retains_motion_interlock(tmp_path,monkeypatch):
+    import xr_lerobot.follow_execution_api as module
+    from xr_lerobot import guarded_home
+    p=platform(tmp_path,'collector');app=create_app(p,False)
+    class Driver:
+        def __init__(self,p):pass
+        def snapshot(self):return {'valid':True,'position_rad':[.7]+[0.]*13,'state':{'active_commands':{'left':None,'right':None}}}
+        def close(self):pass
+    def planned(*args):raise guarded_home.GuardHomeStopUnconfirmed('mock unknown state')
+    monkeypatch.setattr(module,'SystemDriver',Driver)
+    monkeypatch.setattr(guarded_home,'run_guarded_home',planned)
+    c=TestClient(app,base_url='http://testserver:8092')
+    r=c.post('/api/v1/robot-home',json={'confirm':True,'workspace_clear':True,'request_id':'ret-test'})
+    assert r.status_code==409 and p.park_active==('ret-test','admin')
+    stop=c.post('/api/v1/robot-park-stop',json={'request_id':'ret-test'})
+    assert stop.status_code==409 and '未确认' in stop.text
+    assert c.post('/api/v1/service/restart',headers={'X-XR-Service-Intent':'restart'}).status_code==409

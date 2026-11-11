@@ -3,6 +3,25 @@ import copy,importlib.util,ipaddress,json,os,secrets,select,shlex,socket,subproc
 from pathlib import Path
 from urllib.parse import urlparse
 
+def dds_peer_addresses(peer_rows,own):
+    """DDS静态Peer地址：优先mDNS自愈的peer_url，配对时写入的url仅兜底。
+
+    2026-11-09用户定稿：配对库peer.url只在配对时写入，DHCP漂移后变死地址
+    (两次现场事故：.20→.29→.23)；discovery会持续把对端当前IP刷进peer_url。
+    每个对端只取一个地址(先peer_url后url，须与本机同/24)，跨网段忽略。
+    """
+    network=ipaddress.ip_network(str(own)+'/24',strict=False)
+    peers=[]
+    for peer in peer_rows:
+        address=None
+        for field in ('peer_url','url'):
+            try:candidate=ipaddress.IPv4Address(urlparse(peer[field]).hostname)
+            except (ValueError,KeyError,AttributeError,TypeError):continue
+            if candidate in network:address=candidate;break
+        if address is not None and str(address) not in peers:peers.append(str(address))
+    return peers
+
+
 class RosTransport:
     def __init__(self,p):
         self.p=p;self.proc=None;self.ipc=None;self.log=None;self.thread=None;self.stop=threading.Event()
@@ -20,13 +39,9 @@ class RosTransport:
             if self.wire is None:raise ValueError('ROS worker源码未部署')
             setup=Path('/opt/ros/jazzy/setup.bash')
             if not setup.exists():raise ValueError('未安装ROS2 Jazzy')
-            own=ipaddress.IPv4Address(self.p.config['host']);network=ipaddress.ip_network(str(own)+'/24',strict=False)
-            peers=[]
-            for peer in self.p.db.all('peer'):
-                try:
-                    address=ipaddress.IPv4Address(urlparse(peer['url']).hostname)
-                    if address in network:peers.append(str(address))
-                except (ValueError,KeyError):pass
+            own=ipaddress.IPv4Address(self.p.config['host'])
+            peers=dds_peer_addresses(self.p.db.all('peer'),own)
+            self.dds_peers=peers
             folder=self.p.var/'ros';folder.mkdir(exist_ok=True)
             xml='<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="'+str(own)+'"/></Interfaces><AllowMulticast>spdp,asm</AllowMulticast><MaxMessageSize>1200B</MaxMessageSize><FragmentSize>1024B</FragmentSize></General><Discovery><Peers>'+''.join('<Peer Address="'+ip+'"/>' for ip in peers)+'</Peers></Discovery></Domain></CycloneDDS>'
             config=folder/'cyclonedds.xml';config.write_text(xml)
@@ -68,7 +83,9 @@ class RosTransport:
                         self.condition.wait(.1)
                         if self.probes.pop(nonce,None)==did:return True
                 else:self.stop.wait(.1)
-            raise ValueError('ROS2跨机探测未通过，请检查无线网络和通信进程')
+            tried=getattr(self,'dds_peers',None) or []
+            raise ValueError('ROS2跨机探测未通过(DDS对端: '+(', '.join(tried) or '无')+
+                ')；若对端IP变化，重启双方服务将按mDNS刷新地址自愈')
         finally:
             with self.condition:self.pending_probes.pop(nonce,None);self.probes.pop(nonce,None)
     def register(self,sid,key):

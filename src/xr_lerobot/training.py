@@ -169,6 +169,12 @@ def train(p, job):
         status.update(vla_weights_validated=True, vla_inference_validated=True, vla_validation_job=job["id"],
             vla_validation_scope="pretrained fine-tuning + offline synthetic inference; not H1 task success")
         atomic_json(status_path, status)
+    publish_trained_model(p, job, dataset, manifest, info, output, source, source_steps)
+
+
+def publish_trained_model(p, job, dataset, manifest, info, output, source=None, source_steps=0):
+    """Validate and seal completed checkpoints using the original training metadata."""
+    spec = job["spec"]
     model = p.var / "models" / job["id"]
     model.mkdir()
     shutil.copytree(output, model / "checkpoint")
@@ -195,7 +201,7 @@ def train(p, job):
         "lerobot_revision": "5e0d14b4244264187964f39540823d46d4014f72", "runtime_environment": runtime_environment})
     evaluation_path=output/'evaluation.json'
     result={'execution':False,'diagnostics':json.loads(evaluation_path.read_text())} if evaluation_path.exists() else None
-    p.update_job(job["id"], state="SUCCEEDED", progress=100, model_id=job["id"],result=result)
+    p.update_job(job["id"], state="SUCCEEDED", progress=100, model_id=job["id"], result=result, error=None)
 
 
 def infer(p, job):
@@ -243,7 +249,14 @@ def install_model(p, body):
         if expected_action.get('names')==JOINT_NAMES and expected_obs.get('observation.state',{}).get('names')==JOINT_NAMES:
             expected_action.update(shape=[16],names=POLICY_NAMES)
             expected_obs['observation.state'].update(shape=[16],names=POLICY_NAMES)
-    if not expected_obs or not expected_action or manifest.get("observation_schema") != expected_obs or manifest.get("action_schema") != expected_action or manifest.get("architecture") != "pytorch-portable":
+    obs_ok = manifest.get("observation_schema") == expected_obs
+    if not obs_ok and manifest.get("active_side") in ("left", "right"):
+        # 2026-11-10 单臂模型合法缺少非活动侧相机：允许模型schema为板端schema
+        # 去掉非活动侧相机后的子集；state/action仍须逐字段相等。
+        inactive_cam = "observation.images.right" if manifest["active_side"] == "left" else "observation.images.left"
+        trimmed = {k: v for k, v in expected_obs.items() if k != inactive_cam}
+        obs_ok = manifest.get("observation_schema") == trimmed
+    if not expected_obs or not expected_action or not obs_ok or manifest.get("action_schema") != expected_action or manifest.get("architecture") != "pytorch-portable":
         raise ValueError("观测/动作 schema 或运行架构不兼容")
     # Installation only, no inference service and no motion. Immutable bundles retained.
     prior = p.db.get("installation", "current")

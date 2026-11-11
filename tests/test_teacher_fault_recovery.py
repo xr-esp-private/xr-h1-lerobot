@@ -56,7 +56,7 @@ def test_sender_waits_for_velocity_then_recovers_or_stops(tmp_path,monkeypatch,p
         def busy(self):pass
         def state(self):
             self.seq+=1
-            return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1','joints':[{'name':n,'logical_velocity_rad_s':.8,'position_rad':.1,'raw_rad':.2,'raw_valid':True,'feedback_age_s':.01} for n in JOINT_NAMES],'frame_span_s':.01}
+            return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1','mapping_version':'map-v1','joints':[{'name':n,'logical_velocity_rad_s':.8,'position_rad':.1,'raw_rad':.2,'raw_valid':True,'feedback_age_s':.01} for n in JOINT_NAMES],'frame_span_s':.01}
     def velocity(*a,**kw):
         attempts[0]+=1;clock[0]+=.04
         if persistent or attempts[0]<=10:raise VelocityNotReady('示教逻辑速度尚未就绪：left_joint_1，反馈年龄=0.15秒')

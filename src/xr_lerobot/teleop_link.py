@@ -49,7 +49,7 @@ def inspect_input(body, snapshot, identity, hardware_enabled,ros_ready=False):
                      'difference_rad': target[i]-q if target and target[i] is not None and fresh else None})
     blockers = []
     if body.get('raw_ready') is not True: blockers.extend(source_errors or ['遥操端反馈陈旧或不完整'])
-    if target is None and body.get('calibration_ready',bool(body.get('leader_profile_version'))) is not True: blockers.append('示教零位/方向适配未应用或与当前USB绑定不匹配')
+    if target is None and body.get('calibration_ready',bool(body.get('leader_profile_version'))) is not True: blockers.append('示教零位/方向适配未应用、布局不匹配或示教臂未连接')
     elif target is None and body.get('raw_ready') is True: blockers.append('已有示教适配，但当前逻辑目标无效')
     if not feedback_ready: blockers.append('整机反馈陈旧或不完整')
     if not stream_ready: blockers.append('整机驱动尚未安装连续跟随接口')

@@ -74,6 +74,8 @@ def certificate_fingerprint(cert):
 
 
 def create_app(p: Platform, discovery=True):
+    service_instance = secrets.token_hex(16)
+
     @asynccontextmanager
     async def lifespan(app):
         p.recover()
@@ -199,7 +201,25 @@ def create_app(p: Platform, discovery=True):
 
     @app.get("/api/v1/health")
     def health():
-        return {"ok": True, **p.identity(), "discovery_error": p.discovery.error if p.discovery else None}
+        return {"ok": True, **p.identity(), "service_instance": service_instance, "discovery_error": p.discovery.error if p.discovery else None}
+
+    @app.post("/api/v1/service/restart", dependencies=[Depends(admin)])
+    def service_restart(request: Request):
+        if (request.headers.get("X-XR-Service-Intent") != "restart" or
+                request.headers.get("Sec-Fetch-Site") not in (None, "same-origin")):
+            raise HTTPException(403, "重启请求须从当前设备页面确认")
+        with p.lock:
+            if getattr(p,"guarded_home_request",None):
+                raise HTTPException(409,"请先停止规划回 HOME 并确认整机已停止")
+            if getattr(p,"service_restart_pending",False):
+                return {"restarting": True, "back_in": "约3~5秒"}
+            p.service_restart_pending=True
+        # 界面"重启本服务"按钮:受控退出交由 systemd Restart=on-failure 3秒拉回
+        # (trainer用户单元/collector系统单元同样适用;应用自身无systemctl权限,
+        # 先应答再退出,给浏览器留出收包时间)。
+        import os as _os, threading as _th
+        _th.Timer(0.8, lambda: _os._exit(1)).start()
+        return {"restarting": True, "back_in": "约3~5秒"}
 
     @app.get("/api/v1/capabilities", dependencies=[Depends(auth)])
     def capabilities():
@@ -290,6 +310,18 @@ def create_app(p: Platform, discovery=True):
         if size not in sizes:raise ValueError('预览尺寸仅支持480x360或640x480')
         jpeg,headers=camera_preview(p,name,sizes[size])
         return Response(jpeg,media_type='image/jpeg',headers=headers)
+
+    @app.get("/api/v1/cameras/{name}/stream.mjpeg", dependencies=[Depends(collector)])
+    async def camera_stream(name: str):
+        from .camera_stream import CAMERAS, relay
+        if name not in CAMERAS:
+            raise HTTPException(404)
+        client = httpx.AsyncClient(base_url=p.config.get('console_url','http://127.0.0.1:8088'),
+                                   timeout=httpx.Timeout(4), trust_env=False)
+        try:
+            return await relay(client, f'/api/cameras/{name}/stream.mjpeg', limit_fps=True)
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, '整机相机控制台连接中断') from exc
 
     @app.post("/api/v1/collections", dependencies=[Depends(collector)])
     def start_collection(body: Collection, x_idempotency_key: str | None = Header(None)):
@@ -785,17 +817,27 @@ def create_app(p: Platform, discovery=True):
         recording = len(parts) == 3 and parts[0] == "follow-sessions" and parts[2] == "recording"
         session_read = len(parts) == 2 and parts[0] == "follow-sessions"
         camera_read = len(parts) == 2 and parts[0] == "cameras" and parts[1] in ("left", "right", "head")
+        camera_stream = (len(parts) == 3 and parts[0] == "cameras"
+                         and parts[1] in ("left", "right", "head") and parts[2] == "stream.mjpeg")
         install = parts[0] == "model-installations" and (len(parts) == 1 or (len(parts) == 2 and parts[1] == "rollback"))
         allow_rsync_post = len(parts) == 3 and parts[0] == "devices" and parts[2] == "allow-rsync"
         park = len(parts) == 1 and parts[0] == "robot-park"
         if dataset_read or lifecycle or job_read or recording or session_read or allow_rsync_post:
             safe_id(parts[1])
-        if (request.method == "GET" and path not in allowed_get and not dataset_read and not job_read and not session_read and not camera_read) or (request.method == "POST" and path not in allowed_post and not allowed_stop and not lifecycle and not recording and not install and not park and not allow_rsync_post):
+        if (request.method == "GET" and path not in allowed_get and not dataset_read and not job_read and not session_read and not camera_read and not camera_stream) or (request.method == "POST" and path not in allowed_post and not allowed_stop and not lifecycle and not recording and not install and not park and not allow_rsync_post):
             raise HTTPException(403, "不允许代理该接口")
         if dataset_read and len(parts) >= 4:
             safe_file(p.var / "datasets", "/".join(parts[3:]))
         peer = p.paired(did)
         body = await request.json() if request.method == "POST" else None
+        if camera_stream:
+            from .camera_stream import relay
+            if peer['role'] != 'collector':
+                raise HTTPException(403, '相机流仅由采集端提供')
+            try:
+                return await relay(p.peer_client(peer, timeout=6, async_client=True), '/api/v1/' + path)
+            except httpx.HTTPError as exc:
+                raise HTTPException(502, '整机相机流连接中断') from exc
         def call():
             client = p.peer_client(peer)
             if camera_read:
@@ -863,10 +905,10 @@ def create_app(p: Platform, discovery=True):
             raise ValueError("缺少有效动作标签，不能训练")
         if data.get("source_kind")=="h1-follow":
             raise ValueError("原始示教片段请先在示教页合并导出 LeRobot 训练集")
-        continuation_source(p, body.model_dump(), data)
         with p.lock:
             if not (folder / "manifest.json").is_file():
                 raise ValueError("数据已删除或移入回收站")
+            continuation_source(p, body.model_dump(), data)
             job, new = p.new_job("training", body.model_dump(), x_idempotency_key)
             if new:
                 if any(j["kind"] in ("training", "inference", "follow-control") and j["id"] != job["id"] and j["state"] in ("QUEUED", "RUNNING", "VALIDATING") for j in p.db.all("job")):
@@ -878,10 +920,10 @@ def create_app(p: Platform, discovery=True):
     @app.post("/api/v1/inference-jobs", dependencies=[Depends(trainer)])
     def inference(body: Inference, x_idempotency_key: str | None = Header(None)):
         model = p.var / "models" / safe_id(body.model_id)
-        manifest = json.loads((model / "manifest.json").read_text())
-        if manifest.get("policy") not in ('act','act-smoke','smolvla'):
-            raise ValueError("请选择已训练的 ACT 或 SmolVLA 模型")
         with p.lock:
+            manifest = json.loads((model / "manifest.json").read_text())
+            if manifest.get("policy") not in ('act','act-smoke','smolvla'):
+                raise ValueError("请选择已训练的 ACT 或 SmolVLA 模型")
             job, new = p.new_job("inference", body.model_dump(), x_idempotency_key)
             if new:
                 if any(j["kind"] in ("training", "inference", "follow-control") and j["id"] != job["id"] and j["state"] in ("QUEUED", "RUNNING", "VALIDATING") for j in p.db.all("job")):
@@ -947,7 +989,13 @@ def create_app(p: Platform, discovery=True):
 
     @app.get("/api/v1/models", dependencies=[Depends(auth)])
     def models():
-        return [json.loads(f.read_text()) for f in (p.var / "models").glob("*/manifest.json")]
+        with p.lock:
+            return [json.loads(f.read_text()) for f in (p.var / "models").glob("*/manifest.json")]
+
+    @app.post("/api/v1/models/{mid}/delete")
+    def delete_model_version(mid: str, body: dict, who=Depends(admin)):
+        from .model_management import delete_model
+        return delete_model(p, mid, body, who["id"])
 
     @app.post("/api/v1/models/{mid}/environment", dependencies=[Depends(admin)])
     def register_model_environment(mid: str, body: dict):
@@ -955,50 +1003,52 @@ def create_app(p: Platform, discovery=True):
         策略运行前自动body-restore。新模型由训练封存自动携带,无需此接口。"""
         folder = p.var / "models" / safe_id(mid)
         path = folder / "manifest.json"
-        if not path.is_file():
-            raise HTTPException(404)
-        if body.get("confirm") is not True:
-            raise ValueError("需要确认登记采集环境")
-        manifest = json.loads(path.read_text())
-        if manifest.get("kind") != "model":
-            raise ValueError("不是模型包")
-        # 增量合并:单独补登记轨迹(或升降/头部)不清掉已登记的其他字段
-        environment = dict(manifest.get("environment") or {})
-        lift = body.get("lift_position_m")
-        if isinstance(lift, (int, float)) and not isinstance(lift, bool) and 0.0 <= float(lift) <= 2.5:
-            environment["lift_position_m"] = float(lift)
-        head = body.get("head")
-        if isinstance(head, dict) and any(isinstance(head.get(k), (int, float)) for k in ("pitch_deg", "yaw_deg")):
-            environment["head"] = {k: float(head[k]) for k in ("pitch_deg", "yaw_deg") if isinstance(head.get(k), (int, float))}
-        position = body.get("position_rad")
-        if isinstance(position, list) and len(position) == 14 and all(isinstance(v, (int, float)) for v in position):
-            environment["position_rad"] = [float(v) for v in position]
-        trajectory = body.get("return_trajectory")
-        if isinstance(trajectory, dict):
-            # 整机侧作业轨迹(途经点):与robot-return-safe同构 {left/right:{positions[[7]],times[]}}
-            if set(trajectory) != {"left", "right"} or any(
-                not isinstance(trajectory[s], dict)
-                or not isinstance(trajectory[s].get("positions"), list)
-                or not isinstance(trajectory[s].get("times"), list)
-                or len(trajectory[s]["positions"]) != len(trajectory[s]["times"])
-                or len(trajectory[s]["times"]) < 2
-                or any(not isinstance(r, list) or len(r) != 7 for r in trajectory[s]["positions"])
-                for s in ("left", "right")):
-                raise ValueError("作业轨迹需要双侧各≥2个途经点且每点7关节")
-            environment["return_trajectory"] = trajectory
-        if not any(k in environment for k in ("lift_position_m", "head")):
-            raise ValueError("至少登记升降高度或头部角度之一")
-        manifest["environment"] = environment
-        manifest["environment_registered_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        atomic_json(path, manifest)
-        p.db.event({"type": "model_environment_registered", "model_id": mid, "actor": "admin"})
-        return {"model_id": mid, "environment": environment}
+        with p.lock:
+            if not path.is_file():
+                raise HTTPException(404)
+            if body.get("confirm") is not True:
+                raise ValueError("需要确认登记采集环境")
+            manifest = json.loads(path.read_text())
+            if manifest.get("kind") != "model":
+                raise ValueError("不是模型包")
+            # 增量合并:单独补登记轨迹(或升降/头部)不清掉已登记的其他字段
+            environment = dict(manifest.get("environment") or {})
+            lift = body.get("lift_position_m")
+            if isinstance(lift, (int, float)) and not isinstance(lift, bool) and 0.0 <= float(lift) <= 2.5:
+                environment["lift_position_m"] = float(lift)
+            head = body.get("head")
+            if isinstance(head, dict) and any(isinstance(head.get(k), (int, float)) for k in ("pitch_deg", "yaw_deg")):
+                environment["head"] = {k: float(head[k]) for k in ("pitch_deg", "yaw_deg") if isinstance(head.get(k), (int, float))}
+            position = body.get("position_rad")
+            if isinstance(position, list) and len(position) == 14 and all(isinstance(v, (int, float)) for v in position):
+                environment["position_rad"] = [float(v) for v in position]
+            trajectory = body.get("return_trajectory")
+            if isinstance(trajectory, dict):
+                # 整机侧作业轨迹(途经点):与robot-return-safe同构 {left/right:{positions[[7]],times[]}}
+                if set(trajectory) != {"left", "right"} or any(
+                    not isinstance(trajectory[s], dict)
+                    or not isinstance(trajectory[s].get("positions"), list)
+                    or not isinstance(trajectory[s].get("times"), list)
+                    or len(trajectory[s]["positions"]) != len(trajectory[s]["times"])
+                    or len(trajectory[s]["times"]) < 2
+                    or any(not isinstance(r, list) or len(r) != 7 for r in trajectory[s]["positions"])
+                    for s in ("left", "right")):
+                    raise ValueError("作业轨迹需要双侧各≥2个途经点且每点7关节")
+                environment["return_trajectory"] = trajectory
+            if not any(k in environment for k in ("lift_position_m", "head")):
+                raise ValueError("至少登记升降高度或头部角度之一")
+            manifest["environment"] = environment
+            manifest["environment_registered_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            atomic_json(path, manifest)
+            p.db.event({"type": "model_environment_registered", "model_id": mid, "actor": "admin"})
+            return {"model_id": mid, "environment": environment}
 
     @app.post("/api/v1/model-installations", dependencies=[Depends(collector)])
     def installation(body: dict):
         if p.config["role"] != "collector":
             raise ValueError("仅机器人端可安装")
-        return install_model(p, body)
+        with p.lock:
+            return install_model(p, body)
 
     @app.get("/api/v1/model-installations", dependencies=[Depends(installation_reader)])
     def installations():
@@ -1008,10 +1058,11 @@ def create_app(p: Platform, discovery=True):
     def rollback():
         if p.config["role"] != "collector":
             raise ValueError("仅采集端可回滚")
-        prior = p.db.get("installation", "current")
-        if not prior or not prior.get("previous_model_id"):
-            raise ValueError("没有可回滚的版本")
-        return install_model(p, {"model_id": prior["previous_model_id"]})
+        with p.lock:
+            prior = p.db.get("installation", "current")
+            if not prior or not prior.get("previous_model_id"):
+                raise ValueError("没有可回滚的版本")
+            return install_model(p, {"model_id": prior["previous_model_id"]})
 
     @app.get("/api/v1/settings", dependencies=[Depends(admin)])
     def settings():

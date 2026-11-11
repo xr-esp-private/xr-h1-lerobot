@@ -1,4 +1,5 @@
 """Recorded capture start pose; separate from calibration and never a raw target API."""
+import copy
 import math
 import uuid
 from .core import utc
@@ -38,7 +39,7 @@ def pose_sample_usable(sample):
     return all(j.get('valid') and (j.get('logical_velocity_rad_s') or 0.)==0. for j in joints)
 
 
-def record(p,leader,target,state,*,following_job=None):
+def record(p,leader,target,state,*,following_job=None,persist=True):
     with leader.lock:
         if following_job is None:leader.busy()
         elif (not isinstance(following_job,str) or not following_job or leader.following!=following_job
@@ -71,7 +72,8 @@ def record(p,leader,target,state,*,following_job=None):
         pose={'id':uuid.uuid4().hex,'saved_at':utc(),'target_device_id':target,
             'leader_profile_version':sample['leader_profile_version'],'mapping_version':sample['mapping_version'],
             'device_ids':{s:sample['arms'][s]['device_id'] for s in ('left','right')},
-            'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract']}
+            'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract'],
+            'robot_joint_limits':copy.deepcopy(state['joint_limits'])}
         if isinstance(lift,(int,float)) and math.isfinite(lift):
             pose['lift_position_m']=float(lift)  # 升降高度影响抓取几何，随起点一起绑定
         # 2026-10-29 用户要求:头部角度是采集初始环境(固定环境,不入训练数据),
@@ -82,21 +84,23 @@ def record(p,leader,target,state,*,following_job=None):
         from .policy_schema import feedback
         try:pose['gripper_opening']=feedback(state)
         except ValueError:pass
-        p.db.put('leader','capture-start-pose',pose)
+        if persist:p.db.put('leader','capture-start-pose',pose)
         return pose
 
 
 HEAD_TOLERANCE_DEG = 3.0  # 头部俯仰/偏航与起点不一致的判定阈值（度）
 
 
-def validate(pose,leader,target,robot=None):
+def validate(pose,leader,target,robot=None,*,require_connected=True):
     if not pose:raise ValueError('请先摆好示教臂并记录自定义起始姿态')
     with leader.lock:
         profile=leader.calibration.active
         if not profile or pose['leader_profile_version']!=profile['id'] or pose['mapping_version']!=leader.mapping['id']:
             raise ValueError('标定或映射已变化，请重新记录起始姿态')
-        if pose['target_device_id']!=target or any(pose['device_ids'].get(s)!=leader.arms.get(s,{}).get('device_id') for s in ('left','right')):
-            raise ValueError('整机或示教臂绑定已变化，请重新记录起始姿态')
+        if pose['target_device_id']!=target:
+            raise ValueError('绑定整机已变化，请重新记录起始姿态')
+        if require_connected and not all(leader.arms.get(side,{}).get('connected') for side in ('left','right')):
+            raise ValueError('请先连接左右示教臂，并按实体侧选择串口')
     if robot is not None:
         if robot.get('contract')!=pose['action_contract']:raise ValueError('整机标定已变化，请重新记录起始姿态')
         validate_robot_pose(pose['position_rad'],robot)

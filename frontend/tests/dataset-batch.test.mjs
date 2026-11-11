@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { selectedDatasets, toggleDatasetGroup, deletionEntries, checkDeletion, checkTrashEntries, trashDeletion } from '../src/dataset-batch.ts'
+import { datasetListKind, hasLeRobotData, selectedDatasets, toggleDatasetGroup, deletionEntries, checkDeletion, checkTrashEntries, trashDeletion } from '../src/dataset-batch.ts'
 
 test('selecting and clearing a date/task group preserves other group selections', () => {
   const group=[{episode_id:'today-a'},{episode_id:'today-b'},{episode_id:'today-a'}]
@@ -66,4 +66,17 @@ test('empty-trash only purges the confirmed snapshot with each original ID and v
   assert.equal(entries.length,1)
   assert.equal((await trashDeletion(entries[0],'collector',api,'purge')).status,'purged')
   assert.deepEqual(calls,[['devices/collector/proxy/dataset-trash'],['devices/collector/proxy/datasets/confirmed/purge','POST',{confirm:true,manifest_hash:'trash-version',episode_id:'confirmed'}]])
+})
+
+test('recordings and LeRobot training sets have separate deletion selections', () => {
+  const raw = {episode_id:'raw',source_kind:'h1-follow',category:'trainable',files:[{path:'observations.jsonl'}]}
+  const exported = {episode_id:'exported',source_kind:'h1-demonstration-bundle',files:[{path:'lerobot/meta/info.json'}]}
+  const legacy = {episode_id:'legacy',files:[{path:'lerobot/meta/info.json'}]}
+  const rows = [raw, exported, legacy]
+  const picked = new Set(rows.map(row => row.episode_id))
+  assert.equal(hasLeRobotData(raw), false)
+  assert.equal(hasLeRobotData(legacy), true)
+  assert.deepEqual(selectedDatasets(rows.filter(row => datasetListKind(row)==='training'), picked), [exported, legacy])
+  assert.deepEqual(selectedDatasets(rows.filter(row => datasetListKind(row)==='recordings'), picked), [raw])
+  assert.equal(datasetListKind({source_kind:'h1-demonstration-bundle'}), 'training')
 })

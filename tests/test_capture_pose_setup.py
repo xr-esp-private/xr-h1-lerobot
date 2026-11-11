@@ -36,7 +36,7 @@ def test_setup_follow_save_and_record_in_same_session(pose_context,monkeypatch):
     class Peer:
         def __init__(self,*a):pass
         def driver_state(self):return copy.deepcopy(robot)
-        def get(self,sid):return {'state':'ACTIVE','last_ack':{'phase':'aligning' if remote['holding'] else 'following'}}
+        def get(self,sid):return {'state':'ACTIVE','last_ack':{'phase':'aligning' if remote['holding'] else 'following','capture_generation':remote['generation']}}
         def call(self,path,body=None):
             events.append(path)
             if path.endswith('capture-control'):

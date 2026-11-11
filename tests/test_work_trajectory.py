@@ -135,3 +135,46 @@ def test_collector_home_uses_portable_reverse_path_and_zeroes_all_seven_axes(tmp
     (model/'manifest.json').write_text(json.dumps({'environment':pose}))
     result=client.post('/api/v1/robot-home',json={'model_id':'m','confirm':True})
     assert result.status_code==409 and '示教6轴' in result.text and len(events)==1
+
+
+def test_nearest_entry_joins_segment_and_preserves_forward_corners_and_speed():
+    from xr_lerobot.work_trajectory import nearest_work_trajectory
+    rows=[[0.]*7,[.6,0,0,0,0,0,0],[.6,.6,0,0,0,0,0],[1.,.6,0,0,0,0,0]]
+    trajectory={s:{'positions':rows,'times':[0.,1.,2.,3.]} for s in ('left','right')}
+    current=[.59,.3,0,0,0,0,.9]*2
+    path=nearest_work_trajectory(trajectory,current,velocity=.05)
+    assert path['left']['positions'][0]==current[:7]
+    assert path['left']['positions'][1][:2]==pytest.approx([.6,.3])
+    assert path['left']['positions'][2]==rows[2]
+    assert path['left']['positions'][-1]==rows[-1]
+    assert [0.]*7 not in path['left']['positions']
+    for side,lane in path.items():
+        for a,b,t0,t1 in zip(lane['positions'],lane['positions'][1:],lane['times'],lane['times'][1:]):
+            assert max(abs(x-y) for x,y in zip(a,b))/(t1-t0)<=.050001
+    with pytest.raises(ValueError):nearest_work_trajectory(None,current)
+
+
+def test_fixed_wrist_alignment_copies_path_and_keeps_six_axis_geometry():
+    from xr_lerobot.work_trajectory import align_constant_wrists
+    path={s:{'positions':[[.1]*6+[-.23],[.2]*6+[-.23]],'times':[0.,1.]} for s in ('left','right')}
+    before=copy.deepcopy(path)
+    aligned=align_constant_wrists(path,{'left':.007})
+    assert path==before
+    assert all(q[6]==.007 for q in aligned['left']['positions'])
+    assert [q[:6] for q in aligned['left']['positions']]==[q[:6] for q in path['left']['positions']]
+    assert aligned['right']==path['right']
+    with pytest.raises(ValueError):align_constant_wrists(path,{'left':float('nan')})
+
+
+def test_portable_trajectory_uses_collector_soft_limits_before_endpoint_check():
+    pose,profile,mapping=recorded()
+    pose['return_trajectory']['left'][-1][3]=.8
+    with pytest.raises(ValueError,match='left：作业轨迹终点'):
+        portable_trajectory(pose,profile,mapping)
+    pose['robot_joint_limits']=[{'minimum_rad':-1.,'maximum_rad':1.} for _ in range(14)]
+    pose['robot_joint_limits'][3]['maximum_rad']=.22
+    raw=copy.deepcopy(pose['return_trajectory'])
+    path=portable_trajectory(pose,profile,mapping)
+    assert path['left']['positions'][-2][3]==pytest.approx(.22)
+    assert path['left']['positions'][-1][3]==pytest.approx(.2)
+    assert pose['return_trajectory']==raw

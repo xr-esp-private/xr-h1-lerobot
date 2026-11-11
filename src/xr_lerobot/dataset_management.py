@@ -60,24 +60,25 @@ def deleted(p, did):
 
 
 def blockers(p, did):
-    result = []
-    for j in p.db.all("job"):
-        spec = j.get("spec", {})
-        related = did in spec.get("dataset_ids", []) or spec.get("dataset_id") == did or (spec.get("episode_id") == did and spec.get("kind", "dataset") == "dataset") or (j["kind"] in ("sample", "collection", "leader-recording", "follow-recording") and j["id"] == did)
-        if j["kind"] == "inference":
-            model = p.var / "models" / safe_id(spec["model_id"]) / "manifest.json"
-            related = model.exists() and json.loads(model.read_text()).get("dataset_id") == did
-        if related and j["state"] not in TERMINAL:
-            result.append({"kind": "job", "id": j["id"], "state": j["state"], "reason": "活动或待续传任务正在使用数据"})
-    for u in p.db.all("upload"):
-        m = u.get("manifest", {})
-        if m.get("episode_id") == did and m.get("kind", "dataset") == "dataset" and u["state"] not in ("READY", "FAILED"):
-            result.append({"kind": "upload", "id": u["id"], "reason": "上传尚未结束"})
-    for f in (p.var / "models").glob("*/manifest.json"):
-        m = json.loads(f.read_text())
-        if m.get("dataset_id") == did:
-            result.append({"kind": "model", "id": m["episode_id"], "reason": "模型仍关联此数据；当前离线推理需要源数据集"})
-    return result
+    with p.lock:
+        result = []
+        for j in p.db.all("job"):
+            spec = j.get("spec", {})
+            related = did in spec.get("dataset_ids", []) or spec.get("dataset_id") == did or (spec.get("episode_id") == did and spec.get("kind", "dataset") == "dataset") or (j["kind"] in ("sample", "collection", "leader-recording", "follow-recording") and j["id"] == did)
+            if j["kind"] == "inference":
+                model = p.var / "models" / safe_id(spec["model_id"]) / "manifest.json"
+                related = model.exists() and json.loads(model.read_text()).get("dataset_id") == did
+            if related and j["state"] not in TERMINAL:
+                result.append({"kind": "job", "id": j["id"], "state": j["state"], "reason": "活动或待续传任务正在使用数据"})
+        for u in p.db.all("upload"):
+            m = u.get("manifest", {})
+            if m.get("episode_id") == did and m.get("kind", "dataset") == "dataset" and u["state"] not in ("READY", "FAILED"):
+                result.append({"kind": "upload", "id": u["id"], "reason": "上传尚未结束"})
+        for f in (p.var / "models").glob("*/manifest.json"):
+            m = json.loads(f.read_text())
+            if m.get("dataset_id") == did:
+                result.append({"kind": "model", "id": m["episode_id"], "reason": "模型仍关联此数据；当前离线推理需要源数据集"})
+        return result
 
 
 def summary(p, did, trash=False):

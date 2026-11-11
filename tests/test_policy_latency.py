@@ -22,6 +22,7 @@ def test_live_policy_timing_compensation_is_explicitly_optional(enabled):
     from types import SimpleNamespace
     from xr_lerobot.follow_sender import LivePolicy
     policy=LivePolicy.__new__(LivePolicy);policy.policy_fps=5.;policy.compensate_latency=enabled
+    policy.job={'spec':{}}
     output=io.StringIO();policy.proc=SimpleNamespace(stdin=output)
     policy.read=lambda timeout:{'actions':[[0.]*14],'actions_postprocessed':True}
     policy.predict({'feedback_age_s':.2,'image_age_s':{'left':.3}},'test')

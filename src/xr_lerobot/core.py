@@ -257,14 +257,15 @@ class Platform:
         thread.start()
         return thread
 
-    def peer_client(self, peer, timeout=30, read_timeout=None):
+    def peer_client(self, peer, timeout=30, read_timeout=None, *, async_client=False):
         context = ssl.create_default_context(cadata=peer["cert"])
         context.check_hostname = False  # Exact self-signed certificate trust, address can change.
         # 2026-10-31 现场修正:大数据下载时无线抖动会让单次read超过默认30s→
         # "read timed out"任务失败成片。read_timeout单独放宽(默认120s),
         # connect保持短;无read_timeout时维持旧30s兼容。
         to = httpx.Timeout(timeout, read=read_timeout or timeout) if read_timeout else timeout
-        return httpx.Client(base_url=peer["peer_url"], verify=context, headers={"Authorization": "Bearer " + peer["outgoing_token"]}, timeout=to, trust_env=False)
+        client_type = httpx.AsyncClient if async_client else httpx.Client
+        return client_type(base_url=peer["peer_url"], verify=context, headers={"Authorization": "Bearer " + peer["outgoing_token"]}, timeout=to, trust_env=False)
 
     def paired(self, did):
         peer = self.db.get("peer", did)

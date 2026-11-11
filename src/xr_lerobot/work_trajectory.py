@@ -8,12 +8,22 @@ from .follow_driver import vector
 PREPARATION_VELOCITY = .1745
 
 
+def robot_trajectory_limits(bounds):
+    if bounds is None:return None
+    if not isinstance(bounds,list) or len(bounds)!=14:
+        raise ValueError('整机作业轨迹需要14轴软限位')
+    limits=[(finite(bound['minimum_rad']),finite(bound['maximum_rad'])) for bound in bounds]
+    if any(lo>=hi for lo,hi in limits):raise ValueError('整机作业轨迹软限位无效')
+    return limits
+
+
 def portable_trajectory(pose, profile, mapping):
     """Use the exact teaching calibration and mapping bound to the saved pose."""
     if pose.get('leader_profile_version') != profile.get('id') or pose.get('mapping_version') != mapping.get('id'):
         raise ValueError('作业轨迹标定/映射版本不一致，不能换算示教原始角度')
     raw=pose.get('return_trajectory') or {}
     anchor=vector(pose.get('position_rad'))
+    limits=robot_trajectory_limits(pose.get('robot_joint_limits'))
     lanes={}
     for side in ('left','right'):
         lane=raw.get(side)
@@ -43,6 +53,10 @@ def portable_trajectory(pose, profile, mapping):
             else:
                 if row['source'] not in logical:raise ValueError('未录制的J7不能作为作业轨迹活动轴的映射来源')
                 target[name]=finite(logical[row['source']]*finite(row.get('ratio',1))+finite(row.get('offset_rad',0)))
+        if limits:
+            for i,name in enumerate(JOINT_NAMES):
+                lo,hi=limits[i]
+                target[name]=max(lo,min(hi,target[name]))
         for side in lanes:
             out[side]['positions'].append([target[f'{side}_joint_{axis}'] for axis in range(1,8)])
             out[side]['times'].append(duration*idx/(count-1))
@@ -108,6 +122,10 @@ def synchronized_preparation(trajectory,current,velocity=.10):
     return out
 
 
+class HomePathUnavailable(ValueError):
+    """No usable recorded connection from the current pose."""
+
+
 def safe_home_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
     """Join the recorded path nearby, rewind to HOME, then park the wrists.
 
@@ -116,17 +134,17 @@ def safe_home_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
     """
     current=vector(current);velocity=finite(velocity)
     if max(abs(q) for q in current)<=.05:return None
-    if trajectory is None:raise ValueError('缺少安全回HOME轨迹，禁止直线回零；请先恢复可用的录制作业轨迹')
+    if trajectory is None:raise HomePathUnavailable('缺少安全回HOME轨迹，禁止直线回零；请先恢复可用的录制作业轨迹')
     if velocity<=0:raise ValueError('安全回HOME速度必须为正')
     samples=_trajectory_rows(trajectory)
     axes=[i for i in range(14) if i not in (6,13)]
     if max(abs(samples[0][1][i]) for i in axes)>.08:
-        raise ValueError('已录安全轨迹的HOME端不在HOME范围内，禁止拼接直线归零')
+        raise HomePathUnavailable('已录安全轨迹的HOME端不在HOME范围内，禁止拼接直线归零')
     def distance(row):return max(abs(current[i]-row[i]) for i in axes)
     entry=min(range(len(samples)),key=lambda i:distance(samples[i][1]))
     gap=distance(samples[entry][1])
     if gap>.35:
-        raise ValueError('当前姿态离已录安全轨迹过远（最大关节差%.3frad），禁止直接拼接回HOME；请先人工接回安全路径附近'%gap)
+        raise HomePathUnavailable('当前姿态离已录安全轨迹过远（最大关节差%.3frad），禁止直接拼接回HOME；请先人工接回安全路径附近'%gap)
     positions=[current[:]];times=[0.];previous_time=None
     for t,recorded in reversed(samples[:entry+1]):
         point=recorded[:];point[6]=current[6];point[13]=current[13]
@@ -138,3 +156,44 @@ def safe_home_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
     positions.append([0.]*14)
     return {side:{'positions':[q[base:base+7] for q in positions],'times':times[:]}
             for side,base in (('left',0),('right',7))}
+
+
+def nearest_work_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
+    """Explicit nearest-entry mode: join the closest path segment, then go forward.
+
+    This constructs a bounded joint-space connection, not a collision-free plan.
+    The caller must explicitly select this mode; normal HOME guards are unchanged.
+    """
+    current=vector(current)
+    if trajectory is None:raise ValueError('就近接入需要已录整机作业轨迹')
+    samples=_trajectory_rows(trajectory)
+    axes=[i for i in range(14) if i not in (6,13)]
+    choices=[]
+    for index,((ta,a),(tb,b)) in enumerate(zip(samples,samples[1:])):
+        delta=[b[i]-a[i] for i in axes]
+        norm=sum(v*v for v in delta)
+        fraction=max(0.,min(1.,sum((current[i]-a[i])*v for i,v in zip(axes,delta))/norm)) if norm else 0.
+        point=[x+(y-x)*fraction for x,y in zip(a,b)]
+        cost=sum((current[i]-point[i])**2 for i in axes)
+        choices.append((cost,index,fraction,point,ta+(tb-ta)*fraction))
+    _,index,fraction,point,at=min(choices,key=lambda c:(c[0],c[4]))
+    rows=[(0.,point)]
+    rows.extend((max(.02,t-at),row) for t,row in samples[index+1:] if t>at+1e-9)
+    if len(rows)==1:rows.append((.02,point[:]))
+    tail={side:{'positions':[row[base:base+7] for _,row in rows],
+                'times':[t for t,_ in rows]} for side,base in (('left',0),('right',7))}
+    result=synchronized_preparation(tail,current,velocity)
+    for side in ('left','right'):
+        result[side]['positions'][-1]=trajectory[side]['positions'][-1][:]
+    return result
+
+
+def align_constant_wrists(trajectory,targets):
+    """Copy preparation waypoints using proven constant policy wrist targets."""
+    result=copy.deepcopy(trajectory)
+    if result is None:return None
+    if not isinstance(targets,dict) or set(targets)-{'left','right'}:raise ValueError('固定腕部统计格式错误')
+    for side,value in targets.items():
+        value=finite(value)
+        for row in result[side]['positions']:row[6]=value
+    return result

@@ -65,7 +65,6 @@ class Homing:
             arm=self.leader.arms.get(s,{})
             devices[s]=arm.get('device_id')
             if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):blockers.append(s+'：需连接已确认的可查询USB-CAN')
-            if not profile or profile.get('devices',{}).get(s)!=arm.get('device_id'):blockers.append(s+'：当前USB与已保存零位不一致')
             for i in range(1,7):
                 n=f'{s}_joint_{i}';j=self.leader.samples.get(n,{});target=(profile or {}).get('joints',{}).get(n,{}).get('motor_reference_rad')
                 try:target=number(target)

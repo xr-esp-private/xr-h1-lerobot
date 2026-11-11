@@ -150,7 +150,7 @@ def test_absolute_sender_never_adds_initial_offset_and_runs_until_manual_stop(tm
         def busy(self):pass
         def state(self):
             self.seq+=1
-            return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1',
+            return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1','mapping_version':'map-v1',
                 'joints':[{'name':n,'logical_velocity_rad_s':.8,'position_rad':.1,'raw_rad':.2,'raw_valid':True,'feedback_age_s':.01} for n in JOINT_NAMES],'frame_span_s':.01}
     class Target:
         def begin(self,b,k):
@@ -283,7 +283,7 @@ def test_sender_payload_carries_gripper_when_calibrated(tmp_path):
         def busy(self):pass
         def state(self):
             self.seq+=1
-            return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1',
+            return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1','mapping_version':'map-v1',
                 'joints':[{'name':n,'logical_velocity_rad_s':.8,'position_rad':.1,'raw_rad':.2,'raw_valid':True,'feedback_age_s':.01} for n in JOINT_NAMES],
                 'frame_span_s':.01,'handheld':{'left':{'joy_raw':0,'fresh':True},'right':{'joy_raw':800.,'fresh':True}}}
     class Target:

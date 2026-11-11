@@ -171,8 +171,13 @@ def train(root, output, preset, steps, batch_size, evaluation_samples=0, resume_
             target = output / "policy"
             target.mkdir(exist_ok=True)
             with tempfile.TemporaryDirectory(dir=output, prefix=".checkpoint-") as staging:
-                policy.save_pretrained(Path(staging))
-                for file in Path(staging).iterdir():
+                staging_path = Path(staging)
+                policy.save_pretrained(staging_path)
+                config_path = staging_path / "config.json"
+                saved_config = json.loads(config_path.read_text())
+                saved_config["type"] = policy.config.type
+                config_path.write_text(json.dumps(saved_config, indent=2))
+                for file in staging_path.iterdir():
                     if file.is_file():
                         os.replace(file, target / file.name)
         if (step+1)%1000==0:

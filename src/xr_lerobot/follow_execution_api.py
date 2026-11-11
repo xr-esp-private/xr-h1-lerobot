@@ -5,6 +5,7 @@ import time
 import httpx
 from fastapi import Depends,Header,Body
 from pydantic import BaseModel,Field
+from typing import Literal
 from .core import safe_id
 from .follow_execution import Execution
 from .follow_driver import SystemDriver,lift_state,head_state,hardware_observation
@@ -19,6 +20,9 @@ class FollowJob(BaseModel):
     duration_s:float=Field(default=10,ge=1,le=60)
     open_ended:bool=False
     observe_only:bool=False
+    async_replan:bool=False
+    policy_chunk_points:int|None=Field(default=None,ge=1,le=50)
+    work_entry:str="auto"
     fps:float=Field(default=5,ge=1,le=5)
     velocity:float=Field(default=.05,ge=.01745329252,le=.1745329252)
     ttl_ms:int=Field(default=1000,ge=100,le=1000)
@@ -29,6 +33,7 @@ class FollowJob(BaseModel):
     start_mode:str='absolute'
     purpose:str='record'
     velocity_mode:str='constant'
+    backend:Literal['auto','torch','onnx_cpu','rknn']='auto'
     transport:str='http'
     continuous:bool=False
     speed_mode:str='limited'
@@ -148,6 +153,58 @@ def release_preparation(p,engine,driver,rid):
     if not stopped:raise ValueError('准备运动停止未确认，禁止开始下一次运动；请先停止并核查驱动状态')
 
 
+def planned_robot_home(p, engine, body, owner):
+    from uuid import uuid4
+    from .guarded_home import run_guarded_home, GuardHomeStopUnconfirmed
+    if body.get('workspace_clear') is not True:
+        raise ValueError('离轨回 HOME 需规划，请确认双臂回程空间无桌面、工具或人员干涉')
+    rid=safe_id(body.get('request_id') or 'ret-'+uuid4().hex[:12])
+    if not rid.startswith('ret-'):raise ValueError('回位请求标识错误')
+    cancel_file=p.var/'jobs'/(rid+'.cancel')
+    with engine.lock,p.lock:
+        if engine.live_id or engine.sealing() or getattr(p,'park_active',None):raise ValueError('整机仍有会话或准备运动')
+        if getattr(p,'service_restart_pending',False):raise ValueError('服务正在重启，请稍后重试')
+        if cancel_file.exists():raise ValueError('本轮回 HOME 已取消')
+        p.park_active=(rid,owner)
+        p.guarded_home_request=rid
+        if not hasattr(p,'preparation_running'):p.preparation_running=set()
+        p.preparation_running.add(rid)
+    driver=SystemDriver(p)
+    worker_started=False
+    confirmed=True
+    try:
+        state=driver.snapshot()
+        commands=state.get('state',{}).get('active_commands')
+        if not state['valid'] or not isinstance(commands,dict) or any(commands.values()):
+            raise ValueError('整机反馈无效或仍有运动，不能规划回 HOME')
+        position=state['position_rad']
+        sides=[side for side,base in (('left',0),('right',7)) if max(abs(q) for q in position[base:base+7])>.05]
+        if not sides:return {'accepted':True,'already_parked':True,'mode':'planned'}
+        worker_started=True
+        try:run_guarded_home(p,sides,cancel_file)
+        except GuardHomeStopUnconfirmed:
+            confirmed=False
+            raise
+        state=driver.snapshot()
+        if not state['valid'] or max(abs(q) for q in state['position_rad'])>.05:
+            raise ValueError('回 HOME 路径已执行，但整机实际角度未确认到位')
+        return {'accepted':True,'mode':'planned','request_id':rid,'note':'已按整机规划路径回到 HOME'}
+    finally:
+        if not worker_started:
+            driver.close()
+            with engine.lock,p.lock:
+                p.preparation_running.discard(rid)
+                if getattr(p,'park_active',None)==(rid,owner):p.park_active=None
+                if getattr(p,'guarded_home_request',None)==rid:p.guarded_home_request=None
+        elif confirmed:
+            release_preparation(p,engine,driver,rid)
+            with p.lock:
+                if getattr(p,'guarded_home_request',None)==rid:p.guarded_home_request=None
+        else:
+            driver.close()
+            with p.lock:p.preparation_running.discard(rid)
+
+
 def park_robot(p,engine,body,owner='admin'):
     if body.get('confirm') is not True:raise ValueError('请确认整机回到0°标准位')
     if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回零')
@@ -187,6 +244,16 @@ def stop_preparation(p,body,owner='admin',engine=None):
         if current!=(rid,owner) and owner!='admin':raise ValueError('无权停止其他准备请求')
         if current[0]!=rid:raise ValueError('准备请求不匹配')
         (p.var/'jobs'/(rid+'.cancel')).touch(exist_ok=True)
+        guarded=getattr(p,'guarded_home_request',None)==rid
+    if guarded:
+        deadline=time.monotonic()+19
+        while time.monotonic()<deadline:
+            with p.lock:
+                current=getattr(p,'park_active',None)
+                if current is None or current[0]!=rid:return {'accepted':True,'stopped':True}
+                if rid not in p.preparation_running:break
+            time.sleep(.05)
+        raise ValueError('规划回 HOME 停止未确认，请检查整机')
     driver=SystemDriver(p)
     try:
         result=driver.call('halt_park',id=rid)
@@ -236,9 +303,14 @@ def register(app,p,collector,trainer):
         if fault is not None and (not isinstance(fault,str) or len(fault)>1000):raise ValueError('停止原因错误')
         return engine.stop(sid,who['id'],'capture_fault:'+fault if fault else 'user_stop')
     @app.get('/api/v1/follow-driver-state')
-    def driver_state(who=Depends(collector)):
+    def driver_state(motion_only:bool=False,who=Depends(collector)):
+        if motion_only:
+            with engine.lock:
+                if engine.driver is not None:return engine.snapshot()
         driver=SystemDriver(p)
-        try:return {**driver.snapshot(),**lift_state(p),**head_state(p)}
+        try:
+            state=driver.snapshot()
+            return state if motion_only else {**state,**lift_state(p),**head_state(p)}
         finally:driver.close()
     @app.post('/api/v1/body-restore')
     def body_restore_route(body:dict,who=Depends(collector)):return body_restore(p,body)
@@ -248,31 +320,36 @@ def register(app,p,collector,trainer):
     @app.post('/api/v1/robot-home')
     def robot_home(body:dict,who=Depends(collector)):
         """2026-11-03 用户要求:整机网页提供"安全回HOME"——优先沿当前已安装
-        模型记录的作业轨迹反向(作业位→HOME)途经点执行;无轨迹时拒绝运动。需无进行中的跟随/策略任务。"""
+        模型记录的作业轨迹反向执行；离轨或无可用轨迹时使用整机规划。"""
         if body.get('confirm') is not True:raise ValueError('请确认整机回HOME')
         if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回HOME')
         if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
         if any(j['kind']=='follow-control' and j['state'] in ('QUEUED','RUNNING','VALIDATING') for j in p.db.all('job')):
             raise ValueError('策略任务进行中，请先停止再回HOME')
+        if body.get('plan_from_current') is True:return planned_robot_home(p,engine,body,who['id'])
         trajectory=None
         current_install=p.db.get('installation','current') or {}
         mid=body.get('model_id') or current_install.get('model_id')
         if mid:
             manifest_path=p.var/'models'/safe_id(mid)/'manifest.json'
             if manifest_path.is_file():
-                environment=(json.loads(manifest_path.read_text()) or {}).get('environment') or {}
                 from .work_trajectory import deployment_trajectory
-                trajectory=deployment_trajectory(environment)
+                try:
+                    environment=(json.loads(manifest_path.read_text()) or {}).get('environment') or {}
+                    trajectory=deployment_trajectory(environment)
+                except ValueError:
+                    if body.get('workspace_clear') is not True:raise
         driver=SystemDriver(p)
         try:
             state=driver.snapshot()
             if not state['valid']:raise ValueError('整机反馈陈旧，不能沿轨迹回HOME')
             current=state['position_rad']
         finally:driver.close()
-        from .work_trajectory import safe_home_trajectory,PREPARATION_VELOCITY
-        sides=safe_home_trajectory(trajectory,current)
+        from .work_trajectory import safe_home_trajectory,PREPARATION_VELOCITY,HomePathUnavailable
+        try:sides=safe_home_trajectory(trajectory,current)
+        except HomePathUnavailable:return planned_robot_home(p,engine,body,who['id'])
         if sides is None:return {'accepted':True,'already_parked':True,'mode':'trajectory','note':'当前已在HOME'}
-        result=robot_return_safe(p,engine,{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY},who['id'])
+        result=robot_return_safe(p,engine,{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,'request_id':body.get('request_id')},who['id'])
         result['mode']='trajectory';result['note']='沿已录作业轨迹反向安全回HOME'
         return result
     @app.post('/api/v1/robot-park')
@@ -313,6 +390,11 @@ def register(app,p,collector,trainer):
             capture=getattr(p,'handheld_capture',None)
             if not capture or not capture.enabled or capture.state!='PREPARING' or capture.token!=x_idempotency_key:raise ValueError('请通过本轮手柄采集准备启动会话')
         if spec['mode'] not in ('rehearsal','hardware') or spec['source'] not in ('synthetic','leader','policy'):raise ValueError('模式或来源错误')
+        if spec['work_entry']=='auto':spec['work_entry']='nearest' if spec['source']=='policy' and spec['mode']=='hardware' else 'home'
+        if spec['work_entry'] not in ('home','nearest'):raise ValueError('作业位接入方式错误')
+        if spec['work_entry']=='nearest' and (spec['source']!='policy' or spec['mode']!='hardware'):raise ValueError('就近接入仅支持整机策略任务')
+        if spec['policy_chunk_points'] is not None and spec['source']!='policy':raise ValueError('动作块点数仅支持策略任务')
+        if spec['async_replan'] and (spec['source']!='policy' or spec['record']):raise ValueError('并行重规划仅支持非录制策略任务')
         if spec['observe_only'] and (spec['source']!='policy' or spec['mode']!='hardware' or spec['record']):raise ValueError('真实观测只推理仅支持不录制的策略任务')
         if spec['mode']=='hardware' and (not body.target_device_id or body.source=='synthetic' or not spec['observe_only'] and body.confirm is not True):raise ValueError('真机需显式目标、真实来源和确认')
         if spec['transport'] not in ('http','ros2') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
@@ -330,6 +412,8 @@ def register(app,p,collector,trainer):
             if p.paired(safe_id(body.target_device_id))['role']!='collector':raise ValueError('目标角色需collector')
         elif spec['record']:raise ValueError('本机演练不录制真实数据，请选择采集端')
         with p.lock:
+            if spec['source']=='policy' and not (p.var/'models'/spec['model_id']/'manifest.json').is_file():
+                raise ValueError('本机未找到该模型')
             job,new=p.new_job('follow-control',spec,x_idempotency_key)
             if new:
                 kinds=('training','inference','follow-control')
@@ -351,8 +435,10 @@ def register(app,p,collector,trainer):
             raise ValueError('真机运行尚未启用或未确认；当前阶段请使用软件演练')
         if not body.get('model_id'):raise ValueError('请选择模型')
         mid=safe_id(body['model_id']);model=p.var/'models'/mid
-        if not (model/'manifest.json').is_file():raise ValueError('本机未找到该模型，请先从训练端部署')
-        manifest=json.loads((model/'manifest.json').read_text())
+        manifest_path=model/'manifest.json'
+        if not manifest_path.is_file():raise ValueError('本机未找到该模型，请先从训练端部署')
+        manifest_text=manifest_path.read_text()
+        manifest=json.loads(manifest_text)
         if manifest.get('kind')!='model':raise ValueError('不是模型包')
         if manifest.get('policy') not in ('act','act-smoke','smolvla'):raise ValueError('仅支持ACT/SmolVLA策略')
         if mode=='hardware' and (str(manifest.get('robot_model','')).startswith('synthetic') or str(manifest.get('policy','')).endswith('smoke')):
@@ -360,6 +446,12 @@ def register(app,p,collector,trainer):
         fps=float(body.get('fps',5));ttl=int(body.get('ttl_ms',1000))
         if not 1<=fps<=5 or not 100<=ttl<=1000:raise ValueError('频率/TTL超出范围')
         if ttl<=1000/fps+100:raise ValueError('策略发送间隔需小于TTL并留出网络余量')
+        # plan 10.2:首轮NPU对照需velocity 0.05实际透传——替换旧硬编码.1745，默认保持兼容
+        velocity=body.get('velocity',.1745329252)
+        if isinstance(velocity,bool) or not isinstance(velocity,(int,float)) or not .01745329252<=float(velocity)<=.1745329252:
+            raise ValueError('速度需为0.01745~0.17453 rad/s数值')
+        backend=body.get('backend','auto')
+        if backend not in ('auto','torch','onnx_cpu','rknn'):raise ValueError('策略后端需为auto/torch/onnx_cpu/rknn')
         task=body.get('task') or manifest.get('dataset_task') or '整机本地策略运行'
         if not isinstance(task,str) or not 1<=len(task)<=500:raise ValueError('任务文本长度错误')
         cameras=body.get('cameras')
@@ -371,12 +463,22 @@ def register(app,p,collector,trainer):
         else:
             duration=min(59,float(body.get('duration_s',10)))
             if not 1<=duration:raise ValueError('运行时长错误')
+        async_replan=body.get('async_replan',False)
+        if type(async_replan) is not bool:raise ValueError('并行推理参数错误')
+        chunk_points=body.get('policy_chunk_points')
+        if chunk_points is not None and (type(chunk_points) is not int or not 1<=chunk_points<=50):raise ValueError('动作块点数错误')
+        work_entry=body.get('work_entry','home')
+        if work_entry not in ('home','nearest'):raise ValueError('作业位接入方式错误')
+        if work_entry=='nearest' and mode!='hardware':raise ValueError('就近接入仅支持真机任务')
         spec={'mode':mode,'source':'policy','model_id':mid,'task':task,'duration_s':duration,'fps':fps,'observe_only':observe_only,
-            'cameras':cameras,'record':False,'confirm':body.get('confirm') is True,'velocity':.1745,'ttl_ms':ttl,
+            'cameras':cameras,'record':False,'confirm':body.get('confirm') is True,'velocity':float(velocity),'backend':backend,'ttl_ms':ttl,
             'leader_profile_version':'local','mapping_version':'local','start_mode':'absolute','purpose':'debug',
             'velocity_mode':'constant','transport':'http','continuous':False,'speed_mode':'limited','handheld_capture':False,
-            'local':True,'open_ended':open_ended,'action_contract':manifest.get('action_contract')}
+            'local':True,'open_ended':open_ended,'action_contract':manifest.get('action_contract'),
+            'async_replan':async_replan,'policy_chunk_points':chunk_points,'work_entry':work_entry}
         with p.lock:
+            if not manifest_path.is_file():raise ValueError('本机未找到该模型，请先从训练端部署')
+            if manifest_path.read_text()!=manifest_text:raise ValueError('模型版本已变化，请刷新后重试')
             job,new=p.new_job('follow-control',spec,x_idempotency_key)
             if new:
                 if any(j['kind'] in ('training','inference','follow-control') and j['id']!=job['id'] and j['state'] in ('QUEUED','RUNNING','VALIDATING') for j in p.db.all('job')):

@@ -1,5 +1,13 @@
 # Code Map（路由总表）
 
+## task-doc: 整机RK3576 NPU开发交接
+- next-route: `docs/wsl-closed-loop-next-plan-20261109.md`推荐以WSL GPU、新鲜观测及实际停稳后取帧先完成静态抓取，RKNN暂停为独立支线；仅方案未实施。
+- board-audit: `docs/agent-tasks/onboard-rk3576-npu/board-audit-20261109.md`为H1实际同缓存CPU/RKNN对照及选择性FFN量化107帧结果，原INT8在ORT1.19.2缺ConvInteger内核。
+- audit: `docs/agent-tasks/onboard-rk3576-npu/result-audit-20261109.md`复核实现后FP16/INT8归因、代码回归及本机离线对照，硬件极限尚未证明。
+- entry: `docs/agent-tasks/onboard-rk3576-npu/handoff.md`；完整开发合同`plan.md`；事实记录`progress.md`（同目录）。
+- responsibility: T00–T12实施、AC-01–17验收、现有与待开发命令、无动作/实物测试、封存与回滚。
+- notes: 原2026-11-06指导文档是历史基线；11-09已实现部分RKNN并实测，当前精度/实时/抓取仍未完成验收；实际芯片RK3576。
+
 > 2026-10-15初始化。先读本表与memory/active.md，按职责定位后只读候选代码。每模块≤8行；目录审计不等于运行验收。
 > 本项目在ROS仓库上一级同级目录；原生H1执行代码不在本目录，见相邻xr-h1-ros2。历史文档不覆盖最新handoff/验收。
 
@@ -40,11 +48,19 @@
 - notes: 上传成功保留源；传输中断与重复发送不等于删除/重新采集
 
 ## module: 训练、离线推理与模型管理
+- removal: model_management.py 删除本机模型包、检查安装/回滚及任务占用；App.vue 模型列表确认；dataset_management.py 读取剩余模型引用。
 - entry: `src/xr_lerobot/training.py`；`tools/ml_worker.py`；`tools/smolvla_worker.py`
 - responsibility: 训练/推理子进程、checkpoint、模型包/安装/回滚
 - data: ACT/SmolVLA、预设、loss、模型与归一化参数、安装版本
 - depends: tools/ml_runtime.py auto CPU/CUDA、独立.venv-lerobot；实时策略tools/live_policy_worker.py（FP32与验证一致；时延补偿显式可选默认关）；tools/active_state_processor.py注册xr_active_state_v1，在归一化后只保留活动侧状态，训练/推理/导出共享序列化步骤；tools/act_workflow.py含来源划分/每千步验证及单臂活动侧独立误差；tools/dataset_stats.py修uint8统计与校验；tools/repair_dataset_image_stats.py派生修复历史统计。
 - notes: ACT生产预设使用视觉预训练/归一化、dropout=0（单完整录制对照），act_workflow.configure_training_dropout同步续训配置/模块并记录变更，initial_motion_indices只排人类启动等待的训练采样前缀，保留原完整验证并另存活动段验证，smoke仅验链路；ACT的resume_model_id只接同数据版本权重/pre/post/split，追加steps并累计TB步数，fresh optimizer，tests/test_training_continuation.py与test_image_statistics.py验收；ACT/SmolVLA可离线inference-jobs；本地加载不下载初始化权重；collector安装/回滚权限不变。
+
+## module: 整机RK3576 NPU后端（T00–T12开发中）
+- entry: `src/xr_lerobot/policy_backends.py`（平台侧纯stdlib协议）；tools/build_policy_probe_fixtures.py、tools/build_policy_rknn.py、tools/check_policy_backend.py、tools/benchmark_policy_backend.py、tools/probe_npu_environment.py
+- responsibility: backend枚举auto/torch/onnx_cpu/rknn解析（显式rknn缺制品/target不符即失败禁止静默回CPU）、backend_variants制品schema校验、观测时间质量分级；fixture构建(与训练评估同口径1045/865+FP32参考+PNG物化sha256)、ONNX→RKNN两段转换(导出段.venv-lerobot/转换段.venv-npu-convert，源SEALED只读)、后端精度/不变性对照(AC-05: 关节≤0.5°/爪≤0.02/无NaN/分类无新翻转；AC-06: 右侧扰动逐位不变)、板端只读环境探针；benchmark_policy_backend.py为AC-09/10性能基准(预热50+次数/时长模式,P50/P95/P99/max/丢弃率+RSS/温度/频率,fixture输入并标注非真实观测)
+- data: 模型包backend_variants扩展、fixture manifest(来源/拆分/散列)、precision报告、environment.json
+- depends: .venv-npu-convert(rknn-toolkit2==2.3.2对齐板端Lite2)；板端rknnlite 2.3.2/rknpu0.9.8；live_policy_worker现有Torch/ONNX路径不动
+- notes: docs/agent-tasks/onboard-rk3576-npu/{plan,handoff,progress}.md为开发合同；do_quantization=False≠全图FP32/全NPU，算子落点以conversion.log为准；local-policy-jobs的velocity硬编码.1745待T05/T07接线修正
 
 ## module: 制品与动作合同
 - policy: policy_schema.py定义14+2维、两爪有效性、ACT检查点schema；底层Driver1仍14轴。
@@ -85,6 +101,11 @@
 ## module: 跟随任务发起与发送
 - entry: `src/xr_lerobot/follow_sender.py`；`src/xr_lerobot/follow_execution_api.py`；`src/xr_lerobot/follow_simulation.py`
 - capture: handheld_capture.py后台按键/片段编排，capture_voice.py播放assets/capture-voice离线提示；capture_pose.py保存固定作业姿态及爪初值；capture_scope.py共用单臂活动范围/固定侧关节夹爪约束；handheld_capture.py负责work_pose_ready/保持缓存刷新与scope_ready/generation接管；leader/capture_hold.py固定保持与受限回位，首次可跟随调姿后记录并保持，已存起点启用及每段后返回再按键开录；docs/handheld-capture-guide.md。
+- home: work_trajectory.py负责软限换算与近轨倒带；follow_execution_api.py调度离轨HOME，guarded_home.py和tools/ros/guard_home_worker.py使用H1 ArmPlan/ArmPlanRun及停止确认。
+- diagnostic: FollowJob.policy_chunk_points显式完整块原序执行对照，仅非async策略；默认调度不变，tests/test_follow_execution.py覆盖慢首点与完整爪序列。
+- wrist: live_policy_worker.fixed_wrist_targets只从checkpoint恒定action统计读取J7；work_trajectory.align_constant_wrists对齐准备轨迹，修复旧环境腕角与新数据不符，不改源模型。
+- startup: work_trajectory.nearest_work_trajectory按显式nearest模式接入最近线段并正向去作业位；API auto对hardware policy默认nearest，home模式仍保留，无碰撞规划保证。
+- async: src/xr_lerobot/policy_replanning.py提供async_replan单槽最新候选，follow_sender短前缀交接/慢目标更新/源龄检查；tests/test_follow_execution.py与tests/test_policy_replanning.py覆盖并发、旧预测丢弃、在途取消。
 - responsibility: trainer任务发起/取消、leader或policy目标发送；纯模拟协议台；PeerTarget.call仅GET及明确capture端点event_id对响应断开有界重试，tests/test_peer_response_recovery.py覆盖不确定POST不重放
 - data: 映射q/v、absolute/continuous/source、ACK年龄/序号/RTT、任务日志
 - depends: Leader、ML policy worker、ROS或HTTP；work_trajectory.py将绑定标定的示教6轴原始轨迹转为可携带整机7轴逻辑轨迹、部署前校验/双臂共享时序，safe_home_trajectory统一模型/robot-home/示教整机回程（附近接入反向原路，缺路或距离过远拒绝，无直线归零兜底），准备速度对齐示教既有.1745rad/s；tests/test_work_trajectory.py；早期模拟路由follow_api.py
@@ -95,6 +116,7 @@
 - responsibility: collector目标校验/TTL/生命周期、FakeDriver/SystemDriver和非录制异步审计
 - data: follow-execution、内存live_record、accepted-actions.jsonl、有界队列
 - depends: tools/driver_bridge.py→D-Bus Driver1；native在相邻xr-h1-ros2/src/xr_arm_driver
+- regression: tests/test_camera_worker_lifecycle.py覆盖worker实际订阅切换/退订对象与预热空闲回收；有限策略会话预算扣begin响应时延。
 - notes: follow_driver的_read_camera_frames共用推理/缩略预览，空帧或旧缓存均重订阅；并行JPEG降采样后读取持久只读桥接，bridge提供同机采样时间；policy_schema区分源200ms与推理处理/传输1秒，训练校验不变；一侧失败停双侧，40ms插补在native。
 
 ## module: 已接受动作录制与专家数据导出
@@ -114,3 +136,18 @@
 - data: 角色/设备/数据集/任务/模型状态、SSE日志、示教/跟随指标
 - depends: Vue3/TS/Vite；frontend/package.json；构建npm run build
 - notes: LeaderPage工作台连接/完整向导/折叠维护，诊断仅只读对照；App统一整机→模型版本→部署；LeaderFollowPanel会话恢复，RobotMonitor整机监控；实施docs/ui-implementation-20261016.md
+
+## module: 策略运行页面参数
+- entry: frontend/src/policy-run-params.ts；frontend/src/PolicyRunPanel.vue；frontend/src/PolicyRunMonitor.vue
+- responsibility: 新任务并行观测/16点交接默认值、历史重试保参、按实际spec显示模式及显式再来一轮入口
+- tests: frontend/tests/policy-run-params.test.mjs
+
+## module: 闭爪前反馈时序
+- entry: src/xr_lerobot/policy_feedback.py；tools/build_policy_tracking_profile.py；follow_sender.py
+- responsibility: 模型/标定绑定var/policy-tracking统计配置，仅真机并行策略启用；闭爪起始前保持原爪开度送原关节目标，用新鲜实测反馈确认稳定后发原闭爪值；不修改角度/增益/标定
+- tests: tests/test_policy_feedback.py；tests/test_follow_execution.py的defers_claw
+
+## module: 相机网页实时预览
+- entry: frontend/src/CameraMjpeg.vue、mjpeg.ts；CaptureCameraPreview.vue 与 PolicyRunMonitor.vue 共用。
+- backend: app.py 的固定相机路由及配对代理；camera_stream.py 复用控制台8088的压缩JPEG流，单路最多8fps。
+- data: 网页实时画面使用multipart MJPEG；数据集回放仍使用视频文件，录制、模型观测和单帧接口各走现有路径。

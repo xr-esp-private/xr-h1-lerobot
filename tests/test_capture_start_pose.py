@@ -31,7 +31,12 @@ def test_pose_persists_separately_and_invalidates_bindings(pose_context):
     assert p.db.get('leader','capture-start-pose')==pose
     assert pose['position_rad']==[.2]*14 and pose['raw_motor_rad']=={'left':[.3]*6,'right':[.3]*6}
     assert l.calibration.active==calibration and l.mapping==mapping
+    l.arms['left']['device_id'],l.arms['right']['device_id']=l.arms['right']['device_id'],l.arms['left']['device_id']
     assert capture_pose.validate(pose,l,'robot',robot)==pose
+    l.arms['right']['connected']=False
+    with pytest.raises(ValueError,match='连接左右'):
+        capture_pose.validate(pose,l,'robot',robot)
+    l.arms['right']['connected']=True
     for field in ('leader_profile_version','mapping_version','target_device_id'):
         changed=copy.deepcopy(pose);changed[field]='changed'
         with pytest.raises(ValueError,match='变化'):capture_pose.validate(changed,l,'robot',robot)
@@ -82,7 +87,9 @@ def tick_hold(h,l,clock,count=1):
 
 
 def test_local_return_keeps_leases_limits_speed_and_never_writes_j7(controller):
-    _,l,t=controller;l.capture_hold=h=CaptureHold(l,lambda:t[0]);h.hold();tick_hold(h,l,t,80)
+    _,l,t=controller;l.capture_hold=h=CaptureHold(l,lambda:t[0])
+    l.arms['left']['device_id']='new-usb-port'
+    h.hold();tick_hold(h,l,t,80)
     assert h.public()['state']=='HELD'
     tokens={s:a['token'] for s,a in h.arms.items()}
     before={s:len(a['transport'].calls) for s,a in l.arms.items()}

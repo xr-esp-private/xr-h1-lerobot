@@ -160,7 +160,9 @@ class Leader:
                 # 电机使能中反馈其实一直在，不能显示成"无数据"。
                 feedback_fresh=bool(v and age is not None and age<=0.2 and arm.get("connected"))
                 raw_valid=bool(feedback_fresh and (is_handheld or v["status"]==0 or controlled and v['status']==1))
-                c=profile["joints"].get(name) if profile and profile["devices"].get(side)==arm.get("device_id") and profile.get("source_layout",MOTOR_LAYOUT)==self.layout else None
+                # The operator assigns each live connection to a logical arm.
+                # Saved USB paths are calibration provenance, not arm identity.
+                c=profile["joints"].get(name) if profile and arm.get("connected") and profile.get("source_layout",MOTOR_LAYOUT)==self.layout else None
                 position=self.core.position(v["raw_rad"],c) if raw_valid and c else None
                 limits_ok=bool(c and (profile.get('method')=='zero-direction/v1' or (isinstance(c.get('minimum_rad'),(int,float)) and isinstance(c.get('maximum_rad'),(int,float)) and position is not None and c['minimum_rad']-0.03<=position<=c['maximum_rad']+0.03)))
                 valid=raw_valid and position is not None and math.isfinite(position) and limits_ok
@@ -205,7 +207,7 @@ class Leader:
                 "gripper":{"supported":False,"reason":"按官方采集方式仅记录手持原始输入，不提供独立夹爪控制"},"execution":False,"homing":self.home.public()}
             result['calibration_ready']=all(j['calibrated'] for j in joints if j['name'] in required)
             errors=[]
-            if not result['calibration_ready']:errors.append('示教零位/方向适配未应用或与当前USB绑定不匹配')
+            if not result['calibration_ready']:errors.append('示教零位/方向适配未应用、布局不匹配或示教臂未连接')
             for side,label in (('left','左'),('right','右')):
                 rows=[j for j in joints if j['name'] in required and j['name'].startswith(side+'_')]
                 bad=[j for j in rows if not j['raw_valid']]

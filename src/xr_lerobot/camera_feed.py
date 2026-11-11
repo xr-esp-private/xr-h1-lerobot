@@ -115,14 +115,23 @@ class CameraFeed:
             self.failed = True
             return False
 
-    def set_subscription(self, on, timeout=3.0):
-        """录制开始/结束时开/关订阅;空闲时worker零CPU。"""
+    def set_subscription(self, on, timeout=3.0, cameras=None):
+        """录制开始/结束时开/关订阅;空闲时worker零CPU。
+
+        cameras=None订阅全部(录制语义);策略观测传所需相机列表,
+        省去无关30Hz流反序列化(P1热点:三路全订在RK3576上挤占编码/发布)。
+        """
         if not self.ready:
             return
-        request = json.dumps({"kind": "sub", "on": bool(on)}).encode() + b"\n"
+        payload = {"kind": "sub", "on": bool(on)}
+        if cameras:
+            payload["cameras"] = sorted(set(c for c in cameras if c in ("left", "right", "head")))
+        request = json.dumps(payload).encode() + b"\n"
         deadline = time.monotonic() + timeout
         try:
             with self.lock:
+                # Also expire prewarm subscriptions that never received an observation.
+                if on:self.last_observation_at=time.monotonic()
                 self.ipc.send(request)
                 while time.monotonic() < deadline:
                     if not select.select([self.ipc], [], [], min(.3, deadline - time.monotonic()))[0]:

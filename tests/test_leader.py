@@ -111,7 +111,7 @@ def test_stale_left_input_preserves_calibration_and_reports_side(leader):
     assert not any('未应用' in v for v in state['readiness_errors'])
     with pytest.raises(ValueError,match='左示教臂.*陈旧'):preview(state,leader.mapping)
 
-def test_calibration_stable_capture_and_binding(leader):
+def test_calibration_applies_to_selected_side_after_usb_port_change(leader):
     both(leader)
     with pytest.raises(ValueError,match='一秒'):leader.capture(NAMES[:7],'zero')
     time.sleep(1.1)
@@ -121,9 +121,10 @@ def test_calibration_stable_capture_and_binding(leader):
     leader.calibration.capture(NAMES[0],'b',1.2,'left-usb');second=leader.calibration.apply()
     assert first['id']!=second['id']
     leader.calibration.rollback(first['id']);assert leader.calibration.active['id']==first['id']
-    leader.disconnect('left');leader.connect('left','replacement');wait_for(lambda:leader.state()['raw_ready'])
-    assert not leader.state()['valid']
-    with pytest.raises(ValueError,match='更换'):leader.calibration.capture(NAMES[0],'zero',0,'replacement')
+    before=leader.state()['position_rad']
+    leader.disconnect('left');leader.connect('left','new-usb-port');wait_for(lambda:leader.state()['valid'])
+    assert leader.state()['position_rad']==before
+    with pytest.raises(ValueError,match='更换'):leader.calibration.capture(NAMES[0],'zero',0,'new-usb-port')
 
 def test_incomplete_and_semantic_direction(p,core):
     c=Calibration(p)

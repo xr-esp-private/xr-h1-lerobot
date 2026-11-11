@@ -67,6 +67,7 @@ onUnmounted(()=>{events?.close();clearInterval(timer)})
     <div class="leader-status-strip"><span v-for="side in sides" :key="side"><i class="dot"></i>{{title(side)}} {{state.arms[side]?.connected?'已连接':'未连接'}}</span><span>示教适配 {{state.calibration_ready?'已应用':'待核对'}}</span><span>输入反馈 {{state.control_raw_ready?'就绪':'未就绪'}}</span><span>J7 {{state.held_joint_names?.length?'保持起始角度':'滚轮映射'}}</span></div>
     <div v-show="view==='workspace'">
       <div v-if="error" class="banner error" role="alert">{{error}}</div><div v-if="notice" class="banner success" role="status">{{notice}}</div>
+      <p class="muted small">按实体左臂、右臂选择串口，可用实时读数核对。更换 USB 插口后，重新选择对应串口即可使用原标定。</p>
       <div class="device-grid leader-devices">
         <section v-for="s in sides" :key="s" class="panel connection-card">
           <div class="section-title"><h3>{{title(s)}}示教臂</h3><span class="pill">{{state.arms[s]?.connected?'串口已连接':'等待连接'}}</span></div>

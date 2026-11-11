@@ -29,10 +29,10 @@ def coordinator(tmp_path,monkeypatch):
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None))
     c.enabled=True;c.token='t';c.state='HOLDING';c.config={'single_side':True,'active_side':'both','target_device_id':'robot'}
     c.round_pose={'position_rad':[.2]*14,'raw_motor_rad':{'left':[.2]*6,'right':[.2]*6},'return_trajectory':{'left':[[0.]*6,[.2]*6],'right':[[0.]*6,[.2]*6]}}
-    c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':[.2]*14},get=lambda sid:{'last_ack':{'phase':'aligning'}})
+    c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':[.2]*14},get=lambda sid:{'state':'ACTIVE','last_ack':{'phase':'aligning','capture_generation':c.channel()['generation']}})
     c.sid='session';c._channel={'holding':True,'generation':1,'position_rad':[.2]*14}
     monkeypatch.setattr('xr_lerobot.handheld_capture.preview',lambda state,*a:state)
-    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a:None)
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**kw:None)
     def control(action,token=None):c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
     c.control=control
     leader.capture_hold=SimpleNamespace(public=lambda:{'state':'HELD'},return_to_waypoints=lambda *a,**k:None)
@@ -106,3 +106,14 @@ def test_collector_enforces_model_scope_on_every_update(tmp_path):
             assert ack['gripper_position']==([-1.,.9] if seq==1 else [.1,.9])
             assert engine.driver.target[7:]==[.02]*7
     finally:engine.close()
+
+
+def test_stationary_legacy_trajectory_can_only_hold_at_the_actual_work_pose(tmp_path,monkeypatch):
+    c,_=coordinator(tmp_path,monkeypatch)
+    traj={side:[[.2]*6]*57 for side in ('left','right')}
+    monkeypatch.setattr(c,'_work_pose_reached',lambda:False)
+    with pytest.raises(ValueError,match='只记录了静止作业姿态'):
+        c.replay_return('t',traj,forward=True)
+    monkeypatch.setattr(c,'_work_pose_reached',lambda:True)
+    c.replay_return('t',traj,forward=True)
+    assert c.work_pose_ready and c.channel()['holding']

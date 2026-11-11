@@ -1,4 +1,15 @@
 export type DatasetChoice = { episode_id: string, task?: string }
+
+export type DatasetListKind = 'recordings' | 'training'
+type DatasetFormat = { episode_id?: string, source_kind?: string, files?: { path: string }[] }
+
+export function hasLeRobotData(dataset: DatasetFormat) {
+  return Array.isArray(dataset.files) && dataset.files.some(file => file.path === 'lerobot/meta/info.json')
+}
+
+export function datasetListKind(dataset: DatasetFormat): DatasetListKind {
+  return dataset.source_kind === 'h1-demonstration-bundle' || hasLeRobotData(dataset) ? 'training' : 'recordings'
+}
 export type DeletionEntry = DatasetChoice & {
   status: 'checking' | 'ready' | 'blocked' | 'failed' | 'uncertain' | 'trashed' | 'purged'
   manifest_hash?: string

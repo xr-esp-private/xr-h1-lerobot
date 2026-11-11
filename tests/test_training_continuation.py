@@ -55,3 +55,39 @@ def test_worker_verification_rejects_corrupt_weights_and_path(setup):
 def test_new_training_remains_supported(setup):
     p,_,_,_=setup
     assert continuation_source(p,{'dataset_id':'data','preset':'act'}, {}) is None
+
+
+def test_install_accepts_single_arm_camera_subset(tmp_path, monkeypatch):
+    """单臂模型manifest缺非活动侧相机时应可安装(2026-11-10现场:板端config声明3相机)."""
+    import json as _json
+    from xr_lerobot import training as T
+    JOINT14 = ['left_joint_%d' % i for i in range(1, 8)] + ['right_joint_%d' % i for i in range(1, 8)]
+    GRIP = ['left_gripper_opening', 'right_gripper_opening']
+    cam = {'dtype': 'image', 'shape': [480, 640, 3], 'names': ['height', 'width', 'channels']}
+    state = {'dtype': 'float32', 'shape': [16], 'names': JOINT14 + GRIP}
+    board_obs = {'observation.state': state, 'observation.images.head': cam,
+                 'observation.images.left': cam, 'observation.images.right': cam}
+    action = dict(state)
+    class P:
+        var = tmp_path
+        class db:
+            store = {}
+            @classmethod
+            def get(cls, collection, key): return cls.store.get(collection, {}).get(key)
+            @classmethod
+            def put(cls, collection, key, v): cls.store.setdefault(collection, {})[key] = v
+        config = {'robot_model': 'xr-aih1', 'calibration_version': 'c' * 64,
+                  'observation_schema': board_obs, 'action_schema': action}
+    model_obs = {k: v for k, v in board_obs.items() if k != 'observation.images.right'}
+    manifest = {'kind': 'model', 'episode_id': 'm1', 'state': 'SEALED', 'category': 'model',
+                'files': [], 'robot_model': 'xr-aih1', 'calibration_version': 'c' * 64,
+                'observation_schema': model_obs, 'action_schema': action,
+                'architecture': 'pytorch-portable', 'active_side': 'left',
+                'policy': 'act'}
+    folder = tmp_path / 'models' / 'm1'; folder.mkdir(parents=True)
+    (folder / 'manifest.json').write_text(_json.dumps(manifest))
+    monkeypatch.setattr(T, 'validate_manifest', lambda m: None)
+    from xr_lerobot.policy_schema import validate_model
+    monkeypatch.setattr('xr_lerobot.policy_schema.validate_model', lambda f, m: 16)
+    result = T.install_model(P(), {'model_id': 'm1'})
+    assert result['state'] == 'INSTALLED'

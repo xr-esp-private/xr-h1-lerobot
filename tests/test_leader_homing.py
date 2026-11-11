@@ -99,11 +99,11 @@ def test_start_only_queues_no_tx_and_success_requires_disabled_feedback(controll
     assert r['manual_j7'] is True
 
 
-@pytest.mark.parametrize('change',['no_profile','wrong_usb','stale','enabled','torque','far','bad_layout'])
+@pytest.mark.parametrize('change',['no_profile','disconnected','stale','enabled','torque','far','bad_layout'])
 def test_invalid_preflight_sends_nothing(controller,change):
     m,l,t=controller
     if change=='no_profile':l.calibration.active=None
-    elif change=='wrong_usb':l.arms['left']['device_id']='replacement'
+    elif change=='disconnected':l.arms['left']['connected']=False
     elif change=='stale':l.samples[NAMES[0]]['received_monotonic']-=1
     elif change=='enabled':l.samples[NAMES[0]]['status']=1
     elif change=='torque':l.samples[NAMES[4]]['torque_nm']=2
@@ -112,6 +112,17 @@ def test_invalid_preflight_sends_nothing(controller,change):
     assert not m.preview()['available']
     with pytest.raises(ValueError):m.start(spec(m))
     assert all(not a['transport'].calls for a in l.arms.values())
+
+
+def test_home_accepts_new_port_but_rejects_pre_swap_preview(controller):
+    m,l,_=controller
+    before=spec(m,'left')
+    l.arms['left']['device_id']='new-usb-port'
+    assert m.preview('left')['available']
+    with pytest.raises(ValueError,match='重新预览'):
+        m.start(before)
+    assert l.arms['left']['transport'].calls==[]
+    assert m.start(spec(m,'left'))['device_ids']=={'left':'new-usb-port'}
 
 
 @pytest.mark.parametrize('patch',[{'confirm':False},{'supported':False},{'profile_version':'old'},{'device_ids':{}},{'speed_deg_s':20},{'position_rad':[0]*6}])

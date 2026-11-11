@@ -71,6 +71,21 @@ def preview(state,mapping,hold_positions=None):
         'requires_follower_positions':bool(held and hold_positions is None),'execution':False}
 
 
+class LeaderFrameSkew(ValueError):
+    """All required axes are valid, but their samples do not form one frame."""
+
+
+def is_control_frame_skew(state):
+    if state.get('valid'):
+        return False
+    span = state.get('control_frame_span_s')
+    if not isinstance(span, (int, float)) or not .1 < span <= .2:
+        return False
+    required = set(state.get('controlled_joint_names') or [])
+    valid = {joint['name'] for joint in state.get('joints', []) if joint.get('valid')}
+    return bool(required) and required <= valid
+
+
 class VelocityNotReady(ValueError):
     pass
 

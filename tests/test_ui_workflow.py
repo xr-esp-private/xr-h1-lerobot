@@ -118,7 +118,7 @@ def test_camera_preview_uses_shared_ros_source_and_bounds_payload(tmp_path,monke
     data=io.BytesIO();Image.new('RGB',(1600,1200),(80,100,120)).save(data,format='JPEG')
     class Feed:
         subscribed=False
-        def set_subscription(self,on,timeout=3.):self.subscribed=on
+        def set_subscription(self,on,timeout=3.,cameras=None):self.subscribed=on
         def frame(self,name,timeout=.4):
             return {'jpeg':data.getvalue(),'seq':7,'recv_mono':time.monotonic()-(.01 if self.subscribed else 30.),'pipeline_s':.02}
     feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
@@ -143,3 +143,101 @@ def test_camera_proxy_forwards_only_preview_size_and_age_headers(tmp_path,monkey
     assert r.status_code==200 and seen==[{'size':'640x480'}]
     assert r.headers['x-xr-frame-age']=='.12' and r.headers['x-xr-preview-source']=='ros'
     assert 'x-private' not in r.headers
+
+
+def test_mjpeg_routes_relay_only_known_camera_streams_and_close_upstream(tmp_path,monkeypatch):
+    import httpx
+    from xr_lerobot import camera_stream
+    trainer,client_trainer=client(tmp_path/'trainer')
+    collector,client_collector=client(tmp_path/'collector','collector')
+    trainer.db.put('peer','h1',{'device_id':'h1','role':'collector'})
+    jpeg=b'\xff\xd8\r\n\r\n\xff\xd9'
+    part=b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 8\r\n\r\n'+jpeg+b'\r\n'
+    closed=[];requests=[]
+    class Parts(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in (part[:3],part[3:29],part[29:-3],part[-3:]):yield chunk
+        async def aclose(self):closed.append(True)
+    def upstream(request):
+        requests.append(request.url.path)
+        return httpx.Response(200,stream=Parts(),headers={'Content-Type':camera_stream.MEDIA_TYPE})
+    real_client=httpx.AsyncClient
+    monkeypatch.setattr(trainer,'peer_client',lambda peer,**kw:real_client(base_url='https://h1',transport=httpx.MockTransport(upstream)))
+    monkeypatch.setattr('xr_lerobot.app.httpx.AsyncClient',lambda **kw:real_client(base_url='http://console',transport=httpx.MockTransport(upstream)))
+    for c,path in [(client_collector,'/api/v1/cameras/left/stream.mjpeg'),
+                   (client_trainer,'/api/v1/devices/h1/proxy/cameras/left/stream.mjpeg')]:
+        response=c.get(path)
+        assert response.status_code==200 and response.content==part
+        assert response.headers['content-type']==camera_stream.MEDIA_TYPE
+        assert response.headers['cache-control']=='no-store'
+    assert requests==['/api/cameras/left/stream.mjpeg','/api/v1/cameras/left/stream.mjpeg']
+    assert len(closed)==2
+    assert client_trainer.get('/api/v1/devices/h1/proxy/cameras/other/stream.mjpeg').status_code==403
+    assert client_trainer.post('/api/v1/devices/h1/proxy/cameras/left/stream.mjpeg',json={}).status_code==403
+    assert client_collector.get('/api/v1/cameras/other/stream.mjpeg').status_code==404
+
+
+def test_mjpeg_disconnect_closes_an_idle_upstream():
+    import anyio
+    import httpx
+    from xr_lerobot.camera_stream import MEDIA_TYPE, relay
+
+    async def check():
+        closed = anyio.Event()
+        sent = anyio.Event()
+        class Idle(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'first bytes'
+                await anyio.sleep_forever()
+            async def aclose(self):
+                closed.set()
+        upstream = httpx.AsyncClient(base_url='http://camera', transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=Idle(), headers={'Content-Type': MEDIA_TYPE})))
+        response = await relay(upstream, '/camera')
+        async def receive():
+            await sent.wait()
+            return {'type':'http.disconnect'}
+        async def send(message):
+            if message['type']=='http.response.body':sent.set()
+        with anyio.fail_after(1):
+            await response({'type':'http','asgi':{'spec_version':'2.3'}}, receive, send)
+        assert sent.is_set() and closed.is_set() and upstream.is_closed
+
+    anyio.run(check)
+
+
+def test_delete_model_releases_dataset_and_preserves_other_files(tmp_path):
+    import json
+    from xr_lerobot.dataset_management import blockers
+
+    p, c = client(tmp_path)
+    models = p.var / 'models'
+    dataset = p.var / 'datasets' / 'source-data'
+    dataset.mkdir()
+    sample = dataset / 'sample'
+    sample.write_text('source')
+    for mid, source in (('model-a', 'source-data'), ('model-b', 'different-data')):
+        folder = models / mid
+        folder.mkdir()
+        (folder / 'manifest.json').write_text(json.dumps({
+            'kind': 'model', 'episode_id': mid, 'dataset_id': source, 'policy': 'act',
+        }))
+    route = '/api/v1/models/model-a/delete'
+    payload = {'model_id': 'model-a', 'confirm': True}
+    assert blockers(p, 'source-data')[0]['id'] == 'model-a'
+    assert c.post(route, json={'model_id': 'model-b', 'confirm': True}).status_code == 409
+    job = {'kind': 'training', 'id': 'training-b', 'state': 'RUNNING', 'spec': {'resume_model_id': 'model-a'}}
+    p.db.put('job', job['id'], job)
+    assert c.post(route, json=payload).status_code == 409
+    p.db.put('job', job['id'], {**job, 'state': 'SUCCEEDED'})
+    for field in ('model_id', 'previous_model_id'):
+        p.db.put('installation', 'current', {field: 'model-a'})
+        assert c.post(route, json=payload).status_code == 409
+    p.db.put('installation', 'current', {'model_id': 'model-b'})
+    assert c.post(route, json=payload).json() == {'model_id': 'model-a', 'deleted': True}
+    assert c.post(route, json=payload).status_code == 200
+    assert blockers(p, 'source-data') == []
+    assert sample.read_text() == 'source'
+    assert not (models / 'model-a').exists()
+    assert [m['episode_id'] for m in c.get('/api/v1/models').json()] == ['model-b']
+    assert p.db.get('job', job['id'])['state'] == 'SUCCEEDED'

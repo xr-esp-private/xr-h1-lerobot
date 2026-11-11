@@ -70,7 +70,16 @@ const highlightBits=(side:'left'|'right')=>{
  if(st==='RECORDING')return side===stopSide.value?[stopBit.value]:[]
  return []
 }
-const poseReady=computed(()=>{const p=status.value.start_pose;return !!p&&p.target_device_id===target.value&&p.leader_profile_version===props.state.leader_profile_version&&p.mapping_version===props.state.mapping_version&&['left','right'].every(s=>p.device_ids[s]===props.state.arms?.[s]?.device_id)})
+const poseBlocker = computed(() => {
+ const pose = status.value.start_pose
+ if (!pose) return '尚未记录'
+ if (pose.target_device_id !== target.value) return '所选整机与已存姿态不一致'
+ if (!['left','right'].every(side => props.state.arms?.[side]?.connected)) return '请先连接左右示教臂'
+ if (pose.leader_profile_version !== props.state.leader_profile_version || pose.mapping_version !== props.state.mapping_version) return '标定或映射已变化，需重新记录'
+ if (!props.state.calibration_ready) return '当前示教适配未就绪'
+ return ''
+})
+const poseReady = computed(() => !poseBlocker.value)
 // 2026-11-04 用户:同一作业姿态跨模式复用——单臂缺夹爪初态不再拦启用(启用时按整机当前夹爪反馈补)。
 const poseTime=(v:string)=>new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})
 const poseEnv=computed(()=>{const p=status.value.start_pose;if(!p)return ''
@@ -90,6 +99,10 @@ async function refresh(){if(loading)return;loading=true;try{
  }
 }catch(e:any){error.value=e.message}finally{loading=false}}
 async function perform(action:()=>Promise<unknown>){busy.value=true;error.value='';try{await action();await refresh()}catch(e:any){error.value=e.message}finally{busy.value=false}}
+async function returnRobotHome(){
+ if(!window.confirm('确认整机回 HOME？如果离已录轨迹较远，整机会重新规划。请确认两臂回程空间内没有桌面、工具或人员干涉。'))return
+ await perform(()=>api(path+'/robot-park','POST',{workspace_clear:true,target_device_id:target.value}))
+}
 async function stopRobotReturn(){stoppingPark.value=true;error.value='';try{await api(path+'/end-session','POST',{});await refresh()}catch(e:any){error.value=e.message}finally{stoppingPark.value=false}}
 async function configure(){if(activeSide.value!=='both'&&status.value.active_side==null)throw Error('当前服务尚未加载单臂模式，请使用已更新设备的工作台');const start={side:startSide.value,bit:bitOf(startSide.value,startDir.value),active_high:activeHigh.value}
  const stop={side:stopSide.value,bit:bitOf(stopSide.value,stopDir.value),active_high:activeHigh.value}
@@ -114,7 +127,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
    <div class="capture-controls">
     <fieldset :disabled="busy||status.state==='SAVING_POSE'||status.enabled||status.holding?.state!=='RELEASED'">
      <div class="fields"><label>采集范围<select v-model="activeSide"><option value="both">双臂示教</option><option value="left">仅左臂抓取 · 右侧保持</option><option value="right">仅右臂抓取 · 左侧保持</option></select></label><label>采集名称<input v-model="task" maxlength="500"></label><label>整机<select v-model="target"><option value="">请选择已配对整机</option><option v-for="p in peers" :key="p.device_id" :value="p.device_id">{{p.name}} · {{p.url}}</option></select></label></div>
-     <div class="pose-box"><div class="pose-heading"><strong>固定作业姿态</strong><span :class="{error:!poseReady}">{{poseReady?'已记录 · '+poseTime(status.start_pose.saved_at)+poseEnv:status.start_pose?'标定或整机绑定已变化，需重新记录':'尚未记录'}}</span></div>
+     <div class="pose-box"><div class="pose-heading"><strong>固定作业姿态</strong><span :class="{error:!poseReady}">{{poseReady?'已记录 · '+poseTime(status.start_pose.saved_at)+poseEnv:poseBlocker}}</span></div>
         <p class="hint">先进入下方“跟随调姿”（示教臂自动回HOME），按切换键从HOME拖到作业姿态（自动录轨迹），再长按记录键或点击记录按钮同时保存作业姿态与轨迹。调姿不录制，J7滚轮仍手动。</p></div>
      <div class="inline-row cameras"><span class="field-caption">录制相机</span><label v-for="c in ['left','right','head']" :key="c" class="check"><input type="checkbox" v-model="cameras" :value="c">{{cameraNames[c]}}</label></div>
      <div class="inline-row map-summary"><span class="hint">按键绑定：开始 {{startSide==='left'?'左':'右'}}手柄·{{startDir}}键 · 结束 {{stopSide==='left'?'左':'右'}}手柄·{{stopDir}}键 · 记录 {{saveSide==='left'?'左':'右'}}手柄·{{saveDir}}键<template v-if="singleSide"> · 单条切换 {{toggleDir}}键（两侧同键）</template><template v-if="!calibrated"> · <em class="cal-flag">未标定·默认键位</em></template></span><button class="secondary" :disabled="!target" @click="error='';showMap=true">按键映射配置…</button></div>
@@ -141,16 +154,16 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
     </div>
 <section v-if="status.segments?.length" class="pose-box"><div class="section-title"><h4>本轮已保存片段</h4><button class="secondary" @click="emit('data',target)">查看数据与选择训练</button></div><p v-for="segment in status.segments" :key="segment.dataset_id" class="hint">第 {{segment.number}} 段 · {{segment.dataset_id.slice(0,12)}} · {{segment.samples??'—'}} 帧 · 已保存</p></section>
     <p v-if="status.segment?.dataset_id" class="session-info">片段 {{status.segment.dataset_id.slice(0,8)}} · {{status.segment.phase==='sealed'?'已保存':'采集中/处理中'}}</p>
-    <div v-if="status.enabled||status.holding?.state!=='RELEASED'||status.park_request_id" class="exit-row">
+    <div v-if="target||status.enabled||status.holding?.state!=='RELEASED'||status.park_request_id" class="exit-row">
      <div class="exit-actions">
       <button v-if="status.enabled" class="danger" :disabled="busy" @click="perform(()=>api(path+'/end-session','POST',{}))">结束会话（臂保持受力·随时可点）</button>
-      <button class="secondary" :disabled="busy" @click="perform(()=>api(path+'/robot-park','POST',{}))">整机回HOME（沿录制轨迹）</button>
+      <button class="secondary" :disabled="busy||status.enabled||!target||!!status.park_request_id" @click="returnRobotHome">整机安全回 HOME</button>
       <button v-if="status.park_request_id" class="danger" :disabled="stoppingPark" @click="stopRobotReturn">{{stoppingPark?'正在请求停止…':'停止整机回位（保持）'}}</button>
       <label class="check"><input type="checkbox" v-model="supported">已托住示教臂</label>
       <button class="danger" :disabled="busy||!supported||status.enabled||status.unpower?.busy||(status.holding&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/disable','POST',{supported:true}))">卸力（先沿轨迹回HOME·左右依次慢卸）</button>
      </div>
      <p v-if="status.unpower?.error" class="capture-error" role="alert">{{status.unpower.error}}</p>
-     <p class="hint">三个动作相互独立：结束会话不卸力不归位（录制中结束则当前段不保存）；整机回HOME=沿录制的示教轨迹走回HOME停靠位（无有效轨迹时拒绝运动）；卸力前会自动沿轨迹先回HOME。</p>
+     <p class="hint">三个动作相互独立：结束会话不卸力不归位（录制中结束则当前段不保存）；整机回 HOME 优先沿已录轨迹，离轨时从当前姿态规划；卸力前会自动沿轨迹先回HOME。</p>
     </div>
     <p v-if="status.error||error" class="capture-error" role="alert">{{error||status.error}}</p>
     <p class="hint safety-note">串口或反馈中断会语音提醒并中止采集。断开侧无法保证保持，请立即托住。</p>

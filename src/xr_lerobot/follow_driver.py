@@ -198,7 +198,7 @@ def _read_camera_frames(p,names):
         # A disabled subscriber retains old frames. A nonempty stale cache is
         # just as unready as an empty cache and must reopen the subscription.
         if got is None or any(age>.2 for age in got[1].values()):
-            feed.set_subscription(True)
+            feed.set_subscription(True,cameras=names)
             for attempt in range(12):
                 got=_feed_frames(feed,names)
                 if got is not None and all(age<=.2 for age in got[1].values()):break
@@ -223,7 +223,9 @@ def hardware_observation(p,names,size=None):
     """Real state and images; preview uses the same camera source, never a second stack."""
     started=time.monotonic()
     frames,ages,fetched,transport=_read_camera_frames(p,names)
-    return _finish_observation(p,{n:fr['jpeg'] for n,fr in frames.items()},ages,fetched,started,transport,size)
+    # P0(wsl-closed-loop-next-plan): 保留每路源帧序号，供入模记录与新鲜度核验
+    seqs={n:fr.get('seq') for n,fr in frames.items()}
+    return _finish_observation(p,{n:fr['jpeg'] for n,fr in frames.items()},ages,fetched,started,transport,size,seqs)
 
 
 def camera_preview(p,name,size=(480,360)):
@@ -236,7 +238,7 @@ def camera_preview(p,name,size=(480,360)):
         'X-XR-Frame-Sequence':str(frames[name].get('seq') or ''),'X-XR-Preview-Source':transport}
 
 
-def _finish_observation(p,images,ages,fetched,started,transport,size):
+def _finish_observation(p,images,ages,fetched,started,transport,size,image_seq=None):
     """Process images concurrently, then sample current joints/grippers once.
 
     Image age includes processing and state-read latency; gripper age only includes
@@ -270,7 +272,7 @@ def _finish_observation(p,images,ages,fetched,started,transport,size):
     final_ages={n:age+now-fetched for n,age in ages.items()}
     if not state.get('valid') or not 0<=state['feedback_age_s']<=1.:raise ValueError('关节反馈陈旧')
     if any(not 0<=a<=1. for a in final_ages.values()):raise ValueError('相机观测处理超时，图像年龄超过1秒')
-    state.update(images=images,image_age_s=final_ages,image_source_age_s=ages,
+    state.update(images=images,image_seq=image_seq or {},image_age_s=final_ages,image_source_age_s=ages,
         observation_elapsed_s=now-started,observation_transport=transport,
         image_processing_s=processed-fetched,state_read_s=read_elapsed,
         image_state_skew_s=max(final_ages.values())+state['feedback_age_s'])

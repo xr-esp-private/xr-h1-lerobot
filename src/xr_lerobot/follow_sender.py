@@ -7,15 +7,17 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor,TimeoutError as FutureTimeout
 import httpx
+from .policy_replanning import LatestPrediction
+from .policy_feedback import ApproachSettling,closing_sides
 from .action_adapter import JOINT_NAMES
 from .core import atomic_json,digest,safe_file,safe_id
 import hashlib
 from .follow_driver import vector
 from .leader.calibration import preview
 from .capture_scope import capture_positions, apply_scope
-from .leader.mapping import source_vector,preview_velocity,preview_gripper,capture_pose_errors,VelocityNotReady
+from .leader.mapping import source_vector,preview_velocity,preview_gripper,capture_pose_errors,VelocityNotReady,is_control_frame_skew
 from .policy_schema import split_action,dimension,validate_model,inference_feedback,ObservationNotReady
-from .work_trajectory import deployment_trajectory,synchronized_preparation,safe_home_trajectory,PREPARATION_VELOCITY
+from .work_trajectory import deployment_trajectory,synchronized_preparation,nearest_work_trajectory,align_constant_wrists,safe_home_trajectory,PREPARATION_VELOCITY
 
 
 class PreparationStopUnconfirmed(ValueError):
@@ -74,6 +76,15 @@ class PeerTarget:
     def get(self,sid):return self.call('follow-sessions/'+sid)
     def state(self,sid):return self.call('follow-sessions/'+sid+'/state')
     def driver_state(self):return self.call('follow-driver-state')
+    def motion_state(self):
+        started=time.monotonic();state=self.call('follow-driver-state?motion_only=true')
+        elapsed=time.monotonic()-started
+        state['feedback_source_age_s']=state.get('feedback_age_s')
+        if isinstance(state.get('feedback_age_s'),(int,float)):state['feedback_age_s']+=elapsed
+        state['feedback_roundtrip_s']=elapsed
+        if isinstance(state.get('gripper_feedback_age_s'),list):
+            state['gripper_feedback_age_s']=[v+elapsed if isinstance(v,(int,float)) else None for v in state['gripper_feedback_age_s']]
+        return state
     def observation(self,cameras,size=None):
         query='follow-observation?cameras='+','.join(cameras)+'&mode='+self.mode+('&sid='+self.session_id if self.session_id else '')
         if size is not None:query+=f'&size={size[0]}x{size[1]}'
@@ -154,6 +165,12 @@ class LocalTarget:
         driver=SystemDriver(self.p)
         try:return {**driver.snapshot(),**lift_state(self.p),**head_state(self.p)}
         finally:driver.close()
+    def motion_state(self):
+        if not self.allow_hardware:return self.engine.snapshot()
+        from .follow_driver import SystemDriver
+        driver=SystemDriver(self.p)
+        try:return driver.snapshot()
+        finally:driver.close()
     def observation(self,cameras,size=None):
         if not self.allow_hardware:
             # Embedded JPEG is only for exercising the worker protocol, never a real observation.
@@ -175,6 +192,50 @@ class LocalTarget:
         if self.engine is not getattr(self.p,'follow_execution',None):self.engine.close()
 
 
+class ModelInputRecorder:
+    """P0(wsl-closed-loop-next-plan): 有界后台记录真正入模的观测/预测/执行事件。
+
+    队列满即丢最新并显式计数，绝不阻塞控制线程；图像落obs-*.jpg，元数据落
+    obs-*.json，predictions/events为JSONL；结束时summary.json记录写入/丢弃计数。
+    仅作诊断原始数据，不生成训练标签。
+    """
+    def __init__(self,job_id,var_dir,maxsize=256):
+        import queue as _queue
+        self.dir=var_dir/'jobs'/job_id/'model-input';self.dir.mkdir(parents=True,exist_ok=True)
+        self._q=_queue.Queue(maxsize=maxsize);self.dropped=0;self.recorded=0
+        self._t=__import__('threading').Thread(target=self._run,daemon=True,name='model-input-recorder')
+        self._t.start()
+        import weakref
+        weakref.finalize(self,ModelInputRecorder.close,self)
+    def _run(self):
+        while True:
+            item=self._q.get()
+            if item is None:break
+            try:
+                kind=item.pop('kind')
+                if kind=='obs':
+                    import base64 as _b64
+                    n=item.pop('n')
+                    images=item.pop('images') or {}
+                    for cam,data in images.items():
+                        (self.dir/('obs-%05d-%s.jpg'%(n,cam))).write_bytes(_b64.b64decode(data))
+                    (self.dir/('obs-%05d.json'%n)).write_text(json.dumps(item,ensure_ascii=False))
+                else:
+                    with (self.dir/(kind+'.jsonl')).open('a') as f:f.write(json.dumps(item,ensure_ascii=False)+'\n')
+                self.recorded+=1
+            except Exception:
+                self.dropped+=1
+    def put(self,kind,**item):
+        try:self._q.put_nowait({'kind':kind,**item})
+        except Exception:self.dropped+=1
+    def close(self):
+        try:self._q.put_nowait(None)
+        except Exception:pass
+        self._t.join(timeout=3)
+        try:(self.dir/'summary.json').write_text(json.dumps({'recorded':self.recorded,'dropped':self.dropped},ensure_ascii=False))
+        except Exception:pass
+
+
 class LivePolicy:
     def __init__(self,p,job,model):
         self.job=job;self.p=p
@@ -185,11 +246,21 @@ class LivePolicy:
         source_info=p.var/'datasets'/metadata.get('dataset_id','unknown')/'lerobot/meta/info.json'
         if self.policy_fps is None and source_info.exists():self.policy_fps=json.loads(source_info.read_text()).get('fps')
         log=p.var/'jobs'/job['id']/'policy.log';log.parent.mkdir(exist_ok=True)
-        argv=[str(p.root/'.venv-lerobot/bin/python'),
+        # 后端选择(plan 5.1)：API校验过的显式枚举透传worker；rknn=split变体需
+        # rknnlite(整机系统python)+onnxruntime(var/onboard-npu/ort-libs注入PYTHONPATH)。
+        backend=job['spec'].get('backend','auto')
+        if backend not in ('auto','torch','onnx_cpu','rknn'):raise ValueError('未知策略后端: '+str(backend))
+        interpreter=str(p.root/'.venv-lerobot/bin/python')
+        env={**os.environ,'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONUNBUFFERED':'1'}
+        if backend=='rknn':
+            interpreter=os.environ.get('XR_SPLIT_PYTHON','/usr/bin/python3')
+            extra=str(p.root/'var/onboard-npu/ort-libs')
+            env['PYTHONPATH']=os.pathsep.join(filter(None,[extra,os.environ.get('PYTHONPATH','')]))
+        env['XR_POLICY_BACKEND']=backend
+        argv=[interpreter,
             str(p.root/'tools/live_policy_worker.py'),str(model/'checkpoint/policy')]
         # 2026-11-03 现场定稿:整机RK3576为大小核(大核A72 cpu4-7)——实测CPU争抢
         # 下推理耗时约翻倍(12.3s vs 空载5.8s)。推理进程绑大核,线程数=大核数。
-        env={**os.environ,'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONUNBUFFERED':'1'}
         try:
             if p.config.get('role')=='collector':
                 from pathlib import Path as _Path
@@ -222,15 +293,21 @@ class LivePolicy:
                 if len(line)>1024*1024:raise ValueError('策略结果超限')
                 return json.loads(line)
         raise ValueError('策略推理超时')
-    def predict(self,obs,task):
+    def predict(self,obs,task,obs_id=None):
         payload={'observation':obs,'task':task}
+        if self.job['spec'].get('policy_chunk_points') is not None:
+            payload['action_steps']=self.job['spec']['policy_chunk_points']
+        if obs_id is not None:payload['obs_id']=obs_id
         if self.policy_fps is not None and self.compensate_latency:
             ages=[obs.get('feedback_age_s',0.),*obs.get('image_age_s',{}).values()]
             payload['latency_compensation']={'observation_age_s':max(ages),'fps':self.policy_fps}
         self.proc.stdin.write(json.dumps(payload,allow_nan=False)+'\n');self.proc.stdin.flush()
         result=self.read(30)
         if result.get('error') or not result.get('actions_postprocessed'):raise ValueError('推理未反归一化或失败: '+str(result.get('error')))
+        if obs_id is not None and result.get('obs_id')!=obs_id:
+            raise ValueError('推理结果obs_id不匹配(迟到/串扰结果已拒绝)')
         for row in result['actions']:split_action(row)
+        self.last_full_actions=result.get('full_actions')
         self.last_metrics={key:result.get(key) for key in ('gripper_raw_range','gripper_saturated_count','action_offset_steps','requested_action_offset_steps','action_observation_age_s')}
         return result['actions']
     def close(self):
@@ -247,7 +324,7 @@ def log(p,jid,message):
 
 
 def run(p,job,target_factory=None,policy_factory=LivePolicy):
-    spec=job['spec'];jid=job['id'];stop=p.stops[jid];target=None;sid=None;policy=None;pool=None;pending=None
+    spec=job['spec'];jid=job['id'];stop=p.stops[jid];target=None;sid=None;policy=None;pool=None;pending=None;replanner=None
     p.update_job(jid,state='RUNNING');log(p,jid,'准备执行会话 · '+spec['mode']+' · '+spec['source'])
     frame_size=None;policy_dim=14;gripper_saturation_reported=[False];work_trajectory=None
     try:
@@ -297,9 +374,21 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             log(p,jid,"正在加载模型与处理器；加载完成后才创建执行会话")
             policy=policy_factory(p,job,model)
             info=getattr(policy,'info',{})
+            fixed_wrists=info.get('fixed_wrist_targets') or {}
+            if work_trajectory is not None and fixed_wrists:
+                work_trajectory=align_constant_wrists(work_trajectory,fixed_wrists)
+                environment=dict(m.get('environment') or {})
+                if environment.get('position_rad') is not None:
+                    position=vector(environment['position_rad'])
+                    for side,value in fixed_wrists.items():position[6 if side=='left' else 13]=value
+                    environment['position_rad']=position
+                m={**m,'environment':environment};body['work_pose']=environment
+                p.update_job(jid,preparation_fixed_wrists=fixed_wrists)
+                log(p,jid,'按模型训练统计对齐恒定腕部目标：'+json.dumps(fixed_wrists))
             p.update_job(jid,policy_engine=info.get('engine'),policy_device=info.get('device'))
             log(p,jid,"模型已加载，正在验证首个动作chunk")
         else:body['source']='leader' # synthetic source is explicitly rehearsal-only at API.
+        obs_counter=[0];recorder=ModelInputRecorder(jid,p.var) if policy else None
         def predict_latest():
             for attempt in range(4):
                 if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消')
@@ -321,8 +410,24 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     p.update_job(jid,phase='waiting_observation',observation_retry=attempt+1)
                     log(p,jid,'本帧观测不可用，丢弃并重新取帧：'+str(exc)[:700])
                     stop.wait(.1)
-            actions=policy.predict(obs,spec['task'])
+            obs_counter[0]+=1;obs_id='%s-%05d'%(jid[:12],obs_counter[0])
+            actions=policy.predict(obs,spec['task'],obs_id)
             finished=time.monotonic()
+            if recorder is not None:
+                recorder.put('obs',n=obs_counter[0],obs_id=obs_id,t_monotonic_s=started,
+                    image_seq=obs.get('image_seq'),image_age_s=obs.get('image_age_s'),
+                    image_source_age_s=obs.get('image_source_age_s'),
+                    feedback_age_s=obs.get('feedback_age_s'),
+                    position_rad=obs.get('position_rad'),gripper_opening=obs.get('gripper_opening'),
+                    observation_roundtrip_s=obs.get('observation_roundtrip_s'),
+                    observation_transfer_s=obs.get('observation_transfer_s'),
+                    observation_elapsed_s=obs.get('observation_elapsed_s'),
+                    image_processing_s=obs.get('image_processing_s'),state_read_s=obs.get('state_read_s'),
+                    observation_transport=obs.get('observation_transport'),
+                    images=obs.get('images'))
+                recorder.put('predictions',obs_id=obs_id,t_completed_s=finished,
+                    inference_ms=round((finished-fetched)*1000,1),actions=actions,full_actions=getattr(policy,'last_full_actions',None),
+                    engine=policy.info if hasattr(policy,'info') else None)
             metrics=getattr(policy,'last_metrics',{})
             if metrics.get('gripper_saturated_count') and not gripper_saturation_reported[0]:
                 gripper_saturation_reported[0]=True
@@ -335,7 +440,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             p.update_job(jid,observation_ms=round((fetched-started)*1000,1),inference_ms=round((finished-fetched)*1000,1),
                 image_age_s=obs.get('image_age_s'),gripper_feedback_age_s=obs.get('gripper_feedback_age_s'),
                 gripper_source_feedback_age_s=obs.get('gripper_source_feedback_age_s'),**metrics)
-            return actions,started,fetched,finished,obs.get('position_rad')
+            return actions,started,fetched,finished,obs.get('position_rad'),obs_id,max(ages)
         first_prediction=None
         if policy:
             p.update_job(jid,phase='preflight')
@@ -381,21 +486,27 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         # 否则明确提示人工确认——相机几何与训练分布一致是视觉策略可用的前提。
         if spec['source']=='policy' and spec['mode']=='hardware':
             if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未恢复姿态')
-            p.update_job(jid,phase='homing',home_verified=False)
-            home=target.driver_state()
-            if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未开始安全回HOME')
-            if not home.get('valid'):raise ValueError('整机反馈未就绪，不能规划安全回HOME')
-            home_sides=safe_home_trajectory(work_trajectory,vector(home['position_rad']))
-            if home_sides is not None:
-                log(p,jid,'启动先回HOME：沿已录安全轨迹就近接入并反向返回（约%.0f秒），再验证14关节到位'%home_sides['left']['times'][-1])
-                prepare_motion(target.return_safe,'ret-home-'+jid[:16],home_sides)
+            nearest_entry=spec.get('work_entry','home')=='nearest'
+            if nearest_entry:
+                if work_trajectory is None:raise ValueError('就近接入缺少整机作业轨迹')
+                p.update_job(jid,phase='preparing_work',work_entry='nearest',home_verified=False)
+                log(p,jid,'按显式选择从实测当前位置就近接入已录作业轨迹，沿原路径向作业位前进')
+            else:
+                p.update_job(jid,phase='homing',home_verified=False)
                 home=target.driver_state()
-            else:log(p,jid,'当前已在HOME，校验后恢复采集环境与作业轨迹')
-            if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未恢复采集环境')
-            if not home.get('valid') or max(abs(q) for q in vector(home['position_rad']))>.05:
-                raise ValueError('HOME未确认到位，未进入作业轨迹或策略执行')
-            p.update_job(jid,home_verified=True,home_position_rad=home['position_rad'][:],home_offset_rad=max(abs(q) for q in home['position_rad']))
-            log(p,jid,'HOME到位已确认')
+                if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未开始安全回HOME')
+                if not home.get('valid'):raise ValueError('整机反馈未就绪，不能规划安全回HOME')
+                home_sides=safe_home_trajectory(work_trajectory,vector(home['position_rad']))
+                if home_sides is not None:
+                    log(p,jid,'启动先回HOME：沿已录安全轨迹就近接入并反向返回（约%.0f秒），再验证14关节到位'%home_sides['left']['times'][-1])
+                    prepare_motion(target.return_safe,'ret-home-'+jid[:16],home_sides)
+                    home=target.driver_state()
+                else:log(p,jid,'当前已在HOME，校验后恢复采集环境与作业轨迹')
+                if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未恢复采集环境')
+                if not home.get('valid') or max(abs(q) for q in vector(home['position_rad']))>.05:
+                    raise ValueError('HOME未确认到位，未进入作业轨迹或策略执行')
+                p.update_job(jid,home_verified=True,home_position_rad=home['position_rad'][:],home_offset_rad=max(abs(q) for q in home['position_rad']))
+                log(p,jid,'HOME到位已确认')
             p.update_job(jid,phase='restoring')
             environment=m.get('environment') or {};restore={}
             if isinstance(environment.get('lift_position_m'),(int,float)) and math.isfinite(environment['lift_position_m']):
@@ -413,12 +524,12 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 state=target.driver_state()
                 if not state.get('valid'):raise ValueError('整机反馈未就绪，不能沿作业轨迹回位')
                 current=vector(state['position_rad']);need=False
-                if max(abs(q) for q in current)>.05:
+                if not nearest_entry and max(abs(q) for q in current)>.05:
                     raise ValueError('进入作业轨迹前HOME姿态已变化，停止准备运动')
                 for side,base in (('left',0),('right',7)):
                     if max(abs(a-b) for a,b in zip(current[base:base+7],trajectory[side]['positions'][-1]))>.1:need=True
                 if need:
-                    exec_sides=synchronized_preparation(trajectory,current,velocity=PREPARATION_VELOCITY)
+                    exec_sides=(nearest_work_trajectory if nearest_entry else synchronized_preparation)(trajectory,current,velocity=PREPARATION_VELOCITY)
                     log(p,jid,'整机沿已录作业轨迹回到作业姿态（约%.0f秒，途经点执行），完成后重新观测'%max(max(exec_sides[s]['times']) for s in exec_sides))
                     if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未进入作业轨迹')
                     prepare_motion(target.return_safe,'ret-'+jid[:20],exec_sides)
@@ -440,7 +551,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             if p.config.get('role')=='collector':
                 from .camera_feed import ensure as _ensure_feed
                 _feed=_ensure_feed(p)
-                if _feed is not None:_feed.set_subscription(True)
+                if _feed is not None:_feed.set_subscription(True,cameras=spec['cameras'])
             # 2026-11-03 现场修正:轨迹回位刚结束时Driver1反馈可能瞬时陈旧——
             # 启动期观测带重试(跟随中失败仍按原语义结束会话)。
             obs=None
@@ -460,6 +571,24 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             first_prediction=None
         first_chunk=first_prediction[0] if first_prediction else None
         if stop.is_set() or p.closing.is_set():raise ValueError('跟随已取消，未创建执行会话')
+        # Collector starts its 60s budget inside begin, before the response.
+        # Charge begin latency to the existing 59s cap, keeping short runs intact.
+        timing_profile=None;timing_initial_grippers=None
+        profile_file=p.var/'policy-tracking'/(str(spec.get('model_id'))+'.json')
+        if policy and spec['mode']=='hardware' and spec.get('async_replan') and profile_file.exists():
+            timing_profile=json.loads(profile_file.read_text())
+            if (timing_profile.get('model_id')!=spec['model_id'] or
+                timing_profile.get('calibration_sha256')!=body['action_contract'].get('calibration_sha256')):
+                raise ValueError('闭爪反馈时序配置与模型/标定不匹配')
+            # Validate before accepting any policy targets.
+            ApproachSettling([0.]*14,[0],timing_profile['tolerance_rad'])
+            initial_state=getattr(target,'motion_state',target.driver_state)()
+            timing_initial_grippers=initial_state.get('gripper_opening')
+            if timing_initial_grippers is None:raise ValueError('闭爪时序检查需要真实夹爪反馈')
+            p.update_job(jid,policy_feedback_sync=True)
+            log(p,jid,'启用闭爪前反馈同步：保留示教正常跟随差，等待实际运动稳定；不改模型关节目标')
+        if stop.is_set() or p.closing.is_set():raise ValueError('跟随已取消，未创建执行会话')
+        session_requested_at=time.monotonic()
         s=target.begin(body,jid);sid=s['id'];current=s['last_target_rad'][:]
         p.update_job(jid,session_id=sid)
         if spec.get('handheld_capture'):p.handheld_capture.attach(s)
@@ -478,7 +607,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 p.update_job(jid,start_mode='relative',leader_offsets_rad=offsets)
                 log(p,jid,'从当前姿态起步：只跟随示教变化量，不追赶启动前姿态差')
             mapped['position_rad']=[q+offset for q,offset in zip(mapped['position_rad'],offsets)]
-        began=time.monotonic();duration=float('inf') if spec.get('continuous') or spec.get('open_ended') else min(59,spec['duration_s']);seq=0;last_source_seq=None;sent=0;reported_at=0.;slow_inference_reported=[False]
+        began=time.monotonic();duration=float('inf') if spec.get('continuous') or spec.get('open_ended') else min(max(0.,59-(began-session_requested_at)),spec['duration_s']);seq=0;last_source_seq=None;sent=0;reported_at=0.;slow_inference_reported=[False]
         initial_goal=mapped['position_rad'] if spec['source']=='leader' else (split_action(first_chunk[0])[0] if first_chunk else current)
         def bounded_goal(values):
             if spec.get('speed_mode')!='source':return values
@@ -516,8 +645,9 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     log(p,jid,f'seq={seq} 正在对齐示教逻辑角；对齐帧不作为示教标签');reported_at=time.monotonic()
                 stop.wait(.02 if spec.get('transport')=='ros2' else .1)
         current=goal if seq else current
-        held_updates=0;last_keepalive=time.monotonic();last_policy_gripper=None
+        held_updates=0;last_keepalive=time.monotonic();last_policy_gripper=timing_initial_grippers
         velocity_wait_started=None
+        frame_skew_deadline=None
         keepalive_period=min(.2,spec.get('ttl_ms',1000)/3000.)
         def keep_policy_target(waiting=True):
             nonlocal seq,held_updates,last_keepalive
@@ -531,14 +661,79 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 **({'gripper_position':last_policy_gripper[:]} if last_policy_gripper is not None else {})})
             if ack.get('seq')!=seq:raise ValueError('保持目标确认序号错误')
             held_updates+=1;last_keepalive=time.monotonic()
+            if recorder is not None and not waiting:
+                recorder.put('events',t_monotonic_s=last_keepalive,keepalive_ack_seq=ack.get('seq'))
             p.update_job(jid,phase='waiting_inference' if waiting else 'following',held_updates=held_updates,sent=sent,session_id=sid)
         if policy:
             pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='policy-inference')
+        def fresh_motion():
+            read_started=time.monotonic()
+            def read():
+                value=getattr(target,'motion_state',target.driver_state)()
+                return value,time.monotonic()
+            reading=pool.submit(read)
+            while not stop.is_set() and not p.closing.is_set() and time.monotonic()-began<duration:
+                if replanner is not None:require_live_replanning()
+                try:actual,received_at=reading.result(timeout=.02);break
+                except FutureTimeout:
+                    if time.monotonic()-read_started>.5:raise ValueError('反馈读取超过500ms，停止本轮')
+                    if time.monotonic()-last_keepalive>=keepalive_period:keep_policy_target(waiting=False)
+            else:return None
+            read_done=time.monotonic()
+            if read_done-read_started>.5:raise ValueError('反馈读取超过500ms，停止本轮')
+            if replanner is not None:require_live_replanning()
+            actual=dict(actual);queued=max(0.,read_done-received_at)
+            if isinstance(actual.get('feedback_age_s'),(int,float)):actual['feedback_age_s']+=queued
+            if isinstance(actual.get('gripper_feedback_age_s'),list):
+                actual['gripper_feedback_age_s']=[v+queued if isinstance(v,(int,float)) else None for v in actual['gripper_feedback_age_s']]
+            return actual,read_started,read_done
+        start_grippers=(m.get('environment') or {}).get('gripper_opening') if policy else None
+        if policy and spec['mode']=='hardware' and start_grippers is not None:
+            desired=split_action([0.]*14+start_grippers)[1]
+            last_policy_gripper=desired[:]
+            log(p,jid,'恢复示教起点夹爪开度，再重新取实时观测：'+str(desired))
+            keep_policy_target()
+            restore_started=time.monotonic()
+            while not stop.is_set() and not p.closing.is_set() and time.monotonic()-began<duration:
+                result=fresh_motion()
+                if result is None:break
+                actual,_,_=result
+                if recorder is not None:recorder.put('events',t_monotonic_s=time.monotonic(),
+                    startup_gripper_feedback=1,gripper_opening=actual.get('gripper_opening'),target_gripper=desired)
+                openings=actual.get('gripper_opening');valid=actual.get('gripper_valid');ages=actual.get('gripper_feedback_age_s')
+                sides=[i for i,sname in enumerate(('left','right')) if body.get('active_side','both') in ('both',sname)]
+                if (isinstance(openings,list) and isinstance(ages,list) and valid==[True,True]
+                    and all(isinstance(ages[i],(int,float)) and 0<=ages[i]<=.2 and abs(openings[i]-desired[i])<=.06 for i in sides)):
+                    p.update_job(jid,start_gripper_verified=True);break
+                if time.monotonic()-restore_started>3:raise ValueError('示教起点夹爪开度未恢复，未执行模型动作')
+                if time.monotonic()-last_keepalive>=keepalive_period:keep_policy_target()
+                stop.wait(.05)
+        if policy and spec.get('async_replan'):
+            replanner=LatestPrediction(predict_latest,stop,p.closing)
+            log(p,jid,'并行闭环：运动中持续取实测角度/图像并推理，单槽保留最新结果；短前缀交接，旧结果丢弃')
+        if policy:
             log(p,jid,'策略动作按所选限速匹配播放时长，执行短块后重新观测；等待期间保持目标，可随时停止')
         while not stop.is_set() and not p.closing.is_set() and time.monotonic()-began<duration:
             if spec['source']=='leader':
-                state=leader.state();mapped=preview(state,leader.mapping,hold_positions)
-                if mapped['leader_profile_version']!=body['leader_profile_version'] or mapped['mapping_version']!=body['mapping_version']:raise ValueError('示教版本变化，结束本集')
+                state=leader.state()
+                if state['leader_profile_version']!=body['leader_profile_version'] or state['mapping_version']!=body['mapping_version']:
+                    raise ValueError('示教版本变化，结束本集')
+                now=time.monotonic()
+                if frame_skew_deadline is not None and now>=frame_skew_deadline:
+                    raise ValueError('示教两侧采样时间差超过100毫秒，等待新帧未恢复')
+                if is_control_frame_skew(state):
+                    if frame_skew_deadline is None:
+                        frame_skew_deadline=now+min(.5,spec.get('ttl_ms',1000)/2000.)
+                        log(p,jid,'示教采样错位 %.0fms，跳过不对齐帧并等待新帧'%(state['control_frame_span_s']*1000))
+                        p.update_job(jid,phase='waiting_feedback')
+                    # No replacement target: a previous command may belong to
+                    # an older capture generation or be overridden by return.
+                    stop.wait(.02)
+                    continue
+                mapped=preview(state,leader.mapping,hold_positions)
+                if frame_skew_deadline is not None:
+                    log(p,jid,'示教采样已重新对齐，继续跟随')
+                    frame_skew_deadline=None
                 goals=[[q+offset for q,offset in zip(mapped['position_rad'],offsets)]];interval=.02 if spec.get('transport')=='ros2' else .05
                 capture_channel=p.handheld_capture.channel() if spec.get('handheld_capture') else None
                 if spec.get('velocity_mode')=='adaptive':
@@ -562,7 +757,14 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     # 注意不得复用外层held（J7保持名单），否则跟随帧构造观测时报"保持关节合同错误"。
                     goals=[capture_positions(mapped['position_rad'],offsets,capture_channel)]
             elif spec['source']=='policy':
-                if first_prediction is not None:
+                if replanner is not None:
+                    prediction=None
+                    while not stop.is_set() and not p.closing.is_set() and time.monotonic()-began<duration:
+                        prediction=replanner.take()
+                        if prediction is not None:break
+                        if time.monotonic()-last_keepalive>=keepalive_period:keep_policy_target()
+                    if prediction is None:break
+                elif first_prediction is not None:
                     prediction=first_prediction;first_prediction=None
                 else:
                     # Replan from observations taken after the preceding block,
@@ -574,10 +776,11 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                             if time.monotonic()-last_keepalive>=keepalive_period:keep_policy_target()
                     if prediction is None:break
                     pending=None
-                goals,predicted_at,chunk_fetched,completed_at,prediction_state=prediction
+                goals,predicted_at,chunk_fetched,completed_at,prediction_state,prediction_obs_id,source_age=prediction
                 if not 1<=len(goals)<=50:raise ValueError('策略chunk长度错误')
-                if time.monotonic()-completed_at>2.:
-                    log(p,jid,'已完成策略结果排队超过2秒，丢弃并根据新观测重新计算')
+                if (time.monotonic()-completed_at>(.5 if replanner else 2.) or
+                        replanner is not None and source_age+time.monotonic()-chunk_fetched>1.):
+                    log(p,jid,'策略结果超过时效预算，丢弃并根据新观测重新计算')
                     continue
                 compute_s=max(0.,completed_at-predicted_at)
                 interval=max(1/spec['fps'],compute_s/len(goals))
@@ -585,10 +788,17 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 # Reobserve instead of stretching an entire old-image chunk
                 # arbitrarily long. A single slow target is still cancellable.
                 count=1;planned_s=playback_intervals[0]
+                commit_points=spec.get('policy_chunk_points')
                 for planned_interval in playback_intervals[1:]:
-                    if planned_s+planned_interval>2.:break
+                    if commit_points is not None and count>=commit_points:break
+                    if replanner is not None and commit_points is None and count>=2:break
+                    if commit_points is None and planned_s+planned_interval>2.:break
                     planned_s+=planned_interval;count+=1
                 p.update_job(jid,policy_playback_points=count,policy_predicted_points=len(goals),policy_playback_ms=round(planned_s*1000,1))
+                if recorder is not None:
+                    recorder.put('events',t_monotonic_s=time.monotonic(),chunk_send=1,
+                        obs_id=prediction_obs_id,predicted_points=len(goals),
+                        executed_points=count,planned_ms=round(planned_s*1000,1),session_seq=seq)
                 goals=goals[:count];playback_intervals=playback_intervals[:count]
                 # Limit post-completion queuing/playback, not time spent computing
                 # while holding the last accepted target. The worker retains its timeout.
@@ -600,12 +810,20 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     log(p,jid,f'每块计算耗时 {compute_s:.1f} 秒（观测 {fetch_s:.1f}s + 推理 {completed_at-chunk_fetched:.2f}s）；计算期间保持，动作按实测耗时放慢执行')
             else:
                 goals=[[.025*math.sin(time.monotonic()-began+i*.1) for i in range(14)]];interval=.05
+            replace_chunk=False
+            def require_live_replanning():
+                recent=replanner.snapshot()
+                if recent is None or recent[6]+time.monotonic()-recent[2]>1.:
+                    raise ObservationNotReady('并行闭环观测超过1秒，停止本轮执行')
+                return recent[5]
             for goal_index,goal in enumerate(goals):
                 if policy:interval=playback_intervals[goal_index]
                 if stop.is_set() or p.closing.is_set() or time.monotonic()-began>=duration:break
                 sending_at=time.monotonic()
-                if policy and sending_at>action_deadline:
-                    log(p,jid,'本块播放已超过计划时长，丢弃剩余动作并重新观测')
+                if replanner is not None and spec.get('policy_chunk_points') is not None:require_live_replanning()
+                if policy and (sending_at>action_deadline or replanner is not None and spec.get('policy_chunk_points') is None and (
+                        sending_at-completed_at>.5 or source_age+sending_at-chunk_fetched>1.)):
+                    log(p,jid,'本块剩余动作超过时效预算，丢弃并重新观测')
                     break
                 goal,policy_gripper=split_action(goal)
                 # Start alignment and subsequent targets share Driver1's speed-limited stream.
@@ -656,9 +874,50 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 payload['position_rad'],scoped_grippers,scoped_velocities=apply_scope(scope_spec,payload['position_rad'],payload.get('gripper_position'),payload.get('velocity_rad_s'))
                 if scoped_grippers is not None:payload['gripper_position']=scoped_grippers
                 if scoped_velocities is not None:payload['velocity_rad_s']=scoped_velocities
+                close_sides=closing_sides(last_policy_gripper,payload.get('gripper_position'),body.get('active_side','both')) if timing_profile else []
+                if close_sides:
+                    # Move to this exact predicted pose with the previous opening.
+                    # Joint and claw fields otherwise take effect in the same CAN cycle.
+                    approach={**payload,'gripper_position':last_policy_gripper[:]}
+                    ack=target.update(sid,approach)
+                    if ack.get('seq')!=seq:raise ValueError('接近目标确认序号错误')
+                    current=payload['position_rad'][:];last_keepalive=time.monotonic()
+                    settled=ApproachSettling(current,close_sides,timing_profile['tolerance_rad'])
+                    sync_started=time.monotonic()
+                    timeout=min(8.,max(2.,interval+1.5))
+                    log(p,jid,'闭爪前保持接近目标，等待新鲜反馈稳定')
+                    while True:
+                        if stop.is_set() or p.closing.is_set() or time.monotonic()-began>=duration:break
+                        require_live_replanning()
+                        if time.monotonic()-last_keepalive>=keepalive_period:keep_policy_target(waiting=False)
+                        result=fresh_motion()
+                        if result is None:break
+                        actual,read_started,read_done=result
+                        try:ready,detail=settled.sample(actual,read_done)
+                        except ObservationNotReady as exc:
+                            if recorder is not None:recorder.put('events',t_monotonic_s=read_done,approach_feedback_discarded=str(exc))
+                            if read_done-sync_started>timeout:raise
+                            stop.wait(.05);continue
+                        if recorder is not None:recorder.put('events',t_monotonic_s=read_done,
+                            approach_feedback=1,obs_id=prediction_obs_id,point_index=goal_index,
+                            target_rad=current[:],approach_pose_locked=True,feedback_roundtrip_s=read_done-read_started,**detail)
+                        p.update_job(jid,phase='waiting_grasp_pose',grasp_tracking_error_deg=[round(math.degrees(v),3) for v in detail['error_rad']])
+                        if ready:break
+                        if read_done-sync_started>timeout:raise ValueError('闭爪前实际姿态未稳定到示教跟随范围，保持开度并停止本轮')
+                        stop.wait(.08)
+                    if stop.is_set() or p.closing.is_set() or time.monotonic()-began>=duration:break
+                    waited=time.monotonic()-sync_started;action_deadline+=waited
+                    p.update_job(jid,grasp_sync_wait_ms=round(waited*1000,1))
+                    log(p,jid,'实际姿态稳定，发送模型原有闭爪目标；等待 %.2fs'%waited)
+                    require_live_replanning()
+                    seq+=1;payload['seq']=seq
+                    sending_at=time.monotonic()
                 ack=target.update(sid,payload)
                 if ack.get('seq')!=seq:raise ValueError('目标确认序号错误')
                 current=goal;sent+=1;last_keepalive=time.monotonic()
+                if recorder is not None:
+                    recorder.put('events',t_monotonic_s=last_keepalive,action_send=1,obs_id=prediction_obs_id,
+                        point_index=goal_index,session_seq=seq,gripper_position=payload.get('gripper_position'),target_rad=payload['position_rad'])
                 if payload.get('gripper_position') is not None:last_policy_gripper=payload['gripper_position'][:]
                 if not ack.get('queued') or time.monotonic()-reported_at>=.2:
                     p.update_job(jid,session_id=sid,sent=sent,published_seq=seq,receive_hz=ack.get('receive_hz'),ack_rtt_ms=ack.get('ack_rtt_ms'),native_update_ms=ack.get('update_ms'),ack_seq=ack.get('ack_seq',seq),ack_stale=ack.get('ack_stale',False),transport=spec.get('transport','http'),velocity_mode=spec.get('velocity_mode','constant'),phase='holding' if spec.get('handheld_capture') and capture_channel['holding'] else 'following',elapsed_s=time.monotonic()-began,joint_limit_names=ack.get('joint_limit_names',[]),velocity_limited=ack.get('velocity_limited',False),send_hz=sent/max(.001,time.monotonic()-began),dataset_id=s.get('dataset_id'),progress=0 if spec.get('continuous') or spec.get('open_ended') else min(99,int(100*(time.monotonic()-began)/spec['duration_s'])))
@@ -669,12 +928,20 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 wait_until=min(sending_at+interval,began+duration)
                 if policy:
                     while not stop.is_set() and not p.closing.is_set() and time.monotonic()<wait_until:
+                        # Replanning may replace a slow target while Driver1 is still
+                        # travelling; its existing velocity/interpolation limits remain.
+                        if replanner is not None and spec.get('policy_chunk_points') is not None:require_live_replanning()
+                        if replanner is not None and spec.get('policy_chunk_points') is None and time.monotonic()-sending_at>=1/spec['fps'] and replanner.ready():
+                            replace_chunk=True;break
                         if time.monotonic()-last_keepalive>=keepalive_period:keep_policy_target(waiting=False)
                         stop.wait(min(.05,max(0,wait_until-time.monotonic())))
                 else:stop.wait(max(0,wait_until-time.monotonic()))
+                if replace_chunk:break
         final=target.stop(sid,fault=p.handheld_capture.error) if spec.get('handheld_capture') else target.stop(sid)
         sid=None
-        if final['state']!='STOPPED':raise ValueError('执行会话异常结束: '+final['state'])
+        if final['state']!='STOPPED':
+            reason=final.get('reason')
+            raise ValueError('执行会话异常结束: '+final['state']+('：'+reason if reason else ''))
         success=not stop.is_set() and not p.closing.is_set()
         result={'mode':spec['mode'],'execution':spec['mode']=='hardware','sent':sent,'session_id':s['id'],'session_state':final['state'],'dataset_id':s.get('dataset_id'),'start_mode':spec.get('start_mode','absolute'),'leader_offsets_rad':offsets,'transport':spec.get('transport','http'),'velocity_mode':spec.get('velocity_mode','constant'),'continuous':spec.get('continuous',False),'speed_mode':spec.get('speed_mode','limited'),'held_updates':held_updates}
         atomic_json(p.var/'jobs'/jid/'result.json',result)
@@ -686,6 +953,21 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         p.update_job(jid,state='FAILED' if stop_unconfirmed else ('INTERRUPTED' if p.closing.is_set() else 'CANCELLED') if stop.is_set() or p.closing.is_set() else 'FAILED',error=str(exc)[:500])
     finally:
         stop.set()
+        if sid and target:
+            try:
+                if spec.get('handheld_capture'):target.stop(sid,fault=p.handheld_capture.error)
+                else:target.stop(sid)
+            except Exception as exc:log(p,jid,'结束请求失败，等待驱动watchdog: '+str(exc)[:200])
+        # Cleanup failures must not skip the remaining resources. Stop the producer
+        # before unsubscribing so an in-flight observation cannot reopen the feed.
+        cleanup_errors=[]
+        for resource,close in ((replanner,lambda:replanner.close()),
+                               (policy,lambda:policy.close()),
+                               (pool,lambda:pool.shutdown(wait=True,cancel_futures=True)),
+                               (target,lambda:target.close())):
+            if resource is not None:
+                try:close()
+                except Exception as exc:cleanup_errors.append(str(exc)[:200])
         # 策略/演练观测可能开启了相机直订阅;空闲时关闭,worker零CPU
         # (录制会话由录制器自行管理订阅,不受影响——策略运行不录制)。
         if spec['mode']=='hardware' and p.config.get('role')=='collector' and spec['source']=='policy':
@@ -693,14 +975,9 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             if _feed is not None:
                 try:_feed.set_subscription(False)
                 except Exception:pass
-        if sid and target:
-            try:
-                if spec.get('handheld_capture'):target.stop(sid,fault=p.handheld_capture.error)
-                else:target.stop(sid)
-            except Exception as exc:log(p,jid,'结束请求失败，等待驱动watchdog: '+str(exc)[:200])
-        if policy:policy.close()
-        if pool:pool.shutdown(wait=True,cancel_futures=True)
-        if target:target.close()
+        if cleanup_errors:
+            log(p,jid,'资源回收失败：'+'；'.join(cleanup_errors))
+            p.update_job(jid,state='FAILED',error='资源回收失败：'+'；'.join(cleanup_errors))
         if spec['source']=='leader':
             with p.leader.lock:
                 if getattr(p.leader,'following',None)==jid:p.leader.following=None
