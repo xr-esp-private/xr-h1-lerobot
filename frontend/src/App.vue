@@ -201,14 +201,23 @@ async function action(fn: () => Promise<any>, message='操作已提交') {
   error.value='';notice.value='';busy.value=true
   try { await fn(); notice.value=message; await refresh() } catch(e: any) { error.value=e.message } finally { busy.value=false }
 }
+let deviceSnapshot = 0
+let appliedDeviceSnapshot = 0
 async function refresh() {
   if (serviceRestarting.value) return
   const current=scope.value
   const generation=refreshGeneration
+  const deviceRequest=++deviceSnapshot
   try {
-    const snapshot = await Promise.all(['capabilities','devices','datasets','jobs','models','model-installations'].map(x=>api(x)))
+    const deviceList=api('devices').then(rows=>{
+      if(generation===refreshGeneration && deviceRequest>appliedDeviceSnapshot){
+        devices.value=rows
+        appliedDeviceSnapshot=deviceRequest
+      }
+    })
+    const snapshot = await Promise.all(['capabilities','datasets','jobs','models','model-installations'].map(x=>api(x)).concat(deviceList))
     if (generation !== refreshGeneration) return
-    ;[cap.value,devices.value,datasets.value,jobs.value,models.value,installation.value] = snapshot
+    ;[cap.value,datasets.value,jobs.value,models.value,installation.value] = snapshot
     if(!target.value && trainers.value.length)target.value=trainers.value[0].device_id
     if(current!==scope.value)return
     if(current){const [ds,js]=await Promise.all([api(atScope('datasets',current)),api(atScope('jobs',current))]);if(current===scope.value && generation===refreshGeneration){scopedDatasets.value=ds;scopedJobs.value=js;scopeLoading.value=false}}
@@ -418,7 +427,7 @@ onUnmounted(()=>{clearInterval(timer);disconnectLog()})
         <div class="sidebar-foot">示教 · 数据 · 训练 · 模型<br><small>v{{identity.version}} / {{short(identity.device_id)}}</small></div>
       </div>
     </aside>
-    <main><header><span>WORKSPACE / {{labels[tab]||tab}}</span><div><span class="dot"></span>平台在线 <button class="text-button" @click="tab='传输'">传输任务 {{activeJobs.filter(j=>['transfer','receive','dataset-export'].includes(j.kind)).length||''}}</button><button class="text-button" @click="refresh">刷新 ↻</button></div></header><div class="title-row"><div><div class="eyebrow">XR H1 · {{(identity.role || 'device').toUpperCase()}}</div><h1>{{labels[tab]||tab}}</h1></div><span class="pill">{{identity.url}}</span></div><div v-if="error" class="banner error" role="alert">{{error}}<button @click="error=''">×</button></div><div v-if="notice" class="banner success">{{notice}}</div>
+    <main><header><span>WORKSPACE / {{labels[tab]||tab}}</span><div><span class="dot"></span>平台在线 <button class="text-button" @click="tab='传输'">传输任务 {{activeJobs.filter(j=>['transfer','receive','dataset-export'].includes(j.kind)).length||''}}</button><button class="text-button" @click="refresh">刷新 ↻</button></div></header><div class="title-row"><div><div class="eyebrow">XR H1 · {{(identity.role || 'device').toUpperCase()}}</div><h1>{{labels[tab]||tab}}</h1></div><span class="pill">{{cap.url || identity.url}}</span></div><div v-if="error" class="banner error" role="alert">{{error}}<button @click="error=''">×</button></div><div v-if="notice" class="banner success">{{notice}}</div>
       <div v-if="activeFollow" class="global-session" role="status"><span>跟随会话进行中 · {{activeFollow.spec.purpose==='debug'?'调试':'采集素材'}} · {{activeFollow.spec.task}}</span><button class="secondary" @click="tab=activeFollow.spec.source==='leader'?'示教':'模型'">{{activeFollow.spec.source==='leader'?'返回工作台':'返回策略试跑'}}</button><button class="danger" @click="stopFollow">停止跟随</button></div>
       <div v-if="identity.role==='trainer'" v-show="['示教','设备','诊断'].includes(tab)"><LeaderPage :role="identity.role" :view="tab==='设备'?'devices':tab==='诊断'?'diagnostics':'workspace'" @data="openRemoteData"/></div>
       <RobotMonitor v-if="identity.role==='collector'" :compact="tab!=='总览'"/>
@@ -429,7 +438,28 @@ onUnmounted(()=>{clearInterval(timer);disconnectLog()})
       </template>
       <template v-if="tab==='设备'||(tab==='示教'&&identity.role==='trainer')"><details class="panel" :open="identity.role==='collector'"><summary>整机设备配对与连接管理</summary>
         <section class="panel"><div class="section-title"><h3>发现与配对</h3><button @click="action(async()=>{pairing=(await api('pairing-code','POST',{})).code},'配对码 5 分钟有效，单次使用')">生成本机配对码</button></div><code v-if="pairing" class="pair-code">{{pairing}}</code><p class="muted">在目标设备生成配对码，然后在这里连接。发现不等于已配对。</p><form class="form-row" @submit.prevent="action(()=>api('pairings','POST',{url:pairUrl,code:pairCode}),'设备配对成功')"><label>设备地址<input v-model="pairUrl" placeholder="http://192.168.5.47:8092" required></label><label>目标设备配对码<input v-model="pairCode" placeholder="从目标网页复制" required></label><button :disabled="busy">配对设备 ↗</button></form></section>
-        <div class="device-grid"><article v-for="d in devices" :key="d.device_id" class="panel"><div class="section-title"><span class="pill">{{d.role==='collector'?'采集端':'训练端'}}</span><span>{{d.paired?(d.connection==='online'?'● 在线':'○ 离线/异常'):'待配对'}}</span></div><h3>{{d.name}}</h3><p>{{d.url}}</p><small class="muted">{{short(d.device_id)}} · {{d.paired?'身份已验证':'发现公告，尚未验证'}}</small><p v-if="d.link==='receiver-pull'" class="muted">PC 主动接收连接正常；主动访问 PC 受网络限制。</p><p v-else-if="d.error" class="error">{{d.error}}</p><button v-if="!d.paired" class="secondary" @click="pairUrl=d.url">填写配对地址</button><template v-else><button @click="openRemoteData(d.device_id)" :disabled="d.role!=='collector'">查看整机数据</button><button v-if="identity.role==='collector'&&d.role==='trainer'" class="secondary" @click="action(()=>api(`devices/${d.device_id}/allow-rsync`,'POST',{}),'已允许该训练端免密传输(rsync)')">允许免密传输</button><button v-if="identity.role==='trainer'&&d.role==='collector'" @click="action(()=>api(`devices/${d.device_id}/proxy/devices/${identity.device_id}/allow-rsync`,'POST',{}),'免密通道已开通：批量取回将自动走rsync')">开通免密传输(rsync)</button></template></article><p v-if="!devices.length" class="empty">正在监听局域网设备。也可以填写地址配对。</p></div>
+        <div class="device-grid">
+          <article v-for="d in devices" :key="d.device_id" class="panel">
+            <div class="section-title">
+              <span class="pill">{{d.role==='collector'?'采集端':'训练端'}}</span>
+              <span>{{d.paired?(d.connection==='online'?'● 在线':'○ 离线/异常'):'待配对'}}</span>
+            </div>
+            <h3>{{d.name}}</h3>
+            <p v-if="d.address_state==='last-known'" class="muted">上次地址 {{d.url}}</p>
+            <p v-else>{{d.url}}</p>
+            <small class="muted">{{short(d.device_id)}} · {{d.paired?'身份已验证':'等待配对验证'}}</small>
+            <p v-if="d.identity_conflict" class="error">发现同一设备 ID 使用了不同的证书。</p>
+            <p v-if="d.link==='receiver-pull'" class="muted">PC 主动接收连接正常；主动访问 PC 受网络限制。</p>
+            <p v-else-if="d.error" class="error">{{d.error}}</p>
+            <button v-if="!d.paired" class="secondary" @click="pairUrl=d.url">填写配对地址</button>
+            <template v-else>
+              <button @click="openRemoteData(d.device_id)" :disabled="d.role!=='collector'||d.address_state==='last-known'">查看整机数据</button>
+              <button v-if="identity.role==='collector'&&d.role==='trainer'" class="secondary" @click="action(()=>api(`devices/${d.device_id}/allow-rsync`,'POST',{}),'已允许该训练端免密传输(rsync)')">允许免密传输</button>
+              <button v-if="identity.role==='trainer'&&d.role==='collector'" class="secondary" @click="action(()=>api(`devices/${d.device_id}/proxy/devices/${identity.device_id}/allow-rsync`,'POST',{}),'免密通道已开通：批量取回将自动走rsync')">开通免密传输(rsync)</button>
+            </template>
+          </article>
+          <p v-if="!devices.length" class="empty">正在发现局域网设备。也可以填写地址配对。</p>
+        </div>
       </details></template>
       <template v-if="tab==='采集' || tab==='数据集'">
         <section class="toolbar"><label>当前设备<select v-model="scope"><option value="">本机 · {{identity.name}}</option><option v-for="d in collectors" :value="d.device_id">{{d.name}}</option></select></label><button class="secondary" v-if="identity.role==='collector'||scope" @click="tab=tab==='采集'?'数据集':'采集'">{{tab==='采集'?'返回数据中心':'新建仅观测记录'}}</button></section>

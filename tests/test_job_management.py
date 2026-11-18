@@ -186,3 +186,20 @@ def test_dataset_export_retry_tombstones_prior(setup):
     ids = [x["id"] for x in c.get("/api/v1/jobs").json()]
     assert prior["id"] not in ids
     assert c.post(f"/api/v1/jobs/{prior['id']}/retry", json={}).status_code == 409
+
+
+def test_deleted_pull_task_cannot_be_claimed_or_block_source_deletion(setup):
+    from xr_lerobot.dataset_management import blockers
+    from xr_lerobot.receiving import acknowledge, claim, pending
+
+    p, _, _, _ = setup
+    job, _ = p.new_job("transfer", {"kind": "dataset", "episode_id": "clip-1", "target_device_id": "peer"})
+    jid = job["id"]
+    p.update_job(jid, state="RETRYABLE", transfer_mode="pull")
+    assert pending(p, "peer") and blockers(p, "clip-1")
+    cleanup(p, jid, {"confirm": True, "job_id": jid}, "admin", record=True)
+    assert pending(p, "peer") == [] and blockers(p, "clip-1") == []
+    with pytest.raises(ValueError, match="不可领取"):
+        claim(p, jid, "peer")
+    with pytest.raises(ValueError, match="身份或任务错误"):
+        acknowledge(p, jid, "peer", {"bytes_received": 0})

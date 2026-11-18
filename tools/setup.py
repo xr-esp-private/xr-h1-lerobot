@@ -36,7 +36,8 @@ def verify_vendor(root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description="从干净仓库安装采集端或训练端")
     parser.add_argument("--role", choices=("collector", "trainer"), required=True)
-    parser.add_argument("--host", required=True, help="设备实际局域网 IPv4")
+    parser.add_argument("--host", help="优先使用的局域网 IPv4，可省略")
+    parser.add_argument("--interface", help="多网卡时指定用于设备发现的网卡名")
     parser.add_argument("--console-url", default="http://127.0.0.1:8088")
     parser.add_argument("--source-url", help="案例仓库镜像 URL；仍必须包含固定提交")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"), help="默认自动选择训练设备")
@@ -44,7 +45,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     import ipaddress
-    ipaddress.IPv4Address(args.host)
+    if args.host:
+        ipaddress.IPv4Address(args.host)
     if sys.version_info[:2] != (3, 12):
         parser.error("精确锁要求 Python 3.12")
     machine = platform.machine()
@@ -70,7 +72,12 @@ def main():
     config = ROOT / "config/local.json"
     if not config.exists():
         value = json.loads((ROOT / f"config/{args.role}.json").read_text())
-        value.update(host=args.host, console_url=args.console_url, ml_device=args.device if args.role=="trainer" else "cpu")
+        value.pop("host", None)
+        if args.host:
+            value["host"] = args.host
+        if args.interface:
+            value["discovery_interface"] = args.interface
+        value.update(console_url=args.console_url, ml_device=args.device if args.role=="trainer" else "cpu")
         config.write_text(json.dumps(value, ensure_ascii=False, indent=2))
     subprocess.run([str(ROOT / ".venv-agent/bin/xr-lerobot"), "init", "--root", str(ROOT), "--role", args.role], check=True)
     print("安装完成；使用 tools/service.py 安装服务，或相邻 ROS tools/xrctl lerobot apply。")

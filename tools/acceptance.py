@@ -13,7 +13,7 @@ values = dict(line.strip().split("=", 1) for line in (ROS / ".env.xr-sync").read
 host = values["XR_SYNC_HOST"]
 remote_root = str(Path(values["XR_SYNC_REMOTE_ROOT"]).parent / "xr-h1-lerobot")
 config = json.loads((ROOT / "config/local.json").read_text())
-urls = [f"http://{config['host']}:{config['port']}", "http://" + host.split("@")[1] + ":8092"]
+urls = [f"http://127.0.0.1:{config['port']}", "http://" + host.split("@")[1] + ":8092"]
 clients = [httpx.Client(base_url=url, timeout=15, trust_env=False) for url in urls]
 
 

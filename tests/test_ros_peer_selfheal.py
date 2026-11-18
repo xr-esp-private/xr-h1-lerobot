@@ -1,57 +1,171 @@
-"""DDS对端自愈地址解析测试（plan: 2026-11-09用户定稿，现场两次IP漂移事故的根治）。
-
-- peer_url(mDNS持续刷新)优先于url(仅配对时写入)；
-- url过期时用peer_url的新地址——服务重启即自愈；
-- peer_url缺失/不可解析时回退url（兼容旧数据）；
-- 跨/24网段忽略；同地址去重；每对端只取一个地址。
-"""
-import sys
+"""ROS transport follows the current, authenticated LAN snapshot."""
+import ipaddress
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from xml.etree import ElementTree
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+import pytest
 
-from xr_lerobot.ros_transport import dds_peer_addresses  # noqa: E402
-
-OWN = '192.168.3.23'
-
-
-def peer(url=None, peer_url=None):
-    return {'device_id': 'x', **({'url': url} if url else {}), **({'peer_url': peer_url} if peer_url else {})}
+from xr_lerobot.core import Platform
+from xr_lerobot.lan import Lan
+from xr_lerobot.ros_transport import DDSNetwork, RosTransport, Worker, dds_network
 
 
-def test_prefers_fresh_peer_url_over_stale_url():
-    rows = [peer(url='http://192.168.3.29:8092', peer_url='https://192.168.3.12:8094')]
-    assert dds_peer_addresses(rows, OWN) == ['192.168.3.12']
+def lan(address="192.168.1.5/24", name="enp2s0"):
+    return Lan(name, ipaddress.IPv4Interface(address))
 
 
-def test_falls_back_to_url_when_peer_url_missing():
-    rows = [peer(url='http://192.168.3.12:8092')]
-    assert dds_peer_addresses(rows, OWN) == ['192.168.3.12']
+def peer(did, address, **fields):
+    return {"device_id": did, "verified": True, "address_verified_at": 10,
+            "peer_url": f"https://{address}:8094", "url": "http://192.168.1.4:8092", **fields}
 
 
-def test_falls_back_when_peer_url_unparseable():
-    rows = [peer(url='http://192.168.3.12:8092', peer_url='https://invalid-host:8094')]
-    assert dds_peer_addresses(rows, OWN) == ['192.168.3.12']
+def test_uses_verified_peer_url_and_actual_subnet():
+    snapshot = dds_network(lan("192.168.1.5/23"), 3, [
+        peer("good", "192.168.0.101"), peer("other", "192.168.0.101"),
+        peer("old_epoch", "192.168.1.10", address_verified_at=8),
+        peer("foreign_lan", "192.168.2.10"),
+        peer("untrusted", "192.168.1.17", verified=False),
+        peer("local", "192.168.1.5"),
+        peer("broken", "unreachable"),
+        {"device_id": "legacy", "verified": True, "url": "http://192.168.1.4:8092"},
+    ], 9)
+    assert snapshot.peers == (("good", "192.168.0.101"), ("other", "192.168.0.101"))
+    root = ElementTree.fromstring(snapshot.xml())
+    assert root.find(".//NetworkInterface").attrib == {"address": "192.168.1.5"}
+    assert [row.get("Address") for row in root.findall(".//Peer")] == ["192.168.0.101"]
+    assert dds_network(None, 2, [], 0) is None
 
 
-def test_ignores_out_of_subnet():
-    rows = [peer(url='http://10.0.0.5:8092', peer_url='https://10.0.0.6:8094')]
-    assert dds_peer_addresses(rows, OWN) == []
+class FakeProcess:
+    def __init__(self, pid):
+        self.pid = pid
+        self.terminated = False
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = 0
 
 
-def test_skips_rows_without_addresses():
-    rows = [peer(), peer(url='http://192.168.3.12:8092')]
-    assert dds_peer_addresses(rows, OWN) == ['192.168.3.12']
+def fake_lifecycle(monkeypatch, tmp_path, snapshot):
+    p = Platform(tmp_path, {"role": "trainer", "port": 8092, "name": "test", "host": "192.168.1.5",
+                            "ros_teleop_enabled": True, "ros_worker_path": str(
+                                Path(__file__).resolve().parents[1] / "tools/ros/teleop_ros_worker.py")})
+    transport = RosTransport(p, network_source=lambda: snapshot[0])
+    transport.check_interval = .01
+    transport.debounce = .02
+    created = []
+
+    def launch(network):
+        if created:
+            assert created[-1].process.terminated or created[-1].process.returncode is not None
+        process = FakeProcess(2500 + len(created))
+        channel = SimpleNamespace(close=lambda: None)
+        log = SimpleNamespace(close=lambda: None)
+        process.wait = lambda timeout: 0
+        with transport.condition:
+            transport.generation += 1
+            worker = Worker(network, transport.generation, process, channel, log)
+            transport.current = worker
+            created.append(worker)
+            transport._worker_message(worker, {"kind": "ready", "device_id": p.device_id})
+
+    monkeypatch.setattr(transport, "_launch", launch)
+    return transport, created
 
 
-def test_dedupes_and_one_address_per_peer():
-    rows = [peer(url='http://192.168.3.12:8092', peer_url='https://192.168.3.12:8094'),
-            peer(url='http://192.168.3.12:8092'),
-            peer(url='http://192.168.3.40:8092')]
-    assert dds_peer_addresses(rows, OWN) == ['192.168.3.12', '192.168.3.40']
+def eventually(condition, timeout=2):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(.005)
 
 
-def test_stale_url_same_subnet_does_not_shadow_fresh():
-    # 两个地址都在网段内时也只取peer_url(新地址)，旧地址不进列表
-    rows = [peer(url='http://192.168.3.29:8092', peer_url='https://192.168.3.12:8094')]
-    assert dds_peer_addresses(rows, OWN) == ['192.168.3.12']
+def test_late_network_rebinds_only_worker_and_rejects_old_session(monkeypatch, tmp_path):
+    first = dds_network(lan(), 1, [peer("robot", "192.168.1.101")], 0)
+    snapshot = [None]
+    t, created = fake_lifecycle(monkeypatch, tmp_path, snapshot)
+    t.start()
+    try:
+        assert t.status()["state"] == "waiting_network" and not t.ready and not created
+        snapshot[0] = first
+        eventually(lambda: t.ready)
+        stale = created[0]
+        t.register("session", "key", "robot", stale.generation)
+        t.acks["session"] = {"seq": 91}
+        t.pending_probes["old"] = ("robot", stale.generation)
+        snapshot[0] = None
+        eventually(lambda: t.current is None and t.status()["state"] == "waiting_network")
+        snapshot[0] = dds_network(lan("192.168.3.5/24", "wlan0"), 3,
+                                  [peer("robot", "192.168.3.101")], 0)
+        eventually(lambda: t.ready and len(created) == 2)
+        assert t.status()["local_ip"] == "192.168.3.5" and t.status()["peer_ips"] == ["192.168.3.101"]
+        assert stale.stop.is_set() and stale.process.terminated and t.latest_ack("session") is None
+        with pytest.raises(ValueError, match="已重建"):
+            t.register("late-session", "key", "robot", stale.generation)
+        with pytest.raises(ValueError, match="未绑定"):
+            t.publish("robot", "session", {})
+        t._worker_message(stale, {"kind":"stats", "value":{"old":True}})
+        assert t.status()["worker_stats"] == {}
+        assert not t.pending_probes
+    finally:
+        t.close()
+    assert created[-1].process.terminated
+
+
+def test_defers_unrelated_peer_changes_while_session_active(monkeypatch, tmp_path):
+    lane = lan()
+    old = dds_network(lane, 1, [peer("robot", "192.168.1.101"), peer("other", "192.168.1.4")], 0)
+    snapshot = [old]
+    t, created = fake_lifecycle(monkeypatch, tmp_path, snapshot)
+    t.start()
+    try:
+        eventually(lambda: t.ready)
+        t.register("session", "key", "robot", created[0].generation)
+        snapshot[0] = dds_network(lane, 1, [peer("robot", "192.168.1.101"), peer("other", "192.168.1.6")], 0)
+        time.sleep(.06)
+        assert len(created) == 1
+        snapshot[0] = dds_network(lane, 1, [peer("robot", "192.168.1.103"), peer("other", "192.168.1.6")], 0)
+        eventually(lambda: t.ready and len(created) == 2)
+        assert t.status()["peer_ips"] == ["192.168.1.103", "192.168.1.6"]
+        assert not t.sessions
+    finally:
+        t.close()
+
+
+def test_retries_dead_worker_with_current_addresses(monkeypatch, tmp_path):
+    snapshot = [DDSNetwork(lan(), 2, (("robot", "192.168.1.101"),))]
+    t, created = fake_lifecycle(monkeypatch, tmp_path, snapshot)
+    t.start()
+    try:
+        eventually(lambda: t.ready)
+        created[0].process.returncode = 3
+        eventually(lambda: len(created) == 2 and t.ready)
+        assert t.status()["worker_pid"] == 2501 and t.status()["peer_ips"] == ["192.168.1.101"]
+    finally:
+        t.close()
+
+
+def test_readonly_probe_receives_reply_for_its_current_worker(monkeypatch, tmp_path):
+    snapshot = [DDSNetwork(lan(), 1, (("robot", "192.168.1.101"),))]
+    t, created = fake_lifecycle(monkeypatch, tmp_path, snapshot)
+    t.start()
+    try:
+        eventually(lambda: t.ready)
+
+        def send(worker, packet):
+            assert packet["kind"] == "probe"
+            t._worker_message(worker, {"kind": "probe_reply", "dst": "robot", "data_ready": True,
+                              "value": {"device_id": "robot", "wire_version": t.wire.WIRE_VERSION,
+                                        "nonce": packet["nonce"]}})
+
+        monkeypatch.setattr(t, "_send", send)
+        assert t.ensure_peer("robot", timeout=.5) == created[0].generation
+        assert not t.pending_probes and not t.probes
+    finally:
+        t.close()

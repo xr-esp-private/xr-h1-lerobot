@@ -8,6 +8,7 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import threading
@@ -27,7 +28,7 @@ from pydantic import BaseModel, Field
 
 from .collector import record
 from .core import CHUNK, VERSION, Platform, atomic_json, safe_file, safe_id, utc, validate_manifest
-from .discovery import Discovery
+from .discovery import ADDRESS_TTL, DISCOVERY_TTL, Discovery
 from .transfers import commit_upload, create_upload, put_chunk, send
 
 
@@ -80,7 +81,6 @@ def create_app(p: Platform, discovery=True):
     async def lifespan(app):
         p.recover()
         if getattr(p,'handheld_capture',None):p.handheld_capture.start_threads()
-        await asyncio.to_thread(p.ros_transport.start)
         # 采集端ROS相机worker预热:订阅默认关闭(零CPU),首个录制片段
         # 无需等待worker冷启动(2026-10-17:冷启动曾把会话begin拖超时)。
         if p.config["role"] == "collector" and p.config.get("camera_ros_feed") is True:
@@ -108,6 +108,7 @@ def create_app(p: Platform, discovery=True):
         if discovery:
             p.discovery = Discovery(p)
             await asyncio.to_thread(p.discovery.start)
+        p.ros_transport.start()
         yield
         p.closing.set()
         if getattr(p,'handheld_capture',None):await asyncio.to_thread(p.handheld_capture.close)
@@ -271,24 +272,54 @@ def create_app(p: Platform, discovery=True):
         context = ssl.create_default_context(cadata=remote["cert"])
         context.check_hostname = False
         incoming = secrets.token_urlsafe(32)
-        peer_url = endpoint(remote["peer_url"], peer=True)
+        # The reachable bootstrap address can differ from an older peer's
+        # advertised address after it has changed networks.
+        address = urlparse(url).hostname
+        peer_url = f"https://{address}:8094"
+        local = p.identity()
+        if not p.host_is_real:
+            # UDP connect only selects the local route. It does not send a datagram.
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                    route.connect((address, 8094))
+                    local_host = route.getsockname()[0]
+            except OSError as exc:
+                raise ValueError("未找到通往目标设备的本机局域网地址") from exc
+            local["url"] = endpoint(f"http://{local_host}:8092")
+            local["peer_url"] = endpoint(f"https://{local_host}:8094", peer=True)
         with httpx.Client(verify=context, timeout=10, trust_env=False) as client:
-            response = client.post(peer_url + "/api/v1/pairings/accept", json={"code": code, "identity": p.identity(), "cert": p.cert.read_text(), "incoming_token": incoming})
+            response = client.post(peer_url + "/api/v1/pairings/accept", json={"code": code, "identity": local, "cert": p.cert.read_text(), "incoming_token": incoming})
             response.raise_for_status()
             accepted = response.json()
         if accepted["device_id"] != remote["device_id"] or accepted["fingerprint"] != remote["fingerprint"]:
             raise ValueError("配对身份变化")
-        p.db.put("peer", remote["device_id"], {**remote, "peer_url": peer_url, "incoming_token": incoming, "outgoing_token": accepted["incoming_token"], "last_seen": time.time(), "verified": True})
+        now = time.time()
+        with p.lock:
+            p.db.put("peer", remote["device_id"], {**remote, "url": f"http://{address}:8092",
+                     "peer_url": peer_url, "incoming_token": incoming, "outgoing_token": accepted["incoming_token"],
+                     "last_seen": now, "address_verified_at": now, "verified": True})
         return {"device_id": remote["device_id"], "paired": True}
 
     @app.get("/api/v1/devices", dependencies=[Depends(admin)])
     def devices():
-        found = {d["device_id"]: {**d, "paired": False} for d in p.db.all("discovered")}
-        for peer in p.db.all("peer"):
-            safe = {k: v for k, v in peer.items() if k not in ("incoming_token", "outgoing_token", "cert")}
-            age = time.time() - max(peer.get("last_seen", 0), peer.get("incoming_seen", 0))
-            found[peer["device_id"]] = {**safe, "paired": True, "connection": "online" if age < 15 else "degraded" if age < 30 else "offline",
-                "link": "receiver-pull" if peer.get("error") and time.time() - peer.get("incoming_seen", 0) < 15 else "direct"}
+        with p.lock:
+            valid_after = p.discovery.address_valid_after if p.discovery else 0
+            discovered = p.db.all("discovered")
+            peers = p.db.all("peer")
+        now = time.time()
+        found = {d["device_id"]: {**d, "paired": False, "address_state": "current"}
+                 for d in discovered if d.get("discovered_at", 0) >= max(valid_after, now - DISCOVERY_TTL)}
+        for peer in peers:
+            safe = {k: v for k, v in peer.items() if k not in ("incoming_token", "outgoing_token", "cert", "identity_conflict_at")}
+            last_seen = max(peer.get("last_seen", 0), peer.get("incoming_seen", 0))
+            age = now - last_seen if last_seen >= valid_after else float("inf")
+            address_fresh = peer.get("address_verified_at", 0) >= max(valid_after, now - ADDRESS_TTL)
+            found[peer["device_id"]] = {
+                **safe, "paired": True, "connection": "online" if age < 15 else "degraded" if age < 30 else "offline",
+                "link": "receiver-pull" if peer.get("error") and now - peer.get("incoming_seen", 0) < 15 else "direct",
+                "address_state": "current" if address_fresh else "last-known",
+                "identity_conflict": peer.get("identity_conflict_at", 0) >= max(valid_after, now - DISCOVERY_TTL),
+            }
         return list(found.values())
 
     @app.get("/api/v1/observations", dependencies=[Depends(collector)])
@@ -708,33 +739,31 @@ def create_app(p: Platform, discovery=True):
 
     @app.post("/api/v1/jobs/{jid}/retry", dependencies=[Depends(admin)])
     def retry(jid: str):
-        prior = p.db.get("job", jid)
-        if not prior or prior.get("deleted_at") or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED", "INTERRUPTED"):
-            raise ValueError("该任务不可重试")
-        if prior["kind"] == "receive":
-            # 训练端接收任务续传:按spec.mode分发对应worker,rsync/batch/经典
-            # 分块路径各自支持断点(临时文件/Range/分块偏移),进度不归零。
-            from .receiving import receive, batch_receive, rsync_pull
-            mode = (prior.get("spec") or {}).get("mode")
-            worker = rsync_pull if mode == "batch-rsync" else batch_receive if mode == "batch" else receive
-            with p.lock:
-                new, _ = p.new_job("receive", prior["spec"])
-            p.launch(new, lambda j: worker(p, j))
-            # 重试即接管:旧失败记录立即软删,失败历史不再残留可重复点击的入口
-            from .job_management import cleanup
-            cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
-            return new
-        if prior["kind"] == "dataset-export":
-            from .exporting import export
-            with p.lock:
-                new, _ = p.new_job("dataset-export", prior["spec"])
-            p.launch(new, lambda j: export(p, j))
-            from .job_management import cleanup
-            cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
-            return new
-        if prior["kind"] != "transfer":
-            raise ValueError("该任务不可重试")
         with p.lock:
+            prior = p.db.get("job", jid)
+            if not prior or prior.get("deleted_at") or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED", "INTERRUPTED"):
+                raise ValueError("该任务不可重试")
+            if prior["kind"] == "receive":
+                # 训练端接收任务续传:按spec.mode分发对应worker,rsync/batch/经典
+                # 分块路径各自支持断点(临时文件/Range/分块偏移),进度不归零。
+                from .receiving import receive, batch_receive, rsync_pull
+                mode = (prior.get("spec") or {}).get("mode")
+                worker = rsync_pull if mode == "batch-rsync" else batch_receive if mode == "batch" else receive
+                new, _ = p.new_job("receive", prior["spec"])
+                p.launch(new, lambda j: worker(p, j))
+                # 重试即接管:旧失败记录立即软删,失败历史不再残留可重复点击的入口
+                from .job_management import cleanup
+                cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
+                return new
+            if prior["kind"] == "dataset-export":
+                from .exporting import export
+                new, _ = p.new_job("dataset-export", prior["spec"])
+                p.launch(new, lambda j: export(p, j))
+                from .job_management import cleanup
+                cleanup(p, jid, {"confirm": True, "job_id": jid}, "retry", record=True)
+                return new
+            if prior["kind"] != "transfer":
+                raise ValueError("该任务不可重试")
             spec = prior["spec"]
             source = p.var / ("models" if spec.get("kind") == "model" else "datasets") / safe_id(spec["episode_id"])
             if not (source / "manifest.json").exists():

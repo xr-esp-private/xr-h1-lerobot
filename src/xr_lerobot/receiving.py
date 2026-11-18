@@ -22,7 +22,7 @@ def manifest_hash(manifest):
 
 
 def pending(p, receiver):
-    return [j for j in p.db.all("job") if j["kind"] == "transfer"
+    return [j for j in p.db.all("job") if j["kind"] == "transfer" and not j.get("deleted_at")
         and j["spec"].get("target_device_id") == receiver
         and j.get("transfer_mode") == "pull"
         and (j["state"] in ("WAITING_RECEIVER", "RETRYABLE")
@@ -40,7 +40,7 @@ def claim(p, jid, receiver):
 def acknowledge(p, jid, receiver, body):
     with p.lock:
         job = p.db.get("job", jid)
-        if not job or job["kind"] != "transfer" or job["spec"].get("target_device_id") != receiver or job.get("transfer_mode") != "pull":
+        if not job or job.get("deleted_at") or job["kind"] != "transfer" or job["spec"].get("target_device_id") != receiver or job.get("transfer_mode") != "pull":
             raise ValueError("接收身份或任务错误")
         if job["state"] == "CANCELLED":
             return job

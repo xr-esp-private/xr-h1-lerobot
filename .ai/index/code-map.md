@@ -24,7 +24,7 @@
 - data: 设备ID、role、业务地址、配对记录；HTTP8092与设备TLS8094
 - depends: zeroconf、httpx、cryptography、平台状态
 - notes: 发现公告不等于鉴权；CPU/GPU不决定角色；不读取/打印身份密钥
-- notes: host写死IP失效时core.detect_lan_host自动探测替代（host_autodetected事件）；心跳失败及每30秒经resolve_peer主动mDNS重查配对地址；回归tests/test_discovery.py
+- notes: lan.py 选当前网卡/掩码；discovery.py 运行期重绑 mDNS、周期/失联触发 HTTPS 探测；discovery_probe.py 有界连接与证书针对此连接认证；回归 tests/test_discovery.py
 
 ## module: H1只读观察采集
 - entry: `src/xr_lerobot/collector.py`
@@ -96,7 +96,7 @@
 - responsibility: 独立系统ROS worker/IPC、签名目标/ACK、端点协商与只读目标对照
 - data: domain81、UInt8MultiArray wire2、probe String、网络统计；tools/ros/teleop_wire.py编解码
 - depends: 已配对地址与会话HMAC、Jazzy/Cyclone
-- notes: wire2需双端一致，probe与目标端点就绪分开；只读对照不启动跟随
+- notes: 使用当前发现网卡和已验证的 peer_url；换址自动重建独立 DDS worker，拒绝旧代次会话；只读探针可独立于示教臂输入核对目标和 ACK 端点
 
 ## module: 跟随任务发起与发送
 - entry: `src/xr_lerobot/follow_sender.py`；`src/xr_lerobot/follow_execution_api.py`；`src/xr_lerobot/follow_simulation.py`
@@ -130,7 +130,7 @@
 ## module: Vue网页与弹窗交互
 - capture-ui: frontend/src/HandheldCapturePanel.vue设置按键、试听、显式准备、本轮状态、手柄操作卡(状态提示+呼吸高亮)与轨迹测试按钮(仅示教臂/联动整机+方向)；CaptureCameraPreview.vue只预览所选相机、隐藏暂停；工作台支持活动侧/同手柄开始结束、固定姿态到位与重试、本轮片段。
 - grip-ui: frontend/src/GripDiagram.vue手柄示意(梅花五键+J7拨轮,bit由标定bitOf解析,按下点亮/呼吸高亮)；HandheldButtonCalibration.vue按键方向标定向导(打开即标定,入口在LeaderSetupWizard"首次对接与完整标定"卡)。
-- traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test}；action traj_forward(HOLDING→GOING_SAFE)；轨迹镜像=leader标定逻辑角换算(_mirror_path),回放=capture_hold.return_to_waypoints(period=录制节拍,线性插值,允许执行偏差不暂停,漂移FAULT仅非回放阶段)。语义(10-28定稿):录制开始处=安全位、保存到达处=起点位置;去起点=原序、回安全位=倒序;仅示教臂测试支持保持态换向连测。
+- traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test,trajectory-test-linked}；trajectory-test 仅示教臂，trajectory-test-linked 读取显式 direction，通过非录制 ROS2 跟随按方向单次回放，/end-session 中止。采集 action traj_forward(HOLDING→GOING_SAFE) 独立。回放共用 _replay_paths 与 CaptureHold.return_to_waypoints，HOME=轨迹首点（倒序），作业姿态=末点（原序）。
 - entry: `frontend/src/main.ts`；`frontend/src/App.vue`；`frontend/src/platform-api.ts`；`TransferTaskPanel.vue`与`transfer-tasks.ts`管理传输任务；`DemonstrationExportPanel.vue`选择本机录制生成训练集（后三者均在frontend/src）；training-metrics.ts排除验证日志，避免混入训练曲线。
 - responsibility: SPA入口、/api/v1调用、幂等键、任务弹窗与各功能页面
 - data: 角色/设备/数据集/任务/模型状态、SSE日志、示教/跟随指标

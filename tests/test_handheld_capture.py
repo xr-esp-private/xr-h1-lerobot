@@ -4,6 +4,7 @@ import threading
 import time
 from types import SimpleNamespace
 import pytest
+from xr_lerobot.action_adapter import JOINT_NAMES
 from xr_lerobot.handheld_capture import ButtonEdges,HandheldCapture
 from xr_lerobot.leader.capture_hold import CaptureHold
 from xr_lerobot.policy_schema import feedback,grippers,split_action,POLICY_NAMES
@@ -918,6 +919,104 @@ def test_trajectory_test_replays_leader_only(tmp_path):
     assert wp and wp[0][1]['left'][0]==path[-1] and wp[0][1]['left'][-1]==path[0]  # 回HOME=倒序播放(终点=首帧)
     c2_start_pose={'id':'pid2'};c.start_pose=c2_start_pose
     with pytest.raises(ValueError,match='没有已录制'):c.trajectory_test({})
+
+
+@pytest.mark.parametrize('direction,active_side,expected',[
+    ('return','both',[.3,.1]),
+    ('forward','left',[.3,.5]),
+    ('cancel','both',[]),
+    ('stop_during_replay','both',[.3,.1]),
+])
+def test_linked_trajectory_replays_only_requested_path(controller,direction,active_side,expected):
+    _,leader,_=controller
+    p=leader.p
+    p.leader=leader
+    p.paired=lambda did:{'role':'collector'}
+    leader.following=leader.recording=False
+    limits=[{'minimum_rad':-2.,'maximum_rad':2.} for _ in range(14)]
+    robot={'valid':True,'contract':{'id':'test'},'joint_limits':limits,'position_rad':[.2]*14,
+           'gripper_opening':[.2,.8],'gripper_valid':[True,True],'gripper_feedback_age_s':[0.,0.]}
+    uploaded=[]
+    controls=[]
+    stopped=[]
+    path=[[value]*6 for value in (.1,.3,.5)]
+    leader.samples={n:{'raw_rad':.3,'received_monotonic':time.monotonic()} for n in JOINT_NAMES}
+    leader.state=lambda:{'valid':True,'joint_names':JOINT_NAMES,'position_rad':[.2]*14,
+                         'leader_profile_version':'saved-profile'}
+
+    class Hold:
+        def public(self):return {'state':'HELD'}
+        def hold(self):pass
+        def return_to_waypoints(self,paths,**_):
+            uploaded.append(paths)
+            for side,waypoints in paths.items():
+                base=0 if side=='left' else 7
+                robot['position_rad'][base:base+6]=[angle-.1 for angle in waypoints[-1]]
+            if direction=='stop_during_replay':c.end_session()
+        def cancel_return(self):stopped.append(True)
+
+    class Target:
+        def driver_state(self):return copy.deepcopy(robot)
+        def call(self,suffix,body):
+            assert suffix=='follow-sessions/sid/capture-control'
+            assert body['scope_ready'] is True and 'work_pose' not in body
+            controls.append(body['action'])
+            return {'capture_generation':len(controls),'last_target_rad':robot['position_rad']}
+        def get(self,sid):
+            return {'state':'ACTIVE','last_ack':{'phase':'aligning','capture_generation':len(controls)}}
+        def close(self):pass
+
+    leader.capture_hold=Hold()
+    c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{}),target_factory=lambda *_:Target())
+    c.config={'task':'普通采集'}
+    c.start_pose={'leader_profile_version':'saved-profile','mapping_version':'identity',
+                  'target_device_id':'robot','action_contract':robot['contract'],'position_rad':[.4]*14,
+                  'return_trajectory':{'left':path,'right':path}}
+    p.db.put('leader','capture-start-pose',c.start_pose)
+
+    def start_job(spec,token):
+        assert spec['purpose']=='debug' and not spec['record'] and spec['transport']=='ros2'
+        assert spec['active_side']==active_side
+        if active_side=='left':
+            assert spec['work_pose']['position_rad']==[.2]*14
+        c.job_id='test-job'
+        c.attach({'id':'sid','last_target_rad':robot['position_rad']})
+        p.db.put('job','test-job',{'state':'RUNNING','ack_seq':1})
+        p.stops['test-job']=SimpleNamespace(set=lambda:p.db.put('job','test-job',{'state':'CANCELLED','result':{'session_state':'STOPPED'}}))
+
+    p.start_follow_job=start_job
+    request={'confirm':True,'supported':True,'target_device_id':'robot','active_side':active_side}
+    with pytest.raises(ValueError,match='请选择回 HOME'):
+        c.linked_trajectory_test(request)
+    selected='forward' if direction=='forward' else 'return'
+    assert c.linked_trajectory_test({**request,'direction':selected})['trajectory_test']['direction']==selected
+    action,token=c.commands.get_nowait()
+    assert action=='linked_test'
+    if direction=='cancel':c.end_session()
+    c._run_linked_test(token)
+    assert c.status()['trajectory_test']=={'error':None,'active':False,'direction':None}
+    assert c.status()['enabled'] is False
+    assert c.config=={'task':'普通采集'}
+    assert c.start_pose==p.db.get('leader','capture-start-pose')
+    if direction=='cancel':
+        assert not uploaded and not controls and not c.job_id
+    else:
+        assert set(uploaded[0])==({'left','right'} if active_side=='both' else {'left'})
+        assert [waypoint[0] for waypoint in uploaded[0]['left']]==expected
+        assert controls==(['resume'] if direction=='stop_during_replay' else ['resume','hold'])
+        assert bool(stopped)==(direction=='stop_during_replay')
+        assert p.db.get('job','test-job')['result']['session_state']=='STOPPED'
+
+
+def test_linked_trajectory_session_cannot_record(tmp_path):
+    execution=Execution(platform(tmp_path))
+    try:
+        session=execution.begin(SPEC|{'handheld_capture':True,'purpose':'debug'},'peer','replay')
+        execution.capture_control(session['id'],{'action':'resume','event_id':'resume','position_rad':[0.]*14},'peer')
+        with pytest.raises(ValueError,match='联调|录制'):
+            execution.recording(session['id'],{'action':'start','event_id':'record'},'peer')
+    finally:
+        execution.close()
 
 
 def test_trajectory_mirror_uses_calibration_conversion(tmp_path):

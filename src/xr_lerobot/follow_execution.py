@@ -50,7 +50,7 @@ class Execution:
         spec['work_pose']=copy.deepcopy(body.get('work_pose') or {})
         spec['scope_ready']=not spec['handheld_capture']
         if spec['active_side']!='both':apply_scope({**spec,'scope_ready':True},[0.]*14)
-        if type(spec['handheld_capture']) is not bool or spec['handheld_capture'] and (source!='leader' or spec['purpose']!='record' or spec['record']):raise ValueError('手柄采集需要示教片段模式')
+        if type(spec['handheld_capture']) is not bool or spec['handheld_capture'] and (source!='leader' or spec['record']):raise ValueError('手柄会话必须来自示教，并通过独立操作开始录制')
         if spec['purpose'] not in ('debug','record'):raise ValueError('会话用途错误')
         if spec['start_mode'] not in ('absolute','relative') or spec['start_mode']=='relative' and source!='leader':raise ValueError('跟随起始模式错误')
         spec['transport']=body.get('transport','http')
@@ -83,6 +83,11 @@ class Execution:
             if old:
                 if old['spec']!=spec:raise ValueError('幂等键参数冲突')
                 return old
+            ros_generation = None
+            if spec['transport'] == 'ros2':
+                ros = self.p.ros_transport
+                if not ros.ready:raise ValueError('整机ROS2通信尚未就绪')
+                ros_generation = ros.session_generation(owner) if hasattr(ros, 'session_generation') else None
             if self.live_id:raise ValueError('已有执行会话，请先结束')
             if spec['mode']=='hardware' and getattr(self.p,'park_active',None):raise ValueError('整机准备运动进行中，不能启动执行会话')
             if self.sealing():raise ValueError('上一集正在封存，请稍后开始')
@@ -98,7 +103,7 @@ class Execution:
                 state=self.driver.snapshot()
                 if not state['valid'] or state.get('stream_protocol')!=1:raise ValueError('驱动状态/连续跟随版本未就绪')
                 if spec['velocity_mode']=='adaptive' and state.get('stream_velocity_protocol')!=1:raise ValueError('驱动动态速度接口未就绪')
-                if spec['transport']=='ros2':s['ros_key']=secrets.token_hex(32)
+                if spec['transport']=='ros2':s.update(ros_key=secrets.token_hex(32),ros_worker_generation=ros_generation)
                 q=vector(state['position_rad']);s['contract']=state['contract']
                 if spec['speed_mode']=='source':
                     if state.get('stream_dynamic_protocol')!=1:raise ValueError('整机持续原速随动接口尚未部署')

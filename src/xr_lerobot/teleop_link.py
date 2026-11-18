@@ -75,14 +75,25 @@ def register(app, p, collector, trainer):
     def inspect(body: dict):
         return inspect_input(body, read_snapshot(p), p.identity(), p.config.get('allow_hardware_execution') is True,getattr(p,'ros_transport',None) is not None and p.ros_transport.ready)
 
+    def probe_ros(peer):
+        ros = getattr(p, 'ros_transport', None)
+        if not ros or not ros.ready:
+            return False, (getattr(ros, 'error', None) or 'ROS2通信尚未就绪')
+        try:
+            ros.ensure_peer(peer['device_id'], timeout=3)
+        except ValueError as exc:
+            return False, str(exc)
+        return True, None
+
     @app.get('/api/v1/leader/robot-link', dependencies=[Depends(trainer)])
     def robot_link(target_device_id: str):
         peer = p.paired(safe_id(target_device_id))
         if peer['role'] != 'collector': raise ValueError('目标必须为已配对的整机采集端')
         leader = p.leader.state()
         if not leader.get('control_raw_ready',leader['raw_ready']):
+            ros_ready, ros_error = probe_ros(peer)
             return {'device':{k:peer.get(k) for k in ('device_id','name','role','url')},'network_verified':False,'feedback_ready':False,'target_ready':False,
-                'stream_ready':False,'loaded_calibration_matches':False,'hardware_enabled':False,'ros_ready':False,
+                'stream_ready':False,'loaded_calibration_matches':False,'hardware_enabled':False,'ros_ready':ros_ready,'ros_error':ros_error,
                 'rows':[],'contract':{'calibration_sha256':''},'round_trip_ms':0,'execution':False,'motion_sent':False,
                 'source_seq':leader['seq'],'source_layout':leader['source_layout'],'calibration_ready':leader.get('calibration_ready',False),
                 'blockers':leader.get('readiness_errors') or ['示教输入反馈尚未就绪，未进行跨机目标对照']}
@@ -108,11 +119,9 @@ def register(app, p, collector, trainer):
         expected = hashlib.sha256(json.dumps(body['raw_rad'], separators=(',', ':')).encode()).hexdigest()
         if result.get('received_input_sha256') != expected: raise ValueError('整机输入回显哈希不匹配')
         if result.get('execution') is not False or result.get('motion_sent') is not False: raise ValueError('整机不支持只读联调')
-        ros=getattr(p,'ros_transport',None)
-        result['ros_error']=None
-        if ros and ros.ready and result.get('ros_ready'):
-            try:ros.ensure_peer(peer['device_id'],timeout=3)
-            except ValueError as exc:result['ros_ready']=False;result['ros_error']=str(exc)
-        else:result['ros_ready']=False;result['ros_error']='ROS2通信尚未就绪'
+        if result.get('ros_ready'):
+            result['ros_ready'], result['ros_error'] = probe_ros(peer)
+        else:
+            result['ros_ready'], result['ros_error'] = False, '整机 ROS2 worker 尚未就绪'
         return {**result, 'round_trip_ms': (time.monotonic()-started)*1000, 'source_device_id': p.device_id,
                 'source_seq': leader['seq'], 'source_layout': leader['source_layout'], 'network_verified': True}

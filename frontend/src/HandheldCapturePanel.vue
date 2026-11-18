@@ -3,9 +3,9 @@ import {computed,onMounted,onUnmounted,ref,watch} from 'vue'
 import {api,type Item} from './platform-api'
 import CaptureCameraPreview from './CaptureCameraPreview.vue'
 import GripDiagram from './GripDiagram.vue'
-const props=defineProps<{state:Item}>()
+const props=defineProps<{state:Item;peers:Item[]}>()
 const emit=defineEmits<{enabled:[value:boolean],data:[device:string]}>()
-const status=ref<Item>({state:'DISABLED',voice:{},holding:{state:'RELEASED'}}),peers=ref<Item[]>([])
+const status=ref<Item>({state:'DISABLED',voice:{},holding:{state:'RELEASED'}})
 const task=ref('苹果按颜色分类'),target=ref(''),cameras=ref(['left','right','head']),startSide=ref('left'),startBit=ref(0),stopSide=ref('left'),stopBit=ref(1),saveSide=ref('left'),saveBit=ref(2),activeHigh=ref(true),singleSide=ref(false),toggleBit=ref(3),showMap=ref(false)
 const activeSide=ref('both')
 const busy=ref(false),error=ref(''),confirmed=ref(false),heard=ref(false),supported=ref(false)
@@ -42,6 +42,7 @@ const toggleGripCard=()=>{gripCollapsed.value=!gripCollapsed.value;localStorage.
 const AUTO_STATES=['SAVING_POSE','RETURNING','GOING_SAFE','STARTING','STOPPING','SEALING','PREPARING']
 const nextHint=computed(()=>{
  const st=status.value.state
+ if(status.value.trajectory_test?.active)return '联动轨迹测试中，请继续托住示教臂'
  if(!status.value.enabled)return '选择采集范围，设置或使用已存作业姿态，再启用本轮'
  if(AUTO_STATES.includes(st))return '自动流程进行中，请托住示教臂等待（可随时点“结束会话”）'
  if(singleSide.value&&activeSide.value==='both'){const tg=`切换（${toggleDir.value}键）`
@@ -89,12 +90,18 @@ const poseEnv=computed(()=>{const p=status.value.start_pose;if(!p)return ''
  return parts.length?' · 已录环境 '+parts.join(' '):''})
 const cameraNames:Record<string,string>={left:'左相机',right:'右相机',head:'头部相机'}
 let timer:ReturnType<typeof setInterval>|undefined,loading=false,initialized=false
+const chooseInitialTarget=ref(false)
+watch([()=>props.peers,chooseInitialTarget],([devices,pending])=>{
+ if(!pending||(!devices.length&&!target.value))return
+ if(!target.value&&devices.length===1)target.value=devices[0].device_id
+ chooseInitialTarget.value=false
+})
 const path='leader/handheld-capture'
 async function refresh(){if(loading)return;loading=true;try{
  status.value=await api(path);emit('enabled',status.value.enabled||status.value.holding?.state!=='RELEASED')
- if(!initialized){peers.value=(await api('devices')).filter((v:Item)=>v.paired&&v.role==='collector');const c=status.value.config
+ if(!initialized){const c=status.value.config
   if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=!!c.single_side;if(c.toggle)toggleBit.value=c.toggle.bit;syncDirsFromBits()}
-  else if(peers.value.length===1)target.value=peers.value[0].device_id
+  else chooseInitialTarget.value=true
   initialized=true
  }
 }catch(e:any){error.value=e.message}finally{loading=false}}
@@ -112,9 +119,14 @@ async function configure(){if(activeSide.value!=='both'&&status.value.active_sid
  startBit.value=start.bit;stopBit.value=stop.bit;saveBit.value=save.bit;toggleBit.value=toggle.bit
  return r}
 async function savePose(){await perform(async()=>{await api(path+'/start-pose','POST',{})})}
-async function enable(setupPose=false,direction?:string){await perform(async()=>{
+async function enable(setupPose=false){await perform(async()=>{
  await configure()
- await api(path+'/enable','POST',{confirm:confirmed.value&&heard.value,supported:confirmed.value,setup_pose:setupPose,...(direction?{direction}:{})});confirmed.value=false
+ await api(path+'/enable','POST',{confirm:confirmed.value&&heard.value,supported:confirmed.value,setup_pose:setupPose});confirmed.value=false
+})}
+async function testLinkedTrajectory(){await perform(async()=>{
+ await api(path+'/trajectory-test-linked','POST',{direction:testDirection.value,target_device_id:target.value,
+  active_side:activeSide.value,confirm:confirmed.value,supported:confirmed.value})
+ confirmed.value=false
 })}
 onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmounted(()=>clearInterval(timer))
 </script>
@@ -126,7 +138,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
   <div class="capture-layout">
    <div class="capture-controls">
     <fieldset :disabled="busy||status.state==='SAVING_POSE'||status.enabled||status.holding?.state!=='RELEASED'">
-     <div class="fields"><label>采集范围<select v-model="activeSide"><option value="both">双臂示教</option><option value="left">仅左臂抓取 · 右侧保持</option><option value="right">仅右臂抓取 · 左侧保持</option></select></label><label>采集名称<input v-model="task" maxlength="500"></label><label>整机<select v-model="target"><option value="">请选择已配对整机</option><option v-for="p in peers" :key="p.device_id" :value="p.device_id">{{p.name}} · {{p.url}}</option></select></label></div>
+     <div class="fields"><label>采集范围<select v-model="activeSide"><option value="both">双臂示教</option><option value="left">仅左臂抓取 · 右侧保持</option><option value="right">仅右臂抓取 · 左侧保持</option></select></label><label>采集名称<input v-model="task" maxlength="500"></label><label>整机<select v-model="target"><option value="">请选择已配对整机</option><option v-for="p in peers" :key="p.device_id" :value="p.device_id">{{p.name}} · {{p.address_state==='last-known'?'上次地址 ':''}}{{p.url}}</option></select></label></div>
      <div class="pose-box"><div class="pose-heading"><strong>固定作业姿态</strong><span :class="{error:!poseReady}">{{poseReady?'已记录 · '+poseTime(status.start_pose.saved_at)+poseEnv:poseBlocker}}</span></div>
         <p class="hint">先进入下方“跟随调姿”（示教臂自动回HOME），按切换键从HOME拖到作业姿态（自动录轨迹），再长按记录键或点击记录按钮同时保存作业姿态与轨迹。调姿不录制，J7滚轮仍手动。</p></div>
      <div class="inline-row cameras"><span class="field-caption">录制相机</span><label v-for="c in ['left','right','head']" :key="c" class="check"><input type="checkbox" v-model="cameras" :value="c">{{cameraNames[c]}}</label></div>
@@ -138,13 +150,17 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
      
     </fieldset>
     <div v-if="status.start_pose?.return_trajectory" class="inline-row traj-test-row">
-      <select v-model="testDirection" class="traj-dir"><option value="return">方向：回HOME</option><option value="forward">方向：去作业姿态</option></select>
-      <button class="secondary" :disabled="busy||status.enabled||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
-      <button class="secondary" :disabled="busy||status.enabled||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD')||!confirmed||!heard||!target||!poseReady" @click="perform(()=>enable(false,testDirection==='forward'?'forward':undefined))">测试轨迹（联动整机 · 方向随下拉）</button>
+      <select v-model="testDirection" class="traj-dir" :disabled="status.trajectory_test?.active"><option value="return">方向：回HOME</option><option value="forward">方向：去作业姿态</option></select>
+      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
+      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD')||!confirmed||!target||!poseReady" @click="testLinkedTrajectory">测试轨迹（联动整机 · 方向随下拉）</button>
+      <template v-if="status.trajectory_test?.active">
+        <span role="status">{{status.trajectory_test.direction==='return'?'正在测试回 HOME':'正在测试去作业姿态'}}</span>
+        <button class="danger" :disabled="busy" @click="perform(()=>api(path+'/end-session','POST',{}))">停止轨迹测试</button>
+      </template>
       <span v-if="status.trajectory_test?.error" class="hint" style="color:#a64237">{{status.trajectory_test.error}}</span>
       <span class="hint">仅示教臂测试到位后双臂受力保持：可切换方向继续测，或勾选下方“结束本轮”卸力。</span>
     </div>
-    <div v-if="status.enabled" class="active-controls">
+    <div v-if="status.enabled&&!status.trajectory_test?.active" class="active-controls">
      <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。按<em>切换键</em>卸力一侧，从HOME拖到作业姿态——<strong>此过程自动录成轨迹</strong>（第一帧=HOME、末帧=作业姿态），到位后按同键锁定；<em>长按记录键1秒</em>同时保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide==='both'?'仅录一侧时另一侧自动镜像。':'单臂模式不镜像，另一侧保持。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
      <p v-else-if="status.state==='HOLDING'" class="session-info">{{status.work_pose_ready?'已回到固定作业姿态。先卸力活动臂，再开始本段。':'当前仅受力保持，尚未确认作业姿态。请点击回作业姿态。'}}</p>
      <p v-if="activeSide==='both'" class="hint">手势：单键=切换该侧卸力/锁定（互不影响）；两侧键同按住0.5秒=下一步（保存起点 / 开录 / 停录）；轨迹录制中长按保存键1秒完成。</p>
@@ -154,7 +170,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
     </div>
 <section v-if="status.segments?.length" class="pose-box"><div class="section-title"><h4>本轮已保存片段</h4><button class="secondary" @click="emit('data',target)">查看数据与选择训练</button></div><p v-for="segment in status.segments" :key="segment.dataset_id" class="hint">第 {{segment.number}} 段 · {{segment.dataset_id.slice(0,12)}} · {{segment.samples??'—'}} 帧 · 已保存</p></section>
     <p v-if="status.segment?.dataset_id" class="session-info">片段 {{status.segment.dataset_id.slice(0,8)}} · {{status.segment.phase==='sealed'?'已保存':'采集中/处理中'}}</p>
-    <div v-if="target||status.enabled||status.holding?.state!=='RELEASED'||status.park_request_id" class="exit-row">
+    <div v-if="!status.trajectory_test?.active&&(target||status.enabled||status.holding?.state!=='RELEASED'||status.park_request_id)" class="exit-row">
      <div class="exit-actions">
       <button v-if="status.enabled" class="danger" :disabled="busy" @click="perform(()=>api(path+'/end-session','POST',{}))">结束会话（臂保持受力·随时可点）</button>
       <button class="secondary" :disabled="busy||status.enabled||!target||!!status.park_request_id" @click="returnRobotHome">整机安全回 HOME</button>

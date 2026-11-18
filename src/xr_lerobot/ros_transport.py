@@ -1,132 +1,495 @@
-"""Isolated ROS worker manager. TLS controls sessions; signed ROS frames carry targets."""
-import copy,importlib.util,ipaddress,json,os,secrets,select,shlex,socket,subprocess,threading,time
+"""Own the LeRobot ROS worker and reconcile it with authenticated LAN discovery."""
+
+import copy
+import importlib.util
+import json
+import os
+import secrets
+import select
+import shlex
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TextIO
 from urllib.parse import urlparse
+from xml.etree import ElementTree
 
-def dds_peer_addresses(peer_rows,own):
-    """DDS静态Peer地址：优先mDNS自愈的peer_url，配对时写入的url仅兜底。
+from .discovery import ADDRESS_TTL
+from .lan import Lan
 
-    2026-11-09用户定稿：配对库peer.url只在配对时写入，DHCP漂移后变死地址
-    (两次现场事故：.20→.29→.23)；discovery会持续把对端当前IP刷进peer_url。
-    每个对端只取一个地址(先peer_url后url，须与本机同/24)，跨网段忽略。
-    """
-    network=ipaddress.ip_network(str(own)+'/24',strict=False)
-    peers=[]
+
+@dataclass(frozen=True)
+class DDSNetwork:
+    lan: Lan
+    generation: int
+    peers: tuple[tuple[str, str], ...]
+
+    def xml(self):
+        root = ElementTree.Element("CycloneDDS")
+        domain = ElementTree.SubElement(root, "Domain")
+        general = ElementTree.SubElement(domain, "General")
+        interfaces = ElementTree.SubElement(general, "Interfaces")
+        ElementTree.SubElement(interfaces, "NetworkInterface", address=self.lan.host)
+        for name, value in (("AllowMulticast", "spdp,asm"), ("MaxMessageSize", "1200B"),
+                            ("FragmentSize", "1024B")):
+            ElementTree.SubElement(general, name).text = value
+        peers = ElementTree.SubElement(ElementTree.SubElement(domain, "Discovery"), "Peers")
+        for address in sorted({address for _, address in self.peers}):
+            ElementTree.SubElement(peers, "Peer", Address=address)
+        return ElementTree.tostring(root, encoding="unicode")
+
+
+def dds_network(lan, generation, peer_rows, verified_after):
+    if lan is None:
+        return None
+    peers = {}
     for peer in peer_rows:
-        address=None
-        for field in ('peer_url','url'):
-            try:candidate=ipaddress.IPv4Address(urlparse(peer[field]).hostname)
-            except (ValueError,KeyError,AttributeError,TypeError):continue
-            if candidate in network:address=candidate;break
-        if address is not None and str(address) not in peers:peers.append(str(address))
-    return peers
+        if not peer.get("verified") or not peer.get("address_verified_at") or peer["address_verified_at"] < verified_after:
+            continue
+        try:
+            endpoint = urlparse(peer.get("peer_url") or "")
+            address = endpoint.hostname
+            if endpoint.scheme == "https" and lan.contains_peer(address):
+                peers[peer["device_id"]] = address
+        except (TypeError, ValueError, KeyError):
+            continue
+    return DDSNetwork(lan, generation, tuple(sorted(peers.items())))
+
+
+@dataclass
+class Worker:
+    network: DDSNetwork
+    generation: int
+    process: subprocess.Popen
+    channel: socket.socket
+    log: TextIO
+    started: float = field(default_factory=time.monotonic)
+    stop: threading.Event = field(default_factory=threading.Event)
+    reader: threading.Thread | None = None
+    ready: bool = False
+    failed: bool = False
 
 
 class RosTransport:
-    def __init__(self,p):
-        self.p=p;self.proc=None;self.ipc=None;self.log=None;self.thread=None;self.stop=threading.Event()
-        self.worker_stats={};self._ready=False;self.error=None;self.condition=threading.Condition();self.probes={};self.pending_probes={};self.sessions={};self.acks={};self.rejected=0
-        self.worker=Path(p.config.get('ros_worker_path',p.root/'tools/ros/teleop_ros_worker.py'))
-        self.wire=None
-        if self.worker.exists() and self.worker.with_name('teleop_wire.py').exists():
-            spec=importlib.util.spec_from_file_location('xr_teleop_wire_runtime',self.worker.with_name('teleop_wire.py'));module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);self.wire=module
+    check_interval = 1.0
+    debounce = 1.0
+    startup_timeout = 10.0
+
+    def __init__(self, p, *, network_source=None):
+        self.p = p
+        self.network_source = network_source
+        self.worker = Path(p.config.get("ros_worker_path", p.root / "tools/ros/teleop_ros_worker.py"))
+        self.wire = None
+        if self.worker.exists() and self.worker.with_name("teleop_wire.py").exists():
+            spec = importlib.util.spec_from_file_location("xr_teleop_wire_runtime", self.worker.with_name("teleop_wire.py"))
+            self.wire = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.wire)
+        self.condition = threading.Condition()
+        self.stop = threading.Event()
+        self.thread = None
+        self.current = None
+        self.generation = 0
+        self.phase = "waiting_network" if p.config.get("ros_teleop_enabled") else "disabled"
+        self.error = None
+        self.worker_stats = {}
+        self.pending_probes = {}
+        self.probes = {}
+        self.sessions = {}
+        self.session_peers = {}
+        self.acks = {}
+        self.rejected = 0
+
+    def _network(self, *, fresh=False):
+        if self.network_source is not None:
+            return self.network_source()
+        discovery = self.p.discovery
+        if discovery is None:
+            return None
+        with self.p.lock:
+            cutoff = discovery.address_valid_after
+            if fresh:
+                cutoff = max(cutoff, time.time() - ADDRESS_TTL)
+            return dds_network(discovery.lan, discovery.generation, self.p.db.all("peer"), cutoff)
+
+    @staticmethod
+    def _matches_peer(worker, network, did):
+        if network is None or (network.lan, network.generation) != (worker.network.lan, worker.network.generation):
+            return False
+        address = dict(network.peers).get(did)
+        return bool(address and dict(worker.network.peers).get(did) == address)
+
     @property
-    def ready(self):return bool(self._ready and self.proc and self.proc.poll() is None)
-    def status(self):return {'ready':self.ready,'enabled':self.p.config.get('ros_teleop_enabled',False),'domain_id':self.p.config.get('ros_teleop_domain',81),'error':self.error,'rejected_frames':self.rejected,'frequency_hz':50,'wire_version':self.wire.WIRE_VERSION if self.wire else None,'worker_stats':dict(self.worker_stats)}
+    def ready(self):
+        with self.condition:
+            worker = self.current
+            return bool(worker and worker.ready and not worker.failed and worker.process.poll() is None)
+
+    def status(self):
+        with self.condition:
+            worker = self.current
+            return {
+                "ready": self.ready, "enabled": self.p.config.get("ros_teleop_enabled", False),
+                "domain_id": self.p.config.get("ros_teleop_domain", 81),
+                "error": self.error, "state": self.phase, "generation": self.generation,
+                "worker_pid": worker.process.pid if worker else None,
+                "interface": worker.network.lan.name if worker else None,
+                "local_ip": worker.network.lan.host if worker else None,
+                "peer_ips": sorted({ip for _, ip in worker.network.peers}) if worker else [],
+                "rejected_frames": self.rejected, "frequency_hz": 50,
+                "wire_version": self.wire.WIRE_VERSION if self.wire else None,
+                "worker_stats": dict(self.worker_stats),
+            }
+
+    def _state(self, phase, error=None):
+        with self.condition:
+            if (self.phase, self.error) != (phase, error):
+                self.phase, self.error = phase, error
+                self.condition.notify_all()
+
     def start(self):
-        if not self.p.config.get('ros_teleop_enabled'):return
+        with self.condition:
+            if not self.p.config.get("ros_teleop_enabled") or self.thread is not None:
+                return
+            self.thread = threading.Thread(target=self._supervise, name="ros-teleop-supervisor", daemon=True)
+            self.thread.start()
+
+    def _active_peers(self):
+        with self.condition:
+            peers = set(self.session_peers.values())
+        engine = getattr(self.p, "follow_execution", None)
+        if engine is not None:
+            with engine.lock:
+                if engine.live_id:
+                    session = engine.get(engine.live_id, "admin")
+                    if session["spec"]["transport"] == "ros2":
+                        peers.add(session["owner"] if session["owner"] != "admin" else None)
+        return peers
+
+    def _replacement(self, worker, desired, now, settled):
+        if worker.failed or worker.process.poll() is not None:
+            return "ROS2 worker 意外退出，正在恢复"
+        if desired is None or (desired.lan, desired.generation) != (worker.network.lan, worker.network.generation):
+            return "本机 DDS 网卡或地址已变化"
+        if not worker.ready and now - worker.started >= self.startup_timeout:
+            return "ROS2 worker 启动超时，请查看 ros-teleop.log"
+        if desired.peers != worker.network.peers:
+            old, new = dict(worker.network.peers), dict(desired.peers)
+            changed = {did for did in old.keys() | new.keys() if old.get(did) != new.get(did)}
+            active = self._active_peers()
+            if None in active or changed.intersection(active) or (settled and not active):
+                return "已验证的 DDS 对端地址已变化"
+        return None
+
+    def _supervise(self):
+        desired = None
+        stable_after = retry_at = 0.0
+        retry_delay = 1.0
         try:
-            if self.wire is None:raise ValueError('ROS worker源码未部署')
-            setup=Path('/opt/ros/jazzy/setup.bash')
-            if not setup.exists():raise ValueError('未安装ROS2 Jazzy')
-            own=ipaddress.IPv4Address(self.p.config['host'])
-            peers=dds_peer_addresses(self.p.db.all('peer'),own)
-            self.dds_peers=peers
-            folder=self.p.var/'ros';folder.mkdir(exist_ok=True)
-            xml='<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="'+str(own)+'"/></Interfaces><AllowMulticast>spdp,asm</AllowMulticast><MaxMessageSize>1200B</MaxMessageSize><FragmentSize>1024B</FragmentSize></General><Discovery><Peers>'+''.join('<Peer Address="'+ip+'"/>' for ip in peers)+'</Peers></Discovery></Domain></CycloneDDS>'
-            config=folder/'cyclonedds.xml';config.write_text(xml)
-            parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM);parent.setblocking(False)
-            parent.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,262144)
-            env={**os.environ,'ROS_DOMAIN_ID':str(self.p.config.get('ros_teleop_domain',81)),'RMW_IMPLEMENTATION':'rmw_cyclonedds_cpp','CYCLONEDDS_URI':config.as_uri(),'PYTHONUNBUFFERED':'1','ROS_AUTOMATIC_DISCOVERY_RANGE':'SUBNET'}
-            env.pop('ROS_LOCALHOST_ONLY',None);env.pop('ROS_STATIC_PEERS',None)
-            command='source '+shlex.quote(str(setup))+' && exec /usr/bin/python3 '+shlex.quote(str(self.worker))+' --fd '+str(child.fileno())+' --role '+shlex.quote(self.p.config['role'])+' --device-id '+shlex.quote(self.p.device_id)
-            self.log=(self.p.var/'logs/ros-teleop.log').open('a')
-            self.proc=subprocess.Popen(['/bin/bash','-c',command],env=env,pass_fds=(child.fileno(),),stdout=self.log,stderr=self.log)
-            child.close();self.ipc=parent
-            self.thread=threading.Thread(target=self._read,daemon=True,name='ros-teleop-ipc');self.thread.start()
-        except Exception as exc:self.error=str(exc)[:300]
-    def send(self,packet):
-        if not self.ipc or not self.proc or self.proc.poll() is not None:raise ValueError(self.error or 'ROS2通信进程未就绪')
-        # 2026-10-30 用户定稿:发送拥塞(无线DDS写阻塞)绝不杀跟随——短暂重试,
-        # 目标帧(kind=target,5fps周期流)到限仍满则丢弃本帧等下一拍;整机端
-        # 断流容忍+自动重开流会自愈。控制类消息(probe/stop等)到限仍如实报错。
-        data=json.dumps(packet,separators=(',',':'),allow_nan=False).encode()
-        deadline=time.monotonic()+.25
-        while True:
-            try:
-                self.ipc.send(data);return
-            except BlockingIOError:
-                if time.monotonic()>=deadline:
-                    if packet.get('kind')=='target':
-                        self.dropped=(getattr(self,'dropped',0))+1;return
-                    raise ValueError('ROS2发送队列拥塞，请稍候重试')
-                time.sleep(.004)
-    def ensure_peer(self,did,timeout=5):
-        nonce=secrets.token_hex(16);deadline=time.monotonic()+timeout
-        with self.condition:self.pending_probes[nonce]=did
-        try:
-            while time.monotonic()<deadline and not self.stop.is_set():
-                if self.proc and self.proc.poll() is not None:raise ValueError('ROS2进程已退出，请查看ros-teleop.log')
-                if self.ready:
-                    self.send({'kind':'probe','dst':did,'nonce':nonce})
-                    with self.condition:
-                        self.condition.wait(.1)
-                        if self.probes.pop(nonce,None)==did:return True
-                else:self.stop.wait(.1)
-            tried=getattr(self,'dds_peers',None) or []
-            raise ValueError('ROS2跨机探测未通过(DDS对端: '+(', '.join(tried) or '无')+
-                ')；若对端IP变化，重启双方服务将按mDNS刷新地址自愈')
-        finally:
-            with self.condition:self.pending_probes.pop(nonce,None);self.probes.pop(nonce,None)
-    def register(self,sid,key):
-        with self.condition:self.sessions[sid]=key;self.acks.pop(sid,None)
-    def unregister(self,sid):
-        with self.condition:self.sessions.pop(sid,None);self.acks.pop(sid,None)
-    def publish(self,did,sid,payload):
-        with self.condition:key=self.sessions.get(sid)
-        if not key:raise ValueError('ROS2会话尚未绑定')
-        self.send({'kind':'target','dst':did,'wire':self.wire.sign({'session_id':sid,'destination':did,'payload':payload},key)})
-    def latest_ack(self,sid):
-        with self.condition:return copy.deepcopy(self.acks.get(sid))
-    def _read(self):
-        while not self.stop.is_set():
-            if self.proc.poll() is not None:
-                self._ready=False;self.error='ROS2通信进程退出，请查看ros-teleop.log';break
-            if not select.select([self.ipc],[],[],.1)[0]:continue
-            frames=[]
-            for _ in range(128):
-                try:packet=json.loads(self.ipc.recv(65000))
-                except BlockingIOError:break
-                except (OSError,ValueError):break
-                kind=packet.get('kind')
-                if kind=='ready':self._ready=True;self.error=None
-                elif kind=='stats':self.worker_stats=packet.get('value',{})
-                elif kind=='probe_reply':
-                    v=packet.get('value',{})
-                    if isinstance(v,dict) and v.get('device_id')==packet.get('dst') and v.get('wire_version')==self.wire.WIRE_VERSION and packet.get('data_ready') is True:
-                        with self.condition:
-                            if self.pending_probes.get(v.get('nonce'))==packet['dst']:
-                                self.probes[v['nonce']]=packet['dst'];self.condition.notify_all()
-                elif kind=='ack':self._ack(packet.get('wire'))
-                elif kind=='frame':frames.append(packet)
-            # Authenticate before choosing the newest frame, so garbage cannot replace it.
-            latest=None
-            for frame in frames:
+            while not self.stop.is_set() and not self.p.closing.is_set():
+                now = time.monotonic()
                 try:
-                    checked=self._authenticate(frame)
-                    if checked and (latest is None or checked[1]['seq']>latest[1]['seq']):latest=checked
-                except (ValueError,KeyError,TypeError,AttributeError):self.rejected+=1
-            if latest:self._receive(*latest)
+                    latest = self._network()
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    reason = "已验证的网络状态暂不可用"
+                    self._retire(reason)
+                    self._state("error", reason + "：" + str(exc)[:240])
+                    self.stop.wait(retry_delay)
+                    retry_delay = min(30.0, 2 * retry_delay)
+                    continue
+                if latest != desired:
+                    desired = latest
+                    stable_after = now + self.debounce
+                    retry_at, retry_delay = 0.0, 1.0
+                worker = self.current
+                if worker:
+                    reason = self._replacement(worker, desired, now, now >= stable_after)
+                    if reason:
+                        failure = worker.failed or worker.process.poll() is not None or (
+                            not worker.ready and now - worker.started >= self.startup_timeout
+                        )
+                        self._retire(reason)
+                        self._state("error" if failure else "rebuilding", reason)
+                        if failure:
+                            retry_at = now + retry_delay
+                            retry_delay = min(30.0, 2 * retry_delay)
+                    elif worker.ready:
+                        retry_delay = 1.0
+                if self.current is None:
+                    if desired is None:
+                        self._state("waiting_network", "等待可用的局域网地址")
+                    elif now >= max(stable_after, retry_at) and not self.stop.is_set() and not self.p.closing.is_set():
+                        try:
+                            self._launch(desired)
+                        except (OSError, ValueError) as exc:
+                            self._state("error", str(exc)[:300])
+                            retry_at = now + retry_delay
+                            retry_delay = min(30.0, 2 * retry_delay)
+                self.stop.wait(self.check_interval)
+        finally:
+            self._retire()
+
+    def _launch(self, network):
+        if self.wire is None:
+            raise ValueError("ROS worker 源码未部署")
+        setup = Path("/opt/ros/jazzy/setup.bash")
+        if not setup.exists():
+            raise ValueError("未安装 ROS2 Jazzy")
+        folder = self.p.var / "ros"
+        folder.mkdir(exist_ok=True)
+        config = folder / "cyclonedds.xml"
+        xml = network.xml()
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, encoding="utf-8", delete=False) as output:
+            temp = Path(output.name)
+            try:
+                output.write(xml)
+                output.flush()
+                temp.replace(config)
+            finally:
+                temp.unlink(missing_ok=True)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        log = None
+        try:
+            parent.setblocking(False)
+            parent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            env = {**os.environ, "ROS_DOMAIN_ID": str(self.p.config.get("ros_teleop_domain", 81)),
+                   "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp", "CYCLONEDDS_URI": xml,
+                   "PYTHONUNBUFFERED": "1", "ROS_AUTOMATIC_DISCOVERY_RANGE": "SUBNET"}
+            env.pop("ROS_LOCALHOST_ONLY", None)
+            env.pop("ROS_STATIC_PEERS", None)
+            command = "source " + shlex.quote(str(setup)) + " && exec " + shlex.join([
+                "/usr/bin/python3", str(self.worker), "--fd", str(child.fileno()),
+                "--role", self.p.config["role"], "--device-id", self.p.device_id,
+            ])
+            log = (self.p.var / "logs/ros-teleop.log").open("a")
+            process = subprocess.Popen(["/bin/bash", "-c", command], env=env, pass_fds=(child.fileno(),),
+                                       stdout=log, stderr=log)
+        except BaseException:
+            parent.close()
+            if log:
+                log.close()
+            raise
+        finally:
+            child.close()
+        with self.condition:
+            self.generation += 1
+            worker = Worker(network, self.generation, process, parent, log)
+            self.current = worker
+            self._state("rebuilding")
+            worker.reader = threading.Thread(target=self._read, args=(worker,), name="ros-teleop-ipc", daemon=True)
+        try:
+            worker.reader.start()
+        except RuntimeError as exc:
+            worker.reader = None
+            self._retire()
+            raise ValueError("启动 ROS2 IPC 读取线程失败") from exc
+
+    def _retire(self, reason=None):
+        engine = getattr(self.p, "follow_execution", None)
+        # The IPC reader uses engine.lock before dispatching a frame. Taking
+        # the same lock first makes detaching the worker and stopping atomic
+        # with respect to the last target delivered to the engine.
+        with engine.lock if engine is not None else nullcontext():
+            with self.condition:
+                worker = self.current
+                if worker is None:
+                    return
+                self.current = None
+                worker.stop.set()
+                self.sessions.clear()
+                self.session_peers.clear()
+                self.acks.clear()
+                self.probes.clear()
+                self.pending_probes.clear()
+                self.worker_stats = {}
+                self.condition.notify_all()
+            if reason and engine is not None and engine.live_id:
+                try:
+                    session = engine.get(engine.live_id, "admin")
+                    if session["spec"]["transport"] == "ros2":
+                        engine.stop(session["id"], "admin", "capture_fault:" + reason)
+                except Exception as exc:
+                    self._state("error", "结束旧 ROS2 会话失败：" + str(exc)[:240])
+        try:
+            if worker.process.poll() is None:
+                worker.process.terminate()
+                try:
+                    worker.process.wait(3)
+                except subprocess.TimeoutExpired:
+                    worker.process.kill()
+                    worker.process.wait()
+        finally:
+            if worker.reader:
+                worker.reader.join(2)
+            worker.channel.close()
+            worker.log.close()
+
+    def close(self):
+        self.stop.set()
+        with self.condition:
+            self.condition.notify_all()
+        if self.thread:
+            self.thread.join(8)
+
+    def send(self, packet):
+        self._send(self.current, packet)
+
+    def _send(self, worker, packet):
+        data = json.dumps(packet, separators=(",", ":"), allow_nan=False).encode()
+        deadline = time.monotonic() + .25
+        while True:
+            with self.condition:
+                if worker is None or worker is not self.current or not self.ready:
+                    raise ValueError(self.error or "ROS2 worker 尚未就绪")
+                try:
+                    worker.channel.send(data)
+                    return
+                except BlockingIOError:
+                    pass
+                except OSError as exc:
+                    raise ValueError("ROS2 IPC 已断开") from exc
+            if time.monotonic() >= deadline:
+                if packet.get("kind") == "target":
+                    self.dropped = getattr(self, "dropped", 0) + 1
+                    return
+                raise ValueError("ROS2 发送队列拥塞，请稍候重试")
+            time.sleep(.004)
+
+    def ensure_peer(self, did, timeout=5):
+        nonce = secrets.token_hex(16)
+        deadline = time.monotonic() + timeout
+        worker = None
+        try:
+            while time.monotonic() < deadline and not self.stop.is_set():
+                network = self._verification_network()
+                with self.condition:
+                    current = self.current
+                    if worker and worker is not current:
+                        raise ValueError("DDS worker 已重建，请重新探测")
+                    if not self.ready or not self._matches_peer(current, network, did):
+                        self.condition.wait(.1)
+                        continue
+                    worker = current
+                    self.pending_probes[nonce] = (did, worker.generation)
+                self._send(worker, {"kind": "probe", "dst": did, "nonce": nonce})
+                with self.condition:
+                    self.condition.wait(.1)
+                    matched = worker is self.current and self.probes.pop(nonce, None) == did
+                if matched:
+                    network = self._verification_network()
+                    with self.condition:
+                        if worker is self.current and self.ready and self._matches_peer(worker, network, did):
+                            return worker.generation
+            raise ValueError(self.error or "ROS2 跨机探测未通过，请检查双方当前 DDS 网卡和对端地址")
+        finally:
+            with self.condition:
+                self.pending_probes.pop(nonce, None)
+                self.probes.pop(nonce, None)
+
+    def _verification_network(self):
+        try:
+            return self._network(fresh=True)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise ValueError("无法核对最新的 DDS 对端地址") from exc
+
+    def session_generation(self, owner):
+        network = self._verification_network() if owner != "admin" else None
+        with self.condition:
+            if not self.ready:
+                raise ValueError("整机ROS2通信尚未就绪")
+            if owner != "admin" and not self._matches_peer(self.current, network, owner):
+                raise ValueError("整机尚未在当前网卡验证此 ROS2 对端地址")
+            return self.current.generation
+
+    def register(self, sid, key, did=None, generation=None):
+        with self.condition:
+            if generation is not None and (not self.ready or self.current.generation != generation):
+                raise ValueError("DDS worker 已重建，本次跟随会话已失效")
+            self.sessions[sid] = key
+            self.session_peers[sid] = did
+            self.acks.pop(sid, None)
+
+    def unregister(self, sid):
+        with self.condition:
+            self.sessions.pop(sid, None)
+            self.session_peers.pop(sid, None)
+            self.acks.pop(sid, None)
+
+    def publish(self, did, sid, payload):
+        with self.condition:
+            key = self.sessions.get(sid)
+            worker = self.current
+        if not key:
+            raise ValueError("ROS2 会话未绑定或已因网络变化结束")
+        self._send(worker, {"kind": "target", "dst": did, "wire": self.wire.sign({
+            "session_id": sid, "destination": did, "payload": payload,
+        }, key)})
+
+    def latest_ack(self, sid):
+        with self.condition:
+            return copy.deepcopy(self.acks.get(sid))
+
+    def _read(self, worker):
+        try:
+            while not worker.stop.is_set() and worker.process.poll() is None:
+                if not select.select([worker.channel], [], [], .1)[0]:
+                    continue
+                latest = None
+                for _ in range(128):
+                    try:
+                        packet = json.loads(worker.channel.recv(65000))
+                    except (BlockingIOError, ValueError):
+                        break
+                    if not isinstance(packet, dict):
+                        continue
+                    if packet.get("kind") == "frame":
+                        try:
+                            checked = self._authenticate(packet, worker.generation)
+                            if checked and (latest is None or checked[1]["seq"] > latest[1]["seq"]):
+                                latest = checked
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            self.rejected += 1
+                    else:
+                        self._worker_message(worker, packet)
+                if latest:
+                    engine = self.p.follow_execution
+                    with engine.lock:
+                        if worker is self.current and not worker.stop.is_set():
+                            self._receive(*latest)
+        except OSError:
+            pass
+        finally:
+            with self.condition:
+                if worker is self.current:
+                    worker.failed = True
+                    self.condition.notify_all()
+
+    def _worker_message(self, worker, packet):
+        with self.condition:
+            if worker is not self.current:
+                return
+            kind = packet.get("kind")
+            if kind == "ready" and packet.get("device_id") == self.p.device_id:
+                worker.ready = True
+                self._state("ready")
+            elif kind == "stats":
+                self.worker_stats = packet.get("value", {})
+            elif kind == "probe_reply":
+                reply = packet.get("value")
+                if isinstance(reply, dict) and packet.get("data_ready") is True:
+                    nonce, did = reply.get("nonce"), packet.get("dst")
+                    if (reply.get("device_id") == did and reply.get("wire_version") == self.wire.WIRE_VERSION
+                            and self.pending_probes.get(nonce) == (did, worker.generation)):
+                        self.probes[nonce] = did
+                        self.condition.notify_all()
+            elif kind == "ack":
+                self._ack(packet.get("wire"))
+
     def _ack(self,wire):
         try:
             sid=wire['body']['session_id']
@@ -134,12 +497,13 @@ class RosTransport:
             if not key:return
             body=self.wire.verify(wire,key)
             with self.condition:
+                if self.sessions.get(sid)!=key:return
                 old=self.acks.get(sid)
                 if type(body.get('seq')) is not int:return
                 if old and body['seq']<=old['seq']:return
                 self.acks[sid]={**body,'received_at':time.monotonic()};self.condition.notify_all()
         except (ValueError,KeyError,TypeError,AttributeError):self.rejected+=1
-    def _authenticate(self,packet):
+    def _authenticate(self,packet,generation=None):
         engine=getattr(self.p,'follow_execution',None)
         if engine is None:return None
         wire=packet['wire'];sid=wire['body'].get('session_id')
@@ -147,6 +511,7 @@ class RosTransport:
             if sid!=engine.live_id:return None
             s=engine.get(sid,'admin')
             if s['state']!='ACTIVE' or s['spec'].get('transport')!='ros2':return None
+            if generation is not None and s.get('ros_worker_generation')!=generation:return None
             body=self.wire.verify(wire,s['ros_key'])
             if body.get('destination')!=self.p.device_id:raise ValueError('ROS目标设备不匹配')
             at=packet.get('received_at')
@@ -182,12 +547,3 @@ class RosTransport:
             except Exception:pass
         try:self.send({'kind':'ack_publish','wire':self.wire.sign({'session_id':sid,**ack},s['ros_key'])})
         except ValueError:pass
-    def close(self):
-        self.stop.set();self._ready=False
-        if self.proc:
-            self.proc.terminate()
-            try:self.proc.wait(3)
-            except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait()
-        if self.thread:self.thread.join(1)
-        if self.ipc:self.ipc.close()
-        if self.log:self.log.close()

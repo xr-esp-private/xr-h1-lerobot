@@ -12,18 +12,18 @@
 
 ## 新板或另一台训练 PC 首次安装
 
-前提：Linux、Python 3.12（含 venv/pip）、Git、FFmpeg；源码构建网页还需 Node/npm。训练端为 x86_64，CUDA可用时使用GPU，否则CPU，采集端为 ARM64；新 H1 的原控制工程、Driver1、标定及 8088 控制台须单独部署。此平台不安装原厂栈或标定。
+前提：Linux、Python 3.12（含 venv/pip）、Git、FFmpeg、iproute2；源码构建网页还需 Node/npm。训练端为 x86_64，CUDA可用时使用GPU，否则CPU，采集端为 ARM64；新 H1 的原控制工程、Driver1、标定及 8088 控制台须单独部署。此平台不安装原厂栈或标定。
 
-克隆本平台仓库后，在仓库目录执行以下命令。地址替换为设备自己的实际 LAN IPv4：
+克隆本平台仓库后，在仓库目录执行以下命令：
 
 ```bash
 # 新 H1 板子
-python3.12 tools/setup.py --role collector --host 192.168.5.47
+python3.12 tools/setup.py --role collector
 python3.12 tools/service.py install
 .venv-agent/bin/xr-lerobot diagnose --root "$PWD"
 
 # 训练 PC（Linux 或 WSL，自动选择 CPU/CUDA）
-python3.12 tools/setup.py --role trainer --host 192.168.5.41 --device auto
+python3.12 tools/setup.py --role trainer --device auto
 python3.12 tools/service.py install
 .venv-agent/bin/xr-lerobot diagnose --root "$PWD"
 .venv-agent/bin/python tools/prepare_vla.py
@@ -31,7 +31,7 @@ python3.12 tools/service.py install
 
 服务安装脚本以当前用户运行，collector 安装系统单元时调用 sudo；不要整体使用 `sudo python tools/service.py`。trainer 使用 systemd 用户单元，WSL 必须启用 systemd。安装路径由脚本所在位置推导，不要求与当前机器的 home 用户名相同。`--dry-run` 可先查看安装命令；已有角色不同时停止，不复用另一角色身份。
 
-网页为 `http://<设备IP>:8092`，本机可用 `http://localhost:8092`，无需 HTTPS 或密码登录。发现限定所配置网卡的 /24 子网；设备通道 TCP 8094 和 mDNS UDP 5353 必须可达，首次配对使用网页短时码。PC localhost 访问不等于其他设备入站可达；现有 WSL 防火墙条件见 README。
+网页为 `http://<设备IP>:8092`，本机可用 `http://localhost:8092`，无需 HTTPS 或密码登录。发现使用当前局域网接口及其实际掩码。多网卡可在安装时用 `--interface` 指定发现接口。TCP 8094 可达时，后端支持无 mDNS 的主动发现，首次配对使用网页短时码。PC localhost 访问不等于其他设备入站可达；现有 WSL 防火墙条件见 README。
 
 权重下载默认传输镜像 hf-mirror.com；可设置 `XR_HF_DOWNLOAD_ENDPOINT=https://huggingface.co`。最终来源固定为官方仓库提交，权重和 VLM 文件均进行哈希校验。下载和训练只在 PC 进行；H1 不需要复制 PC 的 CUDA 环境。
 

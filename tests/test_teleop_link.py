@@ -140,3 +140,22 @@ def test_missing_input_returns_local_reason_without_network_or_motion(monkeypatc
         assert r.status_code==200 and r.json()['calibration_ready'] is True
         assert r.json()['blockers']==state['readiness_errors'] and r.json()['motion_sent'] is False
         assert not {'incoming_token','outgoing_token','cert'}&r.json()['device'].keys()
+
+
+def test_readonly_ros_probe_with_no_teach_arm_data(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    p = platform(tmp_path, 'trainer')
+    p.db.put('peer', 'robot', {'role': 'collector', 'device_id': 'robot'})
+    with TestClient(create_app(p, False), base_url='http://test:8092') as client:
+        calls = []
+        monkeypatch.setattr(p.leader, 'state', lambda: {
+            'raw_ready': False, 'seq': 3, 'source_layout': 'vendor-handheld-v1',
+        })
+        monkeypatch.setattr(p, 'ros_transport', SimpleNamespace(
+            ready=True, error=None, ensure_peer=lambda did, timeout: calls.append((did, timeout)),
+            close=lambda: None))
+        monkeypatch.setattr(p, 'peer_client', lambda *a, **k: pytest.fail('no robot HTTP motion calls'))
+        result = client.get('/api/v1/leader/robot-link?target_device_id=robot').json()
+    assert calls == [('robot', 3)]
+    assert result['ros_ready'] and result['ros_error'] is None and result['motion_sent'] is False

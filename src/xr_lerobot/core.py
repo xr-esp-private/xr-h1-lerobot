@@ -27,10 +27,8 @@ from cryptography.x509.oid import NameOID
 
 VERSION = "0.1.0"
 from .artifacts import SCHEMA,digest,safe_id,safe_file,validate_manifest
+from .lan import VIRTUAL_INTERFACE_MARKERS, current_lan
 CHUNK = 4 * 1024 * 1024
-
-VIRTUAL_INTERFACE_MARKERS = ("lo", "docker", "veth", "br-", "zt", "tun", "tap", "virbr", "wg")
-
 
 def interface_ipv4():
     """Map of network interface name to its IPv4 address (Linux only; empty when unavailable)."""
@@ -127,6 +125,10 @@ class Store:
             rows = db.execute("SELECT value FROM objects WHERE kind=? ORDER BY rowid DESC", (kind,)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def expire_discovered(self, cutoff):
+        with self.connect() as db:
+            db.execute("DELETE FROM objects WHERE kind='discovered' AND COALESCE(json_extract(value, '$.discovered_at'), 0) < ?", (cutoff,))
+
     def event(self, value):
         with self.connect() as db:
             db.execute("INSERT INTO events(value) VALUES (?)", (json.dumps({"at": utc(), **value}, ensure_ascii=False),))
@@ -158,16 +160,19 @@ class Platform:
         self.config = config or json.loads((self.root / "config/local.json").read_text())
         if self.config["role"] not in ("collector", "trainer"):
             raise ValueError("未知角色")
-        ipaddress.IPv4Address(self.config["host"])
+        self.configured_host = self.config.get("host")
+        initial_host = str(ipaddress.IPv4Address(self.configured_host or "127.0.0.1"))
+        self.config = {**self.config, "host": initial_host}
         self.host_autodetected = None
         live_hosts = set(interface_ipv4().values())
-        if self.config["host"] not in live_hosts:
-            detected = detect_lan_host(self.config["host"])
+        if self.configured_host and not self.config.get("discovery_interface"):
+            detected = detect_lan_host(initial_host) if initial_host not in live_hosts else None
             if detected:
-                self.host_autodetected = {"configured_host": self.config["host"], "actual_host": detected}
-                self.config = {**self.config, "host": detected}
-                live_hosts.add(detected)
-        self.host_is_real = self.config["host"] in live_hosts
+                self.host_autodetected = {"configured_host": initial_host, "actual_host": detected}
+                self.config["host"] = detected
+            self.host_is_real = self.config["host"] in live_hosts
+        else:
+            self.set_lan(current_lan(self.config.get("discovery_interface"), self.configured_host))
         self.var = self.root / "var"
         for name in ("identity", "db", "datasets", "uploads", "models", "jobs", "logs"):
             (self.var / name).mkdir(parents=True, exist_ok=True)
@@ -215,12 +220,25 @@ class Platform:
                 device.update(url=f"http://{address}:8092", peer_url=f"https://{address}:8094")
                 self.db.put(kind, device["device_id"], device)
 
+    def set_lan(self, lan):
+        """Update the runtime host without changing the saved preference or device certificate."""
+        host = lan.host if lan else "127.0.0.1"
+        self.config = {**self.config, "host": host}
+        self.host_is_real = lan is not None
+        self.host_autodetected = (
+            {"configured_host": self.configured_host, "actual_host": host}
+            if host != self.configured_host else None
+        )
+
     def identity(self):
+        with self.lock:
+            host = self.config["host"]
+            host_source = "autodetected" if self.host_autodetected else "config"
         return {"device_id": self.device_id, "name": self.config["name"], "role": self.config["role"], "protocol": 1,
                 "capabilities": ["trainer", "leader"] if self.config["role"] == "trainer" else ["collector"],
-                "version": VERSION, "url": f"http://{self.config['host']}:{self.config['port']}",
-                "peer_url": f"https://{self.config['host']}:{self.config.get('peer_port',8094)}", "fingerprint": self.fingerprint,
-                "host_source": "autodetected" if self.host_autodetected else "config"}
+                "version": VERSION, "url": f"http://{host}:{self.config['port']}",
+                "peer_url": f"https://{host}:{self.config.get('peer_port',8094)}", "fingerprint": self.fingerprint,
+                "host_source": host_source}
 
     def free_check(self, extra=0):
         if shutil.disk_usage(self.var).free < self.config.get("min_free_bytes", 2 * 1024**3) + extra:
@@ -274,6 +292,8 @@ class Platform:
         return peer
 
     def recover(self):
+        from .model_management import recover_model_deletions
+        recover_model_deletions(self)
         for job in self.db.all("job"):
             if job.get("deleted_at") and job.get("cleanup_pending"):
                 from .job_management import cleanup

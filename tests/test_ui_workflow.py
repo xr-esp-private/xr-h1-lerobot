@@ -241,3 +241,30 @@ def test_delete_model_releases_dataset_and_preserves_other_files(tmp_path):
     assert not (models / 'model-a').exists()
     assert [m['episode_id'] for m in c.get('/api/v1/models').json()] == ['model-b']
     assert p.db.get('job', job['id'])['state'] == 'SUCCEEDED'
+
+
+def test_model_cleanup_resumes_on_restart_without_removing_active_copy(tmp_path, monkeypatch):
+    import json
+    import pytest
+    from xr_lerobot import model_management
+
+    p, _ = client(tmp_path)
+    model = p.var / "models/model-a"
+    model.mkdir()
+    (model / "manifest.json").write_text(json.dumps({"kind": "model", "episode_id": "model-a"}))
+    (model / "weights").write_bytes(b"pending removal")
+
+    with monkeypatch.context() as patch:
+        def fail_cleanup(_):
+            raise OSError("interrupted")
+        patch.setattr(model_management.shutil, "rmtree", fail_cleanup)
+        with pytest.raises(OSError):
+            model_management.delete_model(p, "model-a", {"model_id": "model-a", "confirm": True}, "admin")
+
+    pending = p.var / "model-deleting/model-a"
+    assert (pending / "weights").is_file() and not model.exists()
+    model.mkdir()
+    (model / "weights").write_bytes(b"new active copy")
+    p.recover()
+    assert not pending.exists()
+    assert (model / "weights").read_bytes() == b"new active copy"

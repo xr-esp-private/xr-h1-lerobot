@@ -1,8 +1,10 @@
 """Paired cross-host ROS2 test with FakeDriver only. Never opens a hardware session."""
 import argparse,copy,json,math,time,uuid,statistics
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from xr_lerobot.core import Platform
-from xr_lerobot.ros_transport import RosTransport
+from xr_lerobot.ros_transport import RosTransport, dds_network
+from xr_lerobot.lan import current_lan
 from xr_lerobot.follow_sender import RosPeerTarget
 from xr_lerobot.action_adapter import JOINT_NAMES
 
@@ -13,7 +15,13 @@ def main():
     p=Platform(args.root)
     if p.config['role']!='trainer':raise ValueError('run on trainer')
     worker_p=copy.copy(p);worker_p.device_id='diagnostic-'+uuid.uuid4().hex
-    p.ros_transport=ros=RosTransport(worker_p);ros.start();target=RosPeerTarget(p,args.target,'rehearsal');s=None
+    scratch = TemporaryDirectory(prefix="xr-ros-diagnostic-")
+    worker_p.var = Path(scratch.name)
+    (worker_p.var / "logs").mkdir()
+    def network():
+        lan = current_lan(p.config.get('discovery_interface'), p.configured_host)
+        return dds_network(lan, 0, p.db.all('peer'), 0)
+    p.ros_transport=ros=RosTransport(worker_p,network_source=network);ros.start();target=RosPeerTarget(p,args.target,'rehearsal');s=None
     try:
         s=target.begin({'mode':'rehearsal','source':'leader','task':'ROS2 software diagnostic only','record':False,'transport':'ros2','velocity_mode':'adaptive','start_mode':'absolute','speed_mode':'source','continuous':True,
             'leader_profile_version':'ros-test','mapping_version':'ros-test','velocity':math.radians(10),'ttl_ms':500},uuid.uuid4().hex)
@@ -57,5 +65,5 @@ def main():
         if s:
             try:target.stop(s['id'])
             except Exception:pass
-        target.close();ros.close()
+        target.close();ros.close();scratch.cleanup()
 if __name__=='__main__':main()

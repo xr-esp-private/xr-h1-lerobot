@@ -269,3 +269,39 @@ def test_zero_file_manifest_can_be_removed(setup):
     atomic_json(p.var/'datasets/data-1/manifest.json',{**m,'files':[],'samples':0})
     assert summary(p,'data-1')['bytes'] == 0
     assert c.post('/api/v1/datasets/data-1/trash',json=body(p)).status_code == 200
+
+
+def test_trash_purge_resumes_interrupted_move_from_active_directory(setup, monkeypatch):
+    from xr_lerobot.dataset_management import delete_permanently
+
+    p, c, _ = setup
+    request = {**body(p), "episode_id": "data-1"}
+    active = p.var / "datasets/data-1"
+    original = Path.rename
+
+    def interrupt(path, target):
+        if path == active:
+            raise OSError("interrupted before moving the dataset")
+        return original(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt)
+        with pytest.raises(OSError):
+            delete_permanently(p, "data-1", request, "admin")
+
+    assert active.is_dir()
+    assert trash_list(p)[0]["state"] == "PURGING"
+    assert c.post("/api/v1/datasets/data-1/restore", json=request).status_code == 409
+    response = c.post("/api/v1/datasets/data-1/purge", json=request)
+    assert response.json()["state"] == "PURGED"
+    assert not active.exists() and not trash_list(p)
+    assert c.get("/api/v1/datasets").json() == []
+
+
+def test_old_purge_record_does_not_claim_success_for_active_dataset(setup):
+    p, c, _ = setup
+    request = {**body(p), "episode_id": "data-1"}
+    p.db.put("dataset_lifecycle", "data-1", {"state": "PURGED", "manifest_hash": request["manifest_hash"]})
+    assert c.post("/api/v1/datasets/data-1/purge", json=request).status_code == 404
+    assert c.post("/api/v1/datasets/data-1/delete-permanently", json=request).json()["state"] == "PURGED"
+    assert not (p.var / "datasets/data-1").exists()

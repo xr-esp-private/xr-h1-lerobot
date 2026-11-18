@@ -24,6 +24,8 @@ def delete_model(p, mid, body, actor):
             if mid == current.get("previous_model_id"):
                 raise ValueError("此模型仍用于整机回滚，暂不能删除")
             for job in p.db.all("job"):
+                if job.get("deleted_at"):
+                    continue
                 spec = job.get("spec") or {}
                 referenced = (
                     (job["kind"] == "training" and mid in (job["id"], spec.get("resume_model_id")))
@@ -49,6 +51,26 @@ def delete_model(p, mid, body, actor):
             folder.rename(pending)
         elif not pending.exists():
             return {"model_id": mid, "deleted": True}
-        shutil.rmtree(pending)
-        p.db.event({"type": "model_deleted", "model_id": mid, "actor": actor})
+        _finish_delete(p, pending, actor)
         return {"model_id": mid, "deleted": True}
+
+
+def _finish_delete(p, pending, actor):
+    safe_id(pending.name)
+    if pending.parent.is_symlink() or pending.is_symlink() or not pending.is_dir():
+        raise ValueError("待清理模型目录无效")
+    shutil.rmtree(pending)
+    p.db.event({"type": "model_deleted", "model_id": pending.name, "actor": actor})
+
+
+def recover_model_deletions(p):
+    """Only resume model bundles already moved out of the active directory."""
+    deleting = p.var / "model-deleting"
+    if deleting.is_symlink() or not deleting.is_dir():
+        return
+    with p.lock:
+        for pending in deleting.iterdir():
+            try:
+                _finish_delete(p, pending, "recovery")
+            except (OSError, ValueError) as exc:
+                p.db.event({"type": "model_cleanup_failed", "model_id": pending.name, "error": str(exc)})

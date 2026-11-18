@@ -113,13 +113,21 @@ class RosPeerTarget(PeerTarget):
     """HTTP only starts/stops the lease; targets and confirmations use ROS2."""
     ack_timeout=.8  # 仅作为"确认超时"提示阈值；断流不再结束会话
     def __init__(self,p,did,mode='hardware'):
-        super().__init__(p,did,mode);self.ros=p.ros_transport;self.did=did;self.first_sent=None;self.last_seq=0;self.sent_times={}
+        super().__init__(p,did,mode);self.platform=p;self.ros=p.ros_transport;self.did=did;self.first_sent=None;self.last_seq=0;self.sent_times={}
     def begin(self,body,key):
-        self.ros.ensure_peer(self.did)
-        s=super().begin(body,key)
-        if not s.get('ros_key'):
-            super().stop(s['id']);raise ValueError('整机没有返回ROS2会话授权')
-        self.ros.register(s['id'],s['ros_key']);return s
+        generation = self.ros.ensure_peer(self.did)
+        client = self.platform.peer_client(self.platform.paired(self.did), timeout=5)
+        self.client.close()
+        self.client = client
+        s = super().begin(body, key)
+        try:
+            if not s.get('ros_key'):
+                raise ValueError('整机没有返回ROS2会话授权')
+            self.ros.register(s['id'], s['ros_key'], self.did, generation)
+        except ValueError:
+            super().stop(s['id'])
+            raise
+        return s
     def update(self,sid,body):
         now=time.monotonic();ack=self.ros.latest_ack(sid)
         if ack and not ack.get('accepted'):
@@ -327,6 +335,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
     spec=job['spec'];jid=job['id'];stop=p.stops[jid];target=None;sid=None;policy=None;pool=None;pending=None;replanner=None
     p.update_job(jid,state='RUNNING');log(p,jid,'准备执行会话 · '+spec['mode']+' · '+spec['source'])
     frame_size=None;policy_dim=14;gripper_saturation_reported=[False];work_trajectory=None
+    trajectory_test=spec.get('handheld_capture') and spec.get('purpose')=='debug'
     try:
         target=target_factory() if target_factory else ((RosPeerTarget if spec.get('transport')=='ros2' else PeerTarget)(p,spec['target_device_id'],spec['mode']) if spec.get('target_device_id') else LocalTarget(p))
         if isinstance(target,RosPeerTarget):target.ack_timeout=spec.get('ttl_ms',500)/1000+.3
@@ -600,8 +609,9 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         if spec['source']=='leader':
             mapped=preview(state,leader.mapping,hold_positions)
             # 爪子映射随关节映射同版本;两侧都未标定时整帧不带爪子字段。
-            gripper_mapping=preview_gripper(state,leader.mapping)
-            if all(v is None for v in gripper_mapping):gripper_mapping=None
+            if not trajectory_test:
+                gripper_mapping=preview_gripper(state,leader.mapping)
+                if all(v is None for v in gripper_mapping):gripper_mapping=None
             if spec.get('start_mode','absolute')=='relative':
                 offsets=[a-b for a,b in zip(current,mapped['position_rad'])]
                 p.update_job(jid,start_mode='relative',leader_offsets_rad=offsets)
@@ -870,6 +880,12 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     if isinstance(payload.get('gripper_position'),list):
                         for index,side in enumerate(('left','right')):
                             if sides_held.get(side):payload['gripper_position'][index]=(capture_channel.get('gripper_hold') or [-1.,-1.])[index]
+                if trajectory_test:
+                    # Only the six recorded axes participate in trajectory testing.
+                    payload['position_rad'][6]=s['last_target_rad'][6]
+                    payload['position_rad'][13]=s['last_target_rad'][13]
+                    payload['velocity_rad_s']=[0.]*14
+                    payload.pop('gripper_position',None)
                 scope_spec={**body,'scope_ready':capture_channel.get('scope_ready',False)} if spec.get('handheld_capture') and capture_channel else body
                 payload['position_rad'],scoped_grippers,scoped_velocities=apply_scope(scope_spec,payload['position_rad'],payload.get('gripper_position'),payload.get('velocity_rad_s'))
                 if scoped_grippers is not None:payload['gripper_position']=scoped_grippers
