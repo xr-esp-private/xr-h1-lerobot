@@ -1,5 +1,7 @@
 # Active Context
 
+- done(2026-11-20/ros2-0.1.1-rc.2): xr-h1-ros2 whole-body 已是 origin 上的 af1440e；未推送的是本地改动。已提交 2e022fb（头部俯仰方向和签名打包）并推送，标签 0.1.1-rc.2。在 H1 上独立 colcon，签名包 var/releases/ros2-0.1.1-rc.2，构建 9553e5fa，未安装、未停服务。status=done.
+
 - done(2026-11-20/release-0.1.1-rc.3): 提交 3ae073d 已推到 origin/codex/lerobot-offline-installer，标签 0.1.1-rc.3。签名包在 var/releases/0.1.1-rc.3，amd64-trainer 与 arm64-collector，公钥与 rc.2 相同。尚未安装到现场设备。status=done.
 
 - current(2026-11-20/loosen-operator-gates): 按用户清单去掉联动姿态差 0.1、接入距离 0.35、端点不一致拒绝、HOME 端 0.08、静止轨迹拒绝保存、终点差 0.1 拒绝保存、60 秒/300 点采样上限、回 HOME 的 HOME 端 0.08、保持漂移 0.15。升降容差改为 5cm，头部改为 15°。已装到 .1.5（handheld/work_trajectory/capture_pose/capture_hold）和 .1.100（work_trajectory），实例 c24c1c58 / 9f380c1d。示教臂 query_only，status 0。未发动作。status=awaiting-confirmation.
