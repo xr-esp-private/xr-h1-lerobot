@@ -1,5 +1,7 @@
 # Active Context
 
+- done(2026-11-20/release-0.1.1-rc.3): 提交 3ae073d 已推到 origin/codex/lerobot-offline-installer，标签 0.1.1-rc.3。签名包在 var/releases/0.1.1-rc.3，amd64-trainer 与 arm64-collector，公钥与 rc.2 相同。尚未安装到现场设备。status=done.
+
 - current(2026-11-20/loosen-operator-gates): 按用户清单去掉联动姿态差 0.1、接入距离 0.35、端点不一致拒绝、HOME 端 0.08、静止轨迹拒绝保存、终点差 0.1 拒绝保存、60 秒/300 点采样上限、回 HOME 的 HOME 端 0.08、保持漂移 0.15。升降容差改为 5cm，头部改为 15°。已装到 .1.5（handheld/work_trajectory/capture_pose/capture_hold）和 .1.100（work_trajectory），实例 c24c1c58 / 9f380c1d。示教臂 query_only，status 0。未发动作。status=awaiting-confirmation.
 
 - current(2026-11-20/home-reuse-replay): 用户要求撤回。整机回 HOME 改走 replay_return 后操作失败，示教臂回 HOME 也坏了。已把 handheld_capture.py 恢复为 .bak-replay-home 的整机回 HOME（robot-return-safe），本地测试同步改回。示教端 .1.5 已是这版，实例 d4ca539b。整机 .1.100 原先仍是共享时间点的 safe_home；已把 work_trajectory.py 与 follow_execution_api.py 同步到运行目录 src 与 site-packages（.bak-home-sync）并重启系统服务，实例 f838f786。整机反馈仍有效，最大臂关节约 0.192 rad，未发动作。status=reverted.
