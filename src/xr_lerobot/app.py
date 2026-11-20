@@ -75,7 +75,9 @@ def certificate_fingerprint(cert):
 
 
 def create_app(p: Platform, discovery=True):
+    from .upgrade import UpgradeAdmission, blockers as upgrade_blockers, release_info
     service_instance = secrets.token_hex(16)
+    release = release_info(p.root)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -132,6 +134,9 @@ def create_app(p: Platform, discovery=True):
 
     app = FastAPI(title="XR H1 具身智能", version=VERSION, lifespan=lifespan)
     app.state.platform = p
+    admission_lock = os.environ.get("XR_LEROBOT_MAINTENANCE_LOCK")
+    if admission_lock:
+        app.add_middleware(UpgradeAdmission, path=admission_lock)
     from .ros_transport import RosTransport
     p.ros_transport=RosTransport(p)
 
@@ -202,7 +207,16 @@ def create_app(p: Platform, discovery=True):
 
     @app.get("/api/v1/health")
     def health():
-        return {"ok": True, **p.identity(), "service_instance": service_instance, "discovery_error": p.discovery.error if p.discovery else None}
+        return {"ok": True, **p.identity(), **release, "service_instance": service_instance,
+                "discovery_error": p.discovery.error if p.discovery else None}
+
+    @app.get("/api/v1/service/upgrade-readiness", dependencies=[Depends(admin)])
+    def upgrade_readiness(request: Request):
+        if not request.client or not ipaddress.ip_address(request.client.host).is_loopback:
+            raise HTTPException(403, "仅供本机安装器使用")
+        reasons = upgrade_blockers(p)
+        return {"ready": not reasons, "blockers": reasons,
+                "interlock": bool(admission_lock), "service_instance": service_instance}
 
     @app.post("/api/v1/service/restart", dependencies=[Depends(admin)])
     def service_restart(request: Request):

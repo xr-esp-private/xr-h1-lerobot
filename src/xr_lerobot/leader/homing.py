@@ -98,12 +98,16 @@ class Homing:
             'after_return':'disable-and-verify','execution':False}
 
     @staticmethod
-    def guard_sample(j,now,initial=False,index=1):
+    def guard_sample(j,now,initial=False,index=1,torque_limit=None):
         if not j or not 0<=now-j.get('received_monotonic',-1)<=.2:raise ValueError('反馈过期')
         if j.get('status') not in ((0,) if initial else (0,1)):raise ValueError('电机状态异常(关节'+str(index)+' status='+str(j.get('status'))+')')
         # 2026-10-27 用户要求：温度只作诊断不再软件否决；电机驱动器固件自身的温度保护仍在。
         number(j.get('mos_c'));number(j.get('rotor_c'))
-        if abs(number(j.get('torque_nm')))>(5. if index<=4 else 1.5):raise ValueError('反馈力矩超出回零预设')
+        torque=abs(number(j.get('torque_nm')))
+        limit=(5. if index<=4 else 1.5) if torque_limit is None else torque_limit
+        if torque>limit:
+            if torque_limit is None:raise ValueError('反馈力矩超出回零预设')
+            raise ValueError(f'J{index}反馈力矩超出回放堵转上限（{torque:.1f}N·m，上限{limit:g}）')
         # 2026-10-27 用户要求：实测速度只作诊断，不再作为软件否决；
         # 调姿/长按记录时手部移动天然会超20°/s，超速保护由电机驱动器自身执行。
         number(j.get('velocity_rad_s'))

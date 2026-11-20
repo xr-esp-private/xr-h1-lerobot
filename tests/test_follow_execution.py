@@ -1339,44 +1339,23 @@ def test_leader_sample_skew_skips_bad_frames_and_recovers(tmp_path,persistent):
         assert any(x['position_rad']==[.01]*14 for _,x in accepted)
 
 
-def test_explicit_planned_home_checks_clearance_and_verifies_actual_home(tmp_path,monkeypatch):
+@pytest.mark.parametrize('payload',[
+    {'confirm':True,'workspace_clear':True},
+    {'confirm':True,'workspace_clear':True,'plan_from_current':True},
+])
+def test_home_rejects_planning_when_no_recorded_path(tmp_path,monkeypatch,payload):
     import xr_lerobot.follow_execution_api as module
     from xr_lerobot import guarded_home
-    p=platform(tmp_path,'collector');app=create_app(p,False)
-    positions=[.7]+[0.]*13;calls=[]
+    p=platform(tmp_path,'collector')
     class Driver:
         def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'position_rad':positions[:],'state':{'active_commands':{'left':None,'right':None}}}
+        def snapshot(self):return {'valid':True,'position_rad':[.7]+[0.]*13}
         def close(self):pass
-    def planned(p,sides,cancel_file):
-        assert not cancel_file.exists()
-        calls.append(sides)
-        positions[0]=0.
     monkeypatch.setattr(module,'SystemDriver',Driver)
-    monkeypatch.setattr(guarded_home,'run_guarded_home',planned)
-    c=TestClient(app,base_url='http://testserver:8092')
-    assert c.post('/api/v1/robot-home',json={'confirm':True}).status_code==409
-    assert not calls
-    result=c.post('/api/v1/robot-home',json={'confirm':True,'workspace_clear':True})
-    assert result.status_code==200,result.text
-    assert result.json()['mode']=='planned' and calls==[['left']]
-    assert p.park_active is None
-
-
-def test_planned_home_uncertain_stop_retains_motion_interlock(tmp_path,monkeypatch):
-    import xr_lerobot.follow_execution_api as module
-    from xr_lerobot import guarded_home
-    p=platform(tmp_path,'collector');app=create_app(p,False)
-    class Driver:
-        def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'position_rad':[.7]+[0.]*13,'state':{'active_commands':{'left':None,'right':None}}}
-        def close(self):pass
-    def planned(*args):raise guarded_home.GuardHomeStopUnconfirmed('mock unknown state')
-    monkeypatch.setattr(module,'SystemDriver',Driver)
-    monkeypatch.setattr(guarded_home,'run_guarded_home',planned)
-    c=TestClient(app,base_url='http://testserver:8092')
-    r=c.post('/api/v1/robot-home',json={'confirm':True,'workspace_clear':True,'request_id':'ret-test'})
-    assert r.status_code==409 and p.park_active==('ret-test','admin')
-    stop=c.post('/api/v1/robot-park-stop',json={'request_id':'ret-test'})
-    assert stop.status_code==409 and '未确认' in stop.text
-    assert c.post('/api/v1/service/restart',headers={'X-XR-Service-Intent':'restart'}).status_code==409
+    monkeypatch.setattr(guarded_home,'run_guarded_home',lambda *args:pytest.fail('must use recorded paths'))
+    monkeypatch.setattr(module,'robot_return_safe',lambda *args:pytest.fail('missing path must not move'))
+    c=TestClient(create_app(p,False),base_url='http://testserver:8092')
+    result=c.post('/api/v1/robot-home',json=payload)
+    assert result.status_code==409
+    assert '轨迹' in result.text
+    assert not getattr(p,'park_active',None)

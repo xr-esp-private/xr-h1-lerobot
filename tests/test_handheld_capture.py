@@ -1043,6 +1043,24 @@ def test_trajectory_mirror_uses_calibration_conversion(tmp_path):
     assert 'return_trajectory' not in p.db.get('leader','capture-start-pose')
 
 
+def test_replay_accepts_arm_weight_and_stops_above_stall_limit(controller):
+    home,l,t=controller;l.capture_hold=CaptureHold(l,lambda:t[0]);h=l.capture_hold
+    h.hold()
+    def tick(n):
+        for _ in range(n):
+            t[0]+=.02
+            for j in l.samples.values():j['received_monotonic']=t[0]
+            h.tick('left');h.tick('right')
+    tick(80)
+    h.return_to_waypoints({'left':[[0.]*6,[.3,0,0,0,0,0]],'right':[[0.]*6,[.3,0,0,0,0,0]]},period=.2)
+    l.samples['left_joint_2']['torque_nm']=6.
+    tick(5)
+    assert h.error is None and h.arms['left']['phase']=='RETURNING'
+    l.samples['right_joint_6']['torque_nm']=4.1
+    tick(1)
+    assert 'J6' in h.error and '回放堵转' in h.error
+
+
 def test_waypoints_playback_at_recorded_cadence(controller):
     # 2026-10-28 用户要求:回放=按录制节拍倒带播放(目标随时间推进),非逐点匀速护送
     home,l,t=controller;l.capture_hold=CaptureHold(l,lambda:t[0]);h=l.capture_hold
@@ -1410,3 +1428,116 @@ def test_capture_resume_waits_for_aligned_sample_before_remote_request(tmp_path)
     c.control('resume','token')
     assert len(samples)==2 and len(calls)==1
     assert calls[0][1]['position_rad']==[.01]*14 and c.channel()['generation']==1
+
+
+@pytest.mark.parametrize('demo', ['left', 'right'])
+def test_single_demonstration_saves_converted_counterpart_pose(tmp_path, monkeypatch, demo):
+    from xr_lerobot.work_trajectory import portable_trajectory
+    p=platform(tmp_path,'trainer')
+    profile={'id':'cal','joints':{
+        f'{side}_joint_{i}':{'motor_reference_rad':.1 if side=='left' else -.05,
+                            'direction':1 if side=='left' else -1,
+                            'joint_reference_rad':0.,'joint_rad_per_motor_rad':1.}
+        for side in ('left','right') for i in range(1,8)}}
+    mapping={'id':'map','joints':[{'source':n,'target':n,'ratio':1.,'offset_rad':0.} for n in JOINT_NAMES]}
+    p.leader=SimpleNamespace(calibration=SimpleNamespace(active=profile),mapping=mapping,
+        capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'}))
+    c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{}))
+    c.config={'single_side':True,'active_side':'both'}
+    other='right' if demo=='left' else 'left'
+    zeros={'left':.1,'right':-.05}
+    sign=1 if demo=='left' else -1
+    path=[[zeros[demo]+sign*.2*k/4,zeros[demo],zeros[demo],zeros[demo],zeros[demo],zeros[demo]] for k in range(5)]
+    c._traj={demo:path,other:[[zeros[other]]*6,[zeros[other]+.00038]+[zeros[other]]*5]}
+    raw={side:[zeros[side]]*6 for side in ('left','right')}
+    raw[demo]=[zeros[demo]+sign*.21]+[zeros[demo]]*5
+    raw[other][0]+=.00038
+    q=[0.]*14;q[0 if demo=='left' else 7]=.21
+    q[6]=.4;q[13]=-.3
+    pose={'id':'pose','raw_motor_rad':raw,'position_rad':q,
+          'leader_profile_version':'cal','mapping_version':'map'}
+    original=copy.deepcopy(pose);original_traj=copy.deepcopy(c._traj)
+    measured_other=raw[other][:]
+    assert c._seal_trajectory(pose,validate_path=True)
+    saved=p.db.get('leader','capture-start-pose')
+    trajectory=saved['return_trajectory']
+    assert trajectory['mirrored'] is True and trajectory['demonstrated_side']==demo
+    assert trajectory['mirrored_side']==other
+    assert len(trajectory[demo])==len(trajectory[other])==6
+    assert trajectory[demo][:-1]==path
+    expected=([-.26]+[-.05]*5) if other=='right' else ([.31]+[.1]*5)
+    assert saved['raw_motor_rad'][other]==pytest.approx(expected)
+    assert saved['position_rad'][0]==pytest.approx(.21)
+    assert saved['position_rad'][7]==pytest.approx(.21)
+    assert [saved['position_rad'][6],saved['position_rad'][13]]==[.4,-.3]
+    converted=portable_trajectory(saved,profile,mapping)
+    for side,base in (('left',0),('right',7)):
+        assert converted[side]['positions'][-1]==saved['position_rad'][base:base+7]
+
+    # Saving a derived goal leaves the physical counterpart at its measured hold.
+    c.enabled=True;c.token='token';c.setting_pose=True
+    c._traj=copy.deepcopy(original_traj)
+    c.config.update(target_device_id='robot')
+    c.target=SimpleNamespace(driver_state=lambda:{'valid':True})
+    p.leader.capture_hold.hold=lambda:None
+    p.leader.capture_hold.public=lambda:{'state':'HELD'}
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.record',lambda *args,**kwargs:copy.deepcopy(original))
+    monkeypatch.setattr(c,'ensure_both_held',lambda token:None)
+    monkeypatch.setattr(c,'_wait_capture_phase',lambda *args,**kwargs:None)
+    monkeypatch.setattr(c,'_refresh_parked',lambda:None)
+    monkeypatch.setattr(c,'_work_pose_reached',lambda:False)
+    controls=[];announcements=[]
+    monkeypatch.setattr(c,'control',lambda action,token:controls.append(action))
+    monkeypatch.setattr(c,'say',lambda name,token:announcements.append(name))
+    c.save_following_pose('token')
+    assert not c.work_pose_ready and c.state=='HOLDING'
+    assert controls==['hold','hold']
+    assert 'at_start' not in announcements and 'pose_saved' in announcements
+
+    # Explicit single-arm scope preserves the measured inactive arm.
+    c.config['active_side']=demo
+    c._traj=copy.deepcopy(original_traj)
+    c._seal_trajectory(original,validate_path=True)
+    assert original['return_trajectory']['mirrored'] is False
+    assert original['raw_motor_rad'][other]==measured_other
+    assert original['return_trajectory'][other]==[measured_other]*len(original['return_trajectory'][demo])
+
+
+def test_home_conversion_keeps_longer_lane_and_joins_off_path(tmp_path):
+    p=platform(tmp_path,'trainer')
+    p.leader=SimpleNamespace(capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'}),
+        calibration=SimpleNamespace(active={'joints':{n:{'motor_reference_rad':0.,'direction':1} for n in JOINT_NAMES}}),
+        mapping={'joints':[{'source':n,'target':n} for n in JOINT_NAMES]})
+    c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{}))
+    c.config={'target_device_id':'robot'}
+    trajectory={'left':[[.02*i,0.,0.,0.,0.,0.] for i in range(49)],'right':[[0.]*6,[0.]*6]}
+    robot={'position_rad':[.96]+[0.]*13}
+    path=c._mapped_trajectory_sides(trajectory,robot)
+    left=path['left']['positions']
+    assert left[0][0]==pytest.approx(.96)
+    assert any(abs(row[0]-.48)<.02 for row in left)
+    assert left[-1]==[0.]*7
+    assert len(left)>49
+    assert all(abs(row[0])<.05 for row in path['right']['positions'])
+    far=c._mapped_trajectory_sides(trajectory,{'position_rad':[2.]*14})
+    assert far['left']['positions'][0]==[2.]*7
+    assert far['left']['positions'][-1]==[0.]*7
+
+
+@pytest.mark.parametrize('has_path',[False,True])
+def test_capture_home_clearance_flag_cannot_request_planning(tmp_path,monkeypatch,has_path):
+    from xr_lerobot.work_trajectory import HomePathUnavailable
+    p=platform(tmp_path,'trainer')
+    p.leader=SimpleNamespace(capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'}))
+    class Target:
+        def driver_state(self):return {'valid':True,'position_rad':[1.]*14}
+        def call(self,*args,**kwargs):pytest.fail('must reject before sending a motion request')
+    c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{}),target_factory=lambda *a:Target())
+    c.config={'target_device_id':'robot'}
+    c.start_pose={'return_trajectory':{s:[[0.]*6,[.2]*6] for s in ('left','right')}} if has_path else None
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**kw:None)
+    def distant(*args):raise HomePathUnavailable('离轨过远')
+    monkeypatch.setattr(c,'_mapped_trajectory_sides',distant)
+    with pytest.raises(ValueError,match='过远' if has_path else '轨迹'):
+        c.robot_park({'workspace_clear':True})
+    assert c.park_id is None

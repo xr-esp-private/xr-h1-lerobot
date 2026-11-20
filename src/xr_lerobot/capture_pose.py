@@ -7,17 +7,22 @@ from .action_adapter import JOINT_NAMES
 from .follow_driver import vector
 from .leader.mapping import preview,held_names
 
-LIFT_TOLERANCE_M = 0.01  # 2026-10-27 用户要求：升降高度随起点绑定，1cm内视为一致
+LIFT_TOLERANCE_M = 0.05  # 升降与记录差 5cm 内视为一致
 
 
 def validate_robot_pose(positions,state):
+    """Software limits clamp. An axis past its stop is stored at the stop and does not reject the pose."""
     q=vector(positions)
     if not state.get('valid'):raise ValueError('整机反馈未就绪，无法确认起始姿态')
     bounds=state.get('joint_limits')
     if not isinstance(bounds,list) or len(bounds)!=14:raise ValueError('缺少整机关节限位')
+    clamped=[]
     for n,v,b in zip(JOINT_NAMES,q,bounds):
-        if not b['minimum_rad']<=v<=b['maximum_rad']:raise ValueError(n+'：起始姿态超出整机关节限位')
-    return q
+        lo,hi=b['minimum_rad'],b['maximum_rad']
+        if isinstance(lo,bool) or isinstance(hi,bool) or not isinstance(lo,(int,float)) or not isinstance(hi,(int,float)) or not math.isfinite(lo) or not math.isfinite(hi) or lo>hi:
+            raise ValueError(n+'：整机关节限位无效')
+        clamped.append(min(hi,max(lo,v)))
+    return clamped
 
 
 def motors_aligned(leader,state):
@@ -88,7 +93,7 @@ def record(p,leader,target,state,*,following_job=None,persist=True):
         return pose
 
 
-HEAD_TOLERANCE_DEG = 3.0  # 头部俯仰/偏航与起点不一致的判定阈值（度）
+HEAD_TOLERANCE_DEG = 15.0  # 头部俯仰/偏航与记录差 15° 内视为一致
 
 
 def validate(pose,leader,target,robot=None,*,require_connected=True):

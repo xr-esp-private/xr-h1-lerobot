@@ -153,58 +153,6 @@ def release_preparation(p,engine,driver,rid):
     if not stopped:raise ValueError('准备运动停止未确认，禁止开始下一次运动；请先停止并核查驱动状态')
 
 
-def planned_robot_home(p, engine, body, owner):
-    from uuid import uuid4
-    from .guarded_home import run_guarded_home, GuardHomeStopUnconfirmed
-    if body.get('workspace_clear') is not True:
-        raise ValueError('离轨回 HOME 需规划，请确认双臂回程空间无桌面、工具或人员干涉')
-    rid=safe_id(body.get('request_id') or 'ret-'+uuid4().hex[:12])
-    if not rid.startswith('ret-'):raise ValueError('回位请求标识错误')
-    cancel_file=p.var/'jobs'/(rid+'.cancel')
-    with engine.lock,p.lock:
-        if engine.live_id or engine.sealing() or getattr(p,'park_active',None):raise ValueError('整机仍有会话或准备运动')
-        if getattr(p,'service_restart_pending',False):raise ValueError('服务正在重启，请稍后重试')
-        if cancel_file.exists():raise ValueError('本轮回 HOME 已取消')
-        p.park_active=(rid,owner)
-        p.guarded_home_request=rid
-        if not hasattr(p,'preparation_running'):p.preparation_running=set()
-        p.preparation_running.add(rid)
-    driver=SystemDriver(p)
-    worker_started=False
-    confirmed=True
-    try:
-        state=driver.snapshot()
-        commands=state.get('state',{}).get('active_commands')
-        if not state['valid'] or not isinstance(commands,dict) or any(commands.values()):
-            raise ValueError('整机反馈无效或仍有运动，不能规划回 HOME')
-        position=state['position_rad']
-        sides=[side for side,base in (('left',0),('right',7)) if max(abs(q) for q in position[base:base+7])>.05]
-        if not sides:return {'accepted':True,'already_parked':True,'mode':'planned'}
-        worker_started=True
-        try:run_guarded_home(p,sides,cancel_file)
-        except GuardHomeStopUnconfirmed:
-            confirmed=False
-            raise
-        state=driver.snapshot()
-        if not state['valid'] or max(abs(q) for q in state['position_rad'])>.05:
-            raise ValueError('回 HOME 路径已执行，但整机实际角度未确认到位')
-        return {'accepted':True,'mode':'planned','request_id':rid,'note':'已按整机规划路径回到 HOME'}
-    finally:
-        if not worker_started:
-            driver.close()
-            with engine.lock,p.lock:
-                p.preparation_running.discard(rid)
-                if getattr(p,'park_active',None)==(rid,owner):p.park_active=None
-                if getattr(p,'guarded_home_request',None)==rid:p.guarded_home_request=None
-        elif confirmed:
-            release_preparation(p,engine,driver,rid)
-            with p.lock:
-                if getattr(p,'guarded_home_request',None)==rid:p.guarded_home_request=None
-        else:
-            driver.close()
-            with p.lock:p.preparation_running.discard(rid)
-
-
 def park_robot(p,engine,body,owner='admin'):
     if body.get('confirm') is not True:raise ValueError('请确认整机回到0°标准位')
     if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回零')
@@ -319,14 +267,13 @@ def register(app,p,collector,trainer):
     def robot_return_safe_route(body:dict,who=Depends(collector)):return robot_return_safe(p,engine,body,who['id'])
     @app.post('/api/v1/robot-home')
     def robot_home(body:dict,who=Depends(collector)):
-        """2026-11-03 用户要求:整机网页提供"安全回HOME"——优先沿当前已安装
-        模型记录的作业轨迹反向执行；离轨或无可用轨迹时使用整机规划。"""
+        """Return HOME using the saved model trajectory and verified feedback."""
         if body.get('confirm') is not True:raise ValueError('请确认整机回HOME')
         if getattr(engine,'live_id',None):raise ValueError('跟随会话进行中，请先停止再回HOME')
         if engine.sealing():raise ValueError('正在封存录制，请稍候几秒重试')
         if any(j['kind']=='follow-control' and j['state'] in ('QUEUED','RUNNING','VALIDATING') for j in p.db.all('job')):
             raise ValueError('策略任务进行中，请先停止再回HOME')
-        if body.get('plan_from_current') is True:return planned_robot_home(p,engine,body,who['id'])
+        if body.get('plan_from_current') is True:raise ValueError('回HOME只允许已录轨迹，请先记录并选择可用的作业轨迹')
         trajectory=None
         current_install=p.db.get('installation','current') or {}
         mid=body.get('model_id') or current_install.get('model_id')
@@ -334,20 +281,16 @@ def register(app,p,collector,trainer):
             manifest_path=p.var/'models'/safe_id(mid)/'manifest.json'
             if manifest_path.is_file():
                 from .work_trajectory import deployment_trajectory
-                try:
-                    environment=(json.loads(manifest_path.read_text()) or {}).get('environment') or {}
-                    trajectory=deployment_trajectory(environment)
-                except ValueError:
-                    if body.get('workspace_clear') is not True:raise
+                environment=(json.loads(manifest_path.read_text()) or {}).get('environment') or {}
+                trajectory=deployment_trajectory(environment)
         driver=SystemDriver(p)
         try:
             state=driver.snapshot()
             if not state['valid']:raise ValueError('整机反馈陈旧，不能沿轨迹回HOME')
             current=state['position_rad']
         finally:driver.close()
-        from .work_trajectory import safe_home_trajectory,PREPARATION_VELOCITY,HomePathUnavailable
-        try:sides=safe_home_trajectory(trajectory,current)
-        except HomePathUnavailable:return planned_robot_home(p,engine,body,who['id'])
+        from .work_trajectory import safe_home_trajectory,playback_trajectory,PREPARATION_VELOCITY
+        sides=playback_trajectory(safe_home_trajectory(trajectory,current))
         if sides is None:return {'accepted':True,'already_parked':True,'mode':'trajectory','note':'当前已在HOME'}
         result=robot_return_safe(p,engine,{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,'request_id':body.get('request_id')},who['id'])
         result['mode']='trajectory';result['note']='沿已录作业轨迹反向安全回HOME'

@@ -107,8 +107,8 @@ async function refresh(){if(loading)return;loading=true;try{
 }catch(e:any){error.value=e.message}finally{loading=false}}
 async function perform(action:()=>Promise<unknown>){busy.value=true;error.value='';try{await action();await refresh()}catch(e:any){error.value=e.message}finally{busy.value=false}}
 async function returnRobotHome(){
- if(!window.confirm('确认整机回 HOME？如果离已录轨迹较远，整机会重新规划。请确认两臂回程空间内没有桌面、工具或人员干涉。'))return
- await perform(()=>api(path+'/robot-park','POST',{workspace_clear:true,target_device_id:target.value}))
+ if(!window.confirm('确认整机沿已录轨迹回 HOME？请确认两臂回程空间内没有桌面、工具或人员干涉。'))return
+ await perform(()=>api(path+'/robot-park','POST',{target_device_id:target.value}))
 }
 async function stopRobotReturn(){stoppingPark.value=true;error.value='';try{await api(path+'/end-session','POST',{});await refresh()}catch(e:any){error.value=e.message}finally{stoppingPark.value=false}}
 async function configure(){if(activeSide.value!=='both'&&status.value.active_side==null)throw Error('当前服务尚未加载单臂模式，请使用已更新设备的工作台');const start={side:startSide.value,bit:bitOf(startSide.value,startDir.value),active_high:activeHigh.value}
@@ -161,7 +161,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
       <span class="hint">仅示教臂测试到位后双臂受力保持：可切换方向继续测，或勾选下方“结束本轮”卸力。</span>
     </div>
     <div v-if="status.enabled&&!status.trajectory_test?.active" class="active-controls">
-     <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。按<em>切换键</em>卸力一侧，从HOME拖到作业姿态——<strong>此过程自动录成轨迹</strong>（第一帧=HOME、末帧=作业姿态），到位后按同键锁定；<em>长按记录键1秒</em>同时保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide==='both'?'仅录一侧时另一侧自动镜像。':'单臂模式不镜像，另一侧保持。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
+     <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。按<em>切换键</em>卸力一侧，从HOME拖到作业姿态——<strong>此过程自动录成轨迹</strong>（第一帧=HOME、末帧=作业姿态），到位后按同键锁定；<em>长按记录键1秒</em>同时保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide==='both'?'只拖一侧时，另一侧的轨迹与作业角度按标定自动换算保存。':'单臂模式不镜像，另一侧保持。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
      <p v-else-if="status.state==='HOLDING'" class="session-info">{{status.work_pose_ready?'已回到固定作业姿态。先卸力活动臂，再开始本段。':'当前仅受力保持，尚未确认作业姿态。请点击回作业姿态。'}}</p>
      <p v-if="activeSide==='both'" class="hint">手势：单键=切换该侧卸力/锁定（互不影响）；两侧键同按住0.5秒=下一步（保存起点 / 开录 / 停录）；轨迹录制中长按保存键1秒完成。</p>
      <p v-if="activeSide!=='both'" class="note">本轮仅{{scopeLabel}}参与示教；另一侧关节及夹爪保持作业姿态。切换键=卸力/保持，开始与结束键仅使用活动侧手柄。</p>
@@ -179,8 +179,10 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
       <button class="danger" :disabled="busy||!supported||status.enabled||status.unpower?.busy||(status.holding&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/disable','POST',{supported:true}))">卸力（先沿轨迹回HOME·左右依次慢卸）</button>
      </div>
      <p v-if="status.unpower?.error" class="capture-error" role="alert">{{status.unpower.error}}</p>
-     <p class="hint">三个动作相互独立：结束会话不卸力不归位（录制中结束则当前段不保存）；整机回 HOME 优先沿已录轨迹，离轨时从当前姿态规划；卸力前会自动沿轨迹先回HOME。</p>
+     <p class="hint">三个动作相互独立：结束会话不卸力不归位（录制中结束则当前段不保存）；整机回 HOME 仅沿已录轨迹，缺少轨迹或离轨过远时提示重新示教；卸力前会自动沿轨迹先回HOME。</p>
     </div>
+    <p v-if="status.start_pose?.return_trajectory?.mirrored" class="hint">已按{{status.start_pose.return_trajectory.demonstrated_side==='right'?'右':'左'}}侧示教换算对侧轨迹与作业角度；实际到位后可开始采集。</p>
+    <p v-if="status.holding?.error" class="capture-error" role="alert">{{status.holding.error}}</p>
     <p v-if="status.error||error" class="capture-error" role="alert">{{error||status.error}}</p>
     <p class="hint safety-note">串口或反馈中断会语音提醒并中止采集。断开侧无法保证保持，请立即托住。</p>
    </div>

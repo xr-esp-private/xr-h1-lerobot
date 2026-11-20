@@ -7,10 +7,13 @@ import subprocess
 import threading
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(os.environ.get("XR_LEROBOT_ROOT", Path(__file__).resolve().parents[3]))
 _build_lock = threading.Lock()
 
 def build(root=ROOT):
+    packaged = root / "tools/native/leader.so"
+    if packaged.is_file():
+        return packaged
     vendor = root / "vendor/xr_arm_reference"
     manifest = json.loads((vendor / "source.json").read_text())
     inputs = [vendor / name for name in manifest["files"]]

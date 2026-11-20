@@ -17,7 +17,7 @@ from .leader.calibration import preview
 from .capture_scope import capture_positions, apply_scope
 from .leader.mapping import source_vector,preview_velocity,preview_gripper,capture_pose_errors,VelocityNotReady,is_control_frame_skew
 from .policy_schema import split_action,dimension,validate_model,inference_feedback,ObservationNotReady
-from .work_trajectory import deployment_trajectory,synchronized_preparation,nearest_work_trajectory,align_constant_wrists,safe_home_trajectory,PREPARATION_VELOCITY
+from .work_trajectory import deployment_trajectory,synchronized_preparation,nearest_work_trajectory,align_constant_wrists,safe_home_trajectory,playback_trajectory,PREPARATION_VELOCITY
 
 
 class PreparationStopUnconfirmed(ValueError):
@@ -505,7 +505,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 home=target.driver_state()
                 if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未开始安全回HOME')
                 if not home.get('valid'):raise ValueError('整机反馈未就绪，不能规划安全回HOME')
-                home_sides=safe_home_trajectory(work_trajectory,vector(home['position_rad']))
+                home_sides=playback_trajectory(safe_home_trajectory(work_trajectory,vector(home['position_rad'])))
                 if home_sides is not None:
                     log(p,jid,'启动先回HOME：沿已录安全轨迹就近接入并反向返回（约%.0f秒），再验证14关节到位'%home_sides['left']['times'][-1])
                     prepare_motion(target.return_safe,'ret-home-'+jid[:16],home_sides)

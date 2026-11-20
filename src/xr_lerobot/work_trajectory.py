@@ -21,9 +21,22 @@ def portable_trajectory(pose, profile, mapping):
     """Use the exact teaching calibration and mapping bound to the saved pose."""
     if pose.get('leader_profile_version') != profile.get('id') or pose.get('mapping_version') != mapping.get('id'):
         raise ValueError('作业轨迹标定/映射版本不一致，不能换算示教原始角度')
-    raw=pose.get('return_trajectory') or {}
     anchor=vector(pose.get('position_rad'))
-    limits=robot_trajectory_limits(pose.get('robot_joint_limits'))
+    out=mapped_trajectory(pose.get('return_trajectory') or {}, profile, mapping,
+                          anchor, pose.get('robot_joint_limits'))
+    for side,base in (('left',0),('right',7)):
+        lane=out[side];goal=anchor[base:base+7]
+        delta=max(abs(a-b) for a,b in zip(lane['positions'][-1],goal))
+        lane['positions'].append(goal)
+        lane['times'].append(lane['times'][-1]+max(.08,delta/.1745))
+    return {'coordinate_space':'logical_joint','unit':'rad','joint_names':JOINT_NAMES,
+            'leader_profile_version':profile['id'],'mapping_version':mapping['id'],**out}
+
+
+def mapped_trajectory(raw, profile, mapping, anchor, bounds=None):
+    """Convert every recorded lane on a shared clock using its calibration."""
+    anchor=vector(anchor)
+    limits=robot_trajectory_limits(bounds)
     lanes={}
     for side in ('left','right'):
         lane=raw.get(side)
@@ -36,10 +49,11 @@ def portable_trajectory(pose, profile, mapping):
     rows=mapping.get('joints',[])
     if len(rows)!=14 or set(r['target'] for r in rows)!=set(JOINT_NAMES):raise ValueError('作业轨迹映射缺少14轴')
     out={side:{'positions':[],'times':[]} for side in lanes}
-    for idx in range(count):
+    timeline=sorted({i/(len(lane)-1) for lane in lanes.values() for i in range(len(lane))})
+    for progress in timeline:
         logical={}
         for side,lane in lanes.items():
-            location=idx*(len(lane)-1)/(count-1);lo=int(location);hi=min(lo+1,len(lane)-1);blend=location-lo
+            location=progress*(len(lane)-1);lo=int(location);hi=min(lo+1,len(lane)-1);blend=location-lo
             for axis in range(1,7):
                 name=f'{side}_joint_{axis}';cal=profile.get('joints',{}).get(name)
                 if not cal:raise ValueError('作业轨迹换算缺少示教标定：'+name)
@@ -59,16 +73,8 @@ def portable_trajectory(pose, profile, mapping):
                 target[name]=max(lo,min(hi,target[name]))
         for side in lanes:
             out[side]['positions'].append([target[f'{side}_joint_{axis}'] for axis in range(1,8)])
-            out[side]['times'].append(duration*idx/(count-1))
-    for side,base in (('left',0),('right',7)):
-        lane=out[side];goal=anchor[base:base+7]
-        delta=max(abs(a-b) for a,b in zip(lane['positions'][-1],goal))
-        if delta>.1:raise ValueError(side+'：作业轨迹终点与保存的整机姿态不一致')
-        # Preserve the sampled path and finish at the actual saved robot pose.
-        lane['positions'].append(goal)
-        lane['times'].append(lane['times'][-1]+max(.08,delta/.1745))
-    return {'coordinate_space':'logical_joint','unit':'rad','joint_names':JOINT_NAMES,
-            'leader_profile_version':profile['id'],'mapping_version':mapping['id'],**out}
+            out[side]['times'].append(duration*progress)
+    return out
 
 
 def deployment_trajectory(environment):
@@ -127,35 +133,63 @@ class HomePathUnavailable(ValueError):
 
 
 def safe_home_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
-    """Join the recorded path nearby, rewind to HOME, then park the wrists.
+    """Each arm joins its own nearest recorded point, then rewinds to HOME.
 
-    Missing paths and distant starting poses must never become direct-zero moves.
-    Keep J7 at its measured angle until the six arm axes reach the HOME end.
+    A missing path still cannot become a straight line to zero. The two arms do
+    not share one timestamp: an arm already near HOME is not pulled out to the
+    other arm's work pose. Keep that arm's J7 until its own six axes reach HOME.
     """
     current=vector(current);velocity=finite(velocity)
     if max(abs(q) for q in current)<=.05:return None
     if trajectory is None:raise HomePathUnavailable('缺少安全回HOME轨迹，禁止直线回零；请先恢复可用的录制作业轨迹')
     if velocity<=0:raise ValueError('安全回HOME速度必须为正')
     samples=_trajectory_rows(trajectory)
-    axes=[i for i in range(14) if i not in (6,13)]
-    if max(abs(samples[0][1][i]) for i in axes)>.08:
-        raise HomePathUnavailable('已录安全轨迹的HOME端不在HOME范围内，禁止拼接直线归零')
-    def distance(row):return max(abs(current[i]-row[i]) for i in axes)
-    entry=min(range(len(samples)),key=lambda i:distance(samples[i][1]))
-    gap=distance(samples[entry][1])
-    if gap>.35:
-        raise HomePathUnavailable('当前姿态离已录安全轨迹过远（最大关节差%.3frad），禁止直接拼接回HOME；请先人工接回安全路径附近'%gap)
-    positions=[current[:]];times=[0.];previous_time=None
-    for t,recorded in reversed(samples[:entry+1]):
-        point=recorded[:];point[6]=current[6];point[13]=current[13]
-        interval=.08 if previous_time is None else max(.02,previous_time-t)
-        times.append(times[-1]+max(interval,max(abs(a-b) for a,b in zip(point,positions[-1]))/velocity))
-        positions.append(point);previous_time=t
-    # At the recorded HOME end, only small arm offsets and the held wrists remain.
-    times.append(times[-1]+max(.08,max(abs(q) for q in positions[-1])/velocity))
-    positions.append([0.]*14)
-    return {side:{'positions':[q[base:base+7] for q in positions],'times':times[:]}
-            for side,base in (('left',0),('right',7))}
+    out={}
+    for side,base in (('left',0),('right',7)):
+        def distance(row,base=base):return max(abs(current[base+i]-row[base+i]) for i in range(6))
+        entry=min(range(len(samples)),key=lambda i:distance(samples[i][1]))
+        positions=[current[base:base+7]];times=[0.];previous_time=None
+        for t,recorded in reversed(samples[:entry+1]):
+            point=recorded[base:base+7];point[6]=current[base+6]
+            interval=.08 if previous_time is None else max(.02,previous_time-t)
+            times.append(times[-1]+max(interval,max(abs(a-b) for a,b in zip(point,positions[-1]))/velocity))
+            positions.append(point);previous_time=t
+        times.append(times[-1]+max(.08,max(abs(q) for q in positions[-1])/velocity))
+        positions.append([0.]*7)
+        out[side]={'positions':positions,'times':times}
+    duration=max(lane['times'][-1] for lane in out.values())
+    for lane in out.values():
+        span=lane['times'][-1]
+        lane['times']=[t*duration/span for t in lane['times']] if span else lane['times']
+    return out
+
+
+def playback_trajectory(sides,period=.02,max_points=300):
+    """Sample a corner path densely without exceeding the collector's 64KB request line.
+
+    300 waypoints of 7 full-precision joints on both arms stays under that limit.
+    A longer return uses a coarser period instead of being rejected.
+    """
+    if sides is None:return None
+    period=finite(period)
+    if period<=0 or max_points<2:raise ValueError('回放采样周期必须为正')
+    duration=max(lane['times'][-1] for lane in sides.values())
+    if duration/period+1>max_points:period=duration/(max_points-1)
+    out={}
+    for side in ('left','right'):
+        lane=sides[side];times=lane['times'];positions=lane['positions']
+        grid=[0.]
+        t=period
+        while t<times[-1]-1e-6:
+            grid.append(round(t,6));t+=period
+        if grid[-1]!=times[-1]:grid.append(times[-1])
+        def at(moment,times=times,positions=positions):
+            index=max(0,min(len(times)-2,bisect_right(times,moment)-1))
+            span=times[index+1]-times[index]
+            blend=0. if span<=0 else max(0.,min(1.,(moment-times[index])/span))
+            return [round(a+(b-a)*blend,5) for a,b in zip(positions[index],positions[index+1])]
+        out[side]={'positions':[at(moment) for moment in grid],'times':grid}
+    return out
 
 
 def nearest_work_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):

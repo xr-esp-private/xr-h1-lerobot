@@ -2,7 +2,7 @@ import copy
 import json
 import pytest
 from xr_lerobot.action_adapter import JOINT_NAMES
-from xr_lerobot.work_trajectory import portable_trajectory,deployment_trajectory,synchronized_preparation,safe_home_trajectory
+from xr_lerobot.work_trajectory import portable_trajectory,deployment_trajectory,synchronized_preparation,safe_home_trajectory,playback_trajectory
 
 
 def test_home_rewinds_corners_and_parks_wrist_only_at_home():
@@ -14,19 +14,54 @@ def test_home_rewinds_corners_and_parks_wrist_only_at_home():
     assert result['left']['positions'][2][:6]==corner[:6]
     assert all(row[6]==-.7 for row in result['left']['positions'][:-1])
     assert result['left']['positions'][-1]==[0.]*7
-    assert result['left']['times']==result['right']['times']
+    assert result['left']['times'][-1]==pytest.approx(result['right']['times'][-1])
     # Starting in the middle must not visit the work end before reversing.
     middle=safe_home_trajectory(trajectory,corner+corner)
     assert not any(row[0]==.6 for row in middle['left']['positions'])
 
 
-def test_home_has_no_direct_zero_fallback_for_missing_or_distant_path():
+def test_idle_arm_is_not_pulled_to_the_other_arms_work_pose():
+    home=[0.]*7;work=[.2,.6,1.2,0,0,0,-.2]
+    trajectory={s:{'positions':[home,work],'times':[0.,1.]} for s in ('left','right')}
+    current=work[:]+home[:]
+    result=safe_home_trajectory(trajectory,current)
+    assert any(row[:6]==work[:6] for row in result['left']['positions'])
+    assert not any(row[1]==pytest.approx(.6) for row in result['right']['positions'])
+    assert result['right']['positions'][-1]==[0.]*7
+    played=playback_trajectory(result,period=.02)
+    assert len(result['left']['times'])<len(played['left']['times'])<=300
+    assert played['left']['positions'][-1]==[0.]*7
+    long={side:{'positions':[[0.]*7,[1.]*7],'times':[0.,40.]} for side in ('left','right')}
+    fitted=playback_trajectory(long,period=.02,max_points=300)
+    assert len(fitted['left']['times'])<=300
+    assert fitted['left']['positions'][-1]==[1.]*7
+
+
+def test_one_far_joint_still_joins_recorded_pose_then_home():
+    home=[0.]*7;work=[.1,.2,.3,.4,.5,-.36,-.2]
+    trajectory={s:{'positions':[home,work],'times':[0.,1.]} for s in ('left','right')}
+    current=work[:]+work[:]
+    current[5]=-.36-1.598
+    result=safe_home_trajectory(trajectory,current)
+    assert result['left']['positions'][0][5]==pytest.approx(current[5])
+    assert result['left']['positions'][1][:6]==work[:6]
+    assert result['left']['positions'][-1]==[0.]*7
+
+
+def test_home_has_no_direct_zero_fallback_and_distant_pose_joins_path():
     assert safe_home_trajectory(None,[0.]*14) is None
     with pytest.raises(ValueError,match='禁止直线回零'):safe_home_trajectory(None,[.2]*14)
     trajectory={s:{'positions':[[0.]*7,[.2]*7],'times':[0.,1.]} for s in ('left','right')}
-    with pytest.raises(ValueError,match='过远'):safe_home_trajectory(trajectory,[2.]*14)
+    far=[2.]*14
+    home=safe_home_trajectory(trajectory,far)
+    assert home['left']['positions'][0]==far[:7]
+    assert home['left']['positions'][1][:6]==[.2]*6
+    assert home['left']['positions'][-1]==[0.]*7
     invalid_home={s:{'positions':[[.5]*7,[.8]*7],'times':[0.,1.]} for s in ('left','right')}
-    with pytest.raises(ValueError,match='HOME端'):safe_home_trajectory(invalid_home,[.8]*14)
+    joined=safe_home_trajectory(invalid_home,[.8]*14)
+    assert joined['left']['positions'][0]==[.8]*7
+    assert any(row[:6]==[.5]*6 for row in joined['left']['positions'])
+    assert joined['left']['positions'][-1]==[0.]*7
 
 
 def recorded():
@@ -169,8 +204,9 @@ def test_fixed_wrist_alignment_copies_path_and_keeps_six_axis_geometry():
 def test_portable_trajectory_uses_collector_soft_limits_before_endpoint_check():
     pose,profile,mapping=recorded()
     pose['return_trajectory']['left'][-1][3]=.8
-    with pytest.raises(ValueError,match='left：作业轨迹终点'):
-        portable_trajectory(pose,profile,mapping)
+    unclamped=portable_trajectory(pose,profile,mapping)
+    assert unclamped['left']['positions'][-2][3]==pytest.approx(.5)
+    assert unclamped['left']['positions'][-1][3]==pytest.approx(.2)
     pose['robot_joint_limits']=[{'minimum_rad':-1.,'maximum_rad':1.} for _ in range(14)]
     pose['robot_joint_limits'][3]['maximum_rad']=.22
     raw=copy.deepcopy(pose['return_trajectory'])
@@ -178,3 +214,21 @@ def test_portable_trajectory_uses_collector_soft_limits_before_endpoint_check():
     assert path['left']['positions'][-2][3]==pytest.approx(.22)
     assert path['left']['positions'][-1][3]==pytest.approx(.2)
     assert pose['return_trajectory']==raw
+
+
+def test_unequal_lanes_keep_both_original_corners_on_home_return():
+    from xr_lerobot.work_trajectory import mapped_trajectory
+    profile={'joints':{n:{'motor_reference_rad':0.,'direction':1} for n in JOINT_NAMES}}
+    mapping={'joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+    raw={'left':[[value,0,0,0,0,0] for value in (0.,.1,.2,.3)],
+         'right':[[value,0,0,0,0,0] for value in (0.,.4,0.)]}
+    current=[.3]+[0.]*13
+    result=mapped_trajectory(raw,profile,mapping,current)
+    assert len(result['left']['positions'])==len(result['right']['positions'])==5
+    for side in ('left','right'):
+        for original in raw[side]:
+            assert any(row[:6]==pytest.approx(original) for row in result[side]['positions'])
+    home=safe_home_trajectory(result,current)
+    assert any(row[0]==pytest.approx(.2) for row in home['left']['positions'])
+    assert not any(row[0]==pytest.approx(.4) for row in home['right']['positions'])
+    assert home['left']['positions'][-1]==home['right']['positions'][-1]==[0.]*7

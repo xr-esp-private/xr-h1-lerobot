@@ -32,8 +32,8 @@ function armHome(){
   if(!homeArmed.value){homeArmed.value=true;homeNote.value='';homeTimer=setTimeout(()=>{homeArmed.value=false},6000);return}
   if(homeTimer)clearTimeout(homeTimer);homeArmed.value=false;homing.value=true;homeNote.value='正在回HOME…'
   homeRequest.value='ret-'+Array.from(crypto.getRandomValues(new Uint8Array(8)),v=>v.toString(16).padStart(2,'0')).join('')
-  api('robot-home','POST',{confirm:true,workspace_clear:true,request_id:homeRequest.value})
-    .then((r:any)=>{homeNote.value=r.already_parked?'当前已在 HOME':r.mode==='planned'?'已按规划路径回到 HOME':'已沿作业轨迹回到 HOME'})
+  api('robot-home','POST',{confirm:true,request_id:homeRequest.value})
+    .then((r:any)=>{homeNote.value=r.already_parked?'当前已在 HOME':'已沿作业轨迹回到 HOME'})
     .catch((e:any)=>{homeNote.value='回HOME失败：'+e.message})
     .finally(()=>{homing.value=false})
 }

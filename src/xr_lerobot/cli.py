@@ -43,6 +43,8 @@ def main():
     parser.add_argument("--role", choices=("trainer", "collector"))
     args = parser.parse_args()
     root = Path(args.root).resolve()
+    if (root / "config/leader-joint-semantics.json").is_file():
+        os.environ["XR_LEROBOT_ROOT"] = str(root)
     if args.command == "init":
         target = root / "config/local.json"
         if not target.exists():

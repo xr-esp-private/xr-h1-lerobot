@@ -1,5 +1,7 @@
 # 同一套代码部署到 PC 与新 H1 板子
 
+现场离线安装和版本回滚见 [LeRobot 离线安装与升级](offline-release.md)。下文为源码开发环境。
+
 平台源码、网页、接口、数据与模型格式共用；`config/local.json` 指定角色。trainer 自动选择 CUDA/CPU 训练和离线推理，collector 开启只读采集/接收模型。H1 当前不运行 CUDA 训练，RK3588 推理性能尚未验证。
 
 | 入库内容 | 每台设备重新生成或单独保存 |

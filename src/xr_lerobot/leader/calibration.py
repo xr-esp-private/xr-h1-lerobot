@@ -8,8 +8,10 @@ NAMES = [f"{side}_joint_{i}" for side in ("left","right") for i in range(1,8)]
 # Same semantic direction contract as xr_arm_console/calibration.py.
 # Kept in sync with the whole-body manual calibration contract; no ROS dependency.
 import json
+import os
 from pathlib import Path
-JOINT_SEMANTICS = json.loads((Path(__file__).resolve().parents[3]/"config/leader-joint-semantics.json").read_text())
+APP_ROOT = Path(os.environ.get("XR_LEROBOT_ROOT", Path(__file__).resolve().parents[3]))
+JOINT_SEMANTICS = json.loads((APP_ROOT/"config/leader-joint-semantics.json").read_text())
 SEMANTICS = [(v['endpoint_a']['label'],v['endpoint_b']['label']) for v in JOINT_SEMANTICS.values()]
 
 

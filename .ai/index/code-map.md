@@ -16,6 +16,7 @@
 - responsibility: CLI/Platform、配置叠加、SQLite对象/任务与幂等、任务清理
 - data: role/config、job、events、var/db；SSE日志由src/xr_lerobot/log_stream.py负责
 - depends: src/xr_lerobot/app.py组装FastAPI；安装/服务入口tools/setup.py与tools/service.py
+- release: tools/release/build_release.py 构建签名离线包；xr_install.py 管理版本/接管/切换；xr_ros_release.py 管理原厂 H1 ROS2 的签名包与 systemd 快照恢复；xr_fleet.py 使用可信台账分发；upgrade.py 提供运行版本和安装互锁。
 - notes: config/local.json为设备本机配置，模板IP不是实际状态；平台环境不导入Torch
 
 ## module: 设备发现、配对与权限
@@ -130,7 +131,7 @@
 ## module: Vue网页与弹窗交互
 - capture-ui: frontend/src/HandheldCapturePanel.vue设置按键、试听、显式准备、本轮状态、手柄操作卡(状态提示+呼吸高亮)与轨迹测试按钮(仅示教臂/联动整机+方向)；CaptureCameraPreview.vue只预览所选相机、隐藏暂停；工作台支持活动侧/同手柄开始结束、固定姿态到位与重试、本轮片段。
 - grip-ui: frontend/src/GripDiagram.vue手柄示意(梅花五键+J7拨轮,bit由标定bitOf解析,按下点亮/呼吸高亮)；HandheldButtonCalibration.vue按键方向标定向导(打开即标定,入口在LeaderSetupWizard"首次对接与完整标定"卡)。
-- traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test,trajectory-test-linked}；trajectory-test 仅示教臂，trajectory-test-linked 读取显式 direction，通过非录制 ROS2 跟随按方向单次回放，/end-session 中止。采集 action traj_forward(HOLDING→GOING_SAFE) 独立。回放共用 _replay_paths 与 CaptureHold.return_to_waypoints，HOME=轨迹首点（倒序），作业姿态=末点（原序）。
+- traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test,trajectory-test-linked}；trajectory-test 仅示教臂，trajectory-test-linked 读取显式 direction，通过非录制 ROS2 跟随按方向单次回放，/end-session 中止。采集 action traj_forward(HOLDING→GOING_SAFE) 独立。回放共用 _replay_paths 与 CaptureHold.return_to_waypoints，HOME=轨迹首点（倒序），作业姿态=末点（原序）；回HOME仅用已录轨迹，缺失/离轨拒绝。单条双臂模式由源侧换算对侧路径及保存目标，未实际到位继续保持待回放。
 - entry: `frontend/src/main.ts`；`frontend/src/App.vue`；`frontend/src/platform-api.ts`；`TransferTaskPanel.vue`与`transfer-tasks.ts`管理传输任务；`DemonstrationExportPanel.vue`选择本机录制生成训练集（后三者均在frontend/src）；training-metrics.ts排除验证日志，避免混入训练曲线。
 - responsibility: SPA入口、/api/v1调用、幂等键、任务弹窗与各功能页面
 - data: 角色/设备/数据集/任务/模型状态、SSE日志、示教/跟随指标

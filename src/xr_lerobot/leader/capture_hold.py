@@ -185,13 +185,10 @@ class CaptureHold:
             try:
                 if not arm.get('connected'): raise ValueError('串口已断开')
                 rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
-                for i,j in enumerate(rows,1): Homing.guard_sample(j,now,index=i)
-                # 2026-10-28 用户要求:回放(RETURNING)允许执行偏差——不暂停等执行、
-                # 也不触发漂移FAULT。2026-10-29 现场修正:卸力(RELEASING)阶段同样
-                # 豁免——力矩渐降手臂下坠是卸力的预期过程(操作者托住),此前下坠
-                # >0.15rad被判"保持位置漂移超限"FAULT,把卸力流程杀死并报
-                # "卸力确认超时"。纯受力保持阶段的漂移保护保留。
-                if a['phase'] not in ('RETURNING','RELEASING') and any(abs(j['raw_rad']-q)>.15 for j,q in zip(rows,a['target'])): raise ValueError('保持位置漂移超限，请托住示教臂')
+                # Homing keeps 5/1.5 N·m. A raised shoulder already needs about 4 N·m,
+                # so hold, replay and in-place release use a higher stall cutoff.
+                for i,j in enumerate(rows,1):
+                    Homing.guard_sample(j,now,index=i,torque_limit=12. if i<=4 else 4.)
                 if now<a.get('next',0): return
                 a['next']=now+.02
                 if a['phase']=='RETURNING':

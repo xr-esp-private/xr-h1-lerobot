@@ -157,7 +157,15 @@ class Store:
 class Platform:
     def __init__(self, root, config=None):
         self.root = Path(root).resolve()
-        self.config = config or json.loads((self.root / "config/local.json").read_text())
+        self.config = dict(config or json.loads((self.root / "config/local.json").read_text()))
+        adopted = os.environ.get("XR_LEROBOT_ADOPT_ROOT")
+        if adopted:
+            legacy_root = Path(adopted)
+            if self.config.get("ros_worker_path") == str(legacy_root / "tools/ros/teleop_ros_worker.py"):
+                self.config.pop("ros_worker_path")
+            legacy_planner = legacy_root.parent / "xr-h1-project/install/setup.bash"
+            if self.config["role"] == "collector" and legacy_planner.is_file():
+                self.config.setdefault("guard_home_ros_setup", str(legacy_planner))
         if self.config["role"] not in ("collector", "trainer"):
             raise ValueError("未知角色")
         self.configured_host = self.config.get("host")

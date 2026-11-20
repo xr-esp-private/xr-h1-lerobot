@@ -1,5 +1,47 @@
 # Active Context
 
+- current(2026-11-20/loosen-operator-gates): 按用户清单去掉联动姿态差 0.1、接入距离 0.35、端点不一致拒绝、HOME 端 0.08、静止轨迹拒绝保存、终点差 0.1 拒绝保存、60 秒/300 点采样上限、回 HOME 的 HOME 端 0.08、保持漂移 0.15。升降容差改为 5cm，头部改为 15°。已装到 .1.5（handheld/work_trajectory/capture_pose/capture_hold）和 .1.100（work_trajectory），实例 c24c1c58 / 9f380c1d。示教臂 query_only，status 0。未发动作。status=awaiting-confirmation.
+
+- current(2026-11-20/home-reuse-replay): 用户要求撤回。整机回 HOME 改走 replay_return 后操作失败，示教臂回 HOME 也坏了。已把 handheld_capture.py 恢复为 .bak-replay-home 的整机回 HOME（robot-return-safe），本地测试同步改回。示教端 .1.5 已是这版，实例 d4ca539b。整机 .1.100 原先仍是共享时间点的 safe_home；已把 work_trajectory.py 与 follow_execution_api.py 同步到运行目录 src 与 site-packages（.bak-home-sync）并重启系统服务，实例 f838f786。整机反馈仍有效，最大臂关节约 0.192 rad，未发动作。status=reverted.
+
+- current(2026-11-20/home-request-size): 整机回 HOME 报「请求过大」。0.02 秒加密超过采集端 driver_bridge 的 64KB 行限制。playback 改为每臂最多 300 点，超长轨迹自动放宽周期。已装到 .1.5 并重启，实例 d4791d7b，示教臂卸力重连。status=awaiting-confirmation.
+
+- current(2026-11-20/robot-home-per-arm): 用户确认后部署。示教臂当时仍在 HOME 附近通电保持，先慢卸力到 status 0，再把分侧就近回 HOME 和 0.02 秒加密装到 .1.5（.bak-home-per-arm）并重启，实例 6cc12d72。query_only 重连，会话 DISABLED，电机卸力。status=awaiting-confirmation.
+
+- current(2026-11-20/robot-home-shared-entry): 用户确认示教臂卸力回位正常：只拖过的左臂倒回，右臂原地。整机回 HOME 时右臂先抬到作业姿态再回去。原因是 safe_home_trajectory 用两侧最大关节差选同一个时间点；只拖左臂时右臂轨迹是镜像，整机右臂仍在 HOME，共享时间点落在作业端，右臂被先拉过去。示教臂卸力走的是分侧就近。结束会话固定播「正在停止采集，请托住示教臂并检查状态」。用户要求先分析，未改。status=diagnosed.
+
+- current(2026-11-20/home-join-when-far): 用户要求部署后重新录制。限位夹紧与离轨仍可回 HOME 已装到 .1.5 rc.2 的 src 与 site-packages（.bak-pose-home），服务已重启，实例 dc2c6beb。示教臂 query_only 重连，status 0，会话 DISABLED。整机仍停在抬起姿态，最大臂关节约 1.863 rad，未发动作。status=awaiting-confirmation.
+
+- current(2026-11-20/save-left-j6-limit): 用户要求越出软件限位的轴等于限位，不能挡住保存。轨迹换算原本就会夹紧；挡住的是 capture_pose.validate_robot_pose 在记录整机当前角时直接抛错。已改为夹紧后返回，定向 3 项通过。未重启 .1.5，当前 ADJUSTING 的 46 点还在内存里。status=awaiting-confirmation.
+
+- current(2026-11-20/linked-trajectory-forward): 用户确认后跑了去作业姿态的整机联动。现场接口把 body 当成查询参数，先给 linked_trajectory_test 补上 dict 注解并重启 .1.5，再 query_only 重连。从 HOME 出发，约 16 秒到 DISABLED，trajectory_test.error 为空，示教臂 HELD。整机与保存作业姿态最大差 0.033 rad。双方现在停在作业姿态，尚未回 HOME、尚未卸力。status=awaiting-confirmation.
+
+- done(2026-11-20/replay-torque-limit): 回放/保持不再用回零 5/1.5 N·m。capture_hold 改用堵转上限 J1–J4 12 N·m、J5–J6 4 N·m。用户 2026-11-20 现场确认抬到作业姿态是要的效果，并自行安全回位。status=done.
+
+- current(2026-11-20/live-pose-chain): 用户同意后仅示教臂正向回放昨天轨迹。约4秒后右臂 guard_sample 报「反馈力矩超出回零预设」，回放停在半路，电机仍保持使能。整机六轴始终停在HOME。随后临时关掉单条示教标志，原地慢卸力，左右 status 回到0，再恢复单条示教。未再回放。status=torque-guard-stopped-replay.
+
+- current(2026-11-19/work-pose-record-always-fails): 用户说作业姿态无论怎么录都不成功，要求诊断、未授权改码。单条调姿保存走 handheld_capture.save_following_pose → _seal_trajectory(validate_path=True)。采样只记卸力侧，且从进入 ADJUSTING 起 60 秒线程直接退出；失败重试不重置 started，之后拖动不再进 _traj。两侧相对首点变化都 ≤0.01rad 时直接拒绝，不看当前姿态。网页一进调姿就把 HOME 种子点当成已在录，闪的是记录键不是切换键。即便采到轨迹，portable_trajectory 仍要求换算终点与整机实测差 ≤0.1rad，而 aligning 只表示保持指令被接受。单侧示教镜像后 work_pose_ready 为 false，开始本段保持禁用。本地镜像/并集时钟修复未部署，60 秒采样仍未处理。status=diagnosed.
+
+- done(2026-11-19/lerobot-0.1.1-rc.2-release): 基线 d9b2eb6 增量构建 0.1.1-rc.2（patch 替换 handheld_capture.py/work_trajectory.py/follow_execution_api.py 与 frontend/dist），签名候选在 var/releases/0.1.1-rc.2。已通过 xr-install upgrade 部署到两台生产设备：示教PC .1.5（trainer，prefix install-tests/fresh）build_id 7a1df63e，整机 .1.100（collector，adopt-root /home/wlab/xr-h1-lerobot）build_id f642ec29；健康接口返回 release_version 0.1.1-rc.2，服务 active，回滚槽位（previous）已保留为 rc.1；未发实机动作，网页/前端 dist 与本地 md5 一致。status=done.
+
+- current(2026-11-19/recorded-only-home-mirrored-pose): 按用户要求移除trainer整机回HOME及collector robot-home的规划与兜底，旧workspace_clear无法启用规划，显式plan_from_current拒绝。单条示教+双臂范围只拖一侧时，按真实轨迹变化（0.01rad抗抖）识别源侧，保存对侧换算轨迹及对应raw/整机六轴目标，附来源；显式left/right范围保留非活动侧。派生目标未实际到位时work_pose_ready为false，保存只保持不触发回放。统一mapped_trajectory使用两侧时间并集，修复49/2截断且保留不等长双方拐点。网页同步提示并显示holding.error。Reviewer通过，后端定向210项、前端30项和构建通过；后端定向日志var/checks/capture-pose-20261119/recorded-only-regression.log。仅本机源码/构建，现场旧姿态未改、未部署、未发动作；之前60秒采样机制尚未处理。status=awaiting-confirmation.
+
+- current(2026-11-19/capture-pose-path-investigation): 用户报告.1.5设置作业姿态保存失败、回HOME路径错误、仅示教臂回放中停。只读检查现网（正在跑裸板测试 fresh/state，源文件SHA与本地一致），最新姿态193255b7于11-18 18:04:27 CST成功保存，左49点右2点/mirrored=false。离线复现封存时未拖右臂的编码器微抖被补成2点，镜像条件失效；robot_park换算取min点数，仅用左前2点，与作业姿态差1.901rad，前端workspace_clear允许改用规划，解释非原轨迹回程。按键方向标定左右一致，当前配置正确，save/start需长按1秒。另确认采样60s静默停止、保存失败后结束会话清临时轨迹继续读旧start_pose、仅示教臂异步hold.error未显示/持久化。实际中停具体故障当前已清，不能定因。现场快照/纯离线复算在var/checks/capture-pose-20261119。未改业务代码、设备配置/姿态或重启服务，未发动作。status=diagnosed-awaiting-fix.
+
+- current(2026-11-18/ros2-native-offline-release): H1 Ubuntu 24.04 ARM64 的 ROS2 Jazzy 原生签名 tar.gz 接入统一 xr-install --component ros2，含独立设备 overlay、只读首装、快照回滚。H1 .1.100 在独立构建目录原生 colcon 八个包，打包版本 0.1.1-rc.1，构建 ID 509b4e675ca3，签名和安装器在 var/releases/ros2-0.1.1-rc.1，定向回归 17 项通过。已上传到 H1 ~/.cache/xr-native-pilot.vmMUHWY4 并通过验签/运行环境预检，原 Driver1 PID 1218，未停服务或发实机动作。首装与回滚等待现场支撑确认，H1 SSH 账号没有免密完整 sudo。status=awaiting-confirmation.
+
+- current(2026-11-18/offline-release): 基线 d9b2eb6 推送并核对 origin/codex/lerobot-release-baseline，安装器改动位于 codex/lerobot-offline-installer。签名候选 0.1.1-rc.1 在 var/releases/0.1.1-rc.1，amd64/arm64 基础包与 CPU/整机 ML 选装在隔离网络验证。已接管示教 PC、整机、训练服务器与 WSL，核对原身份/证书/配置与在线构建哈希，整机 Driver1/网关保持原 PID，示教 PC 到整机 ROS2 只读探针通过，批量复装三端均返回 already-installed。WSL/服务器 ROS2 探针仍未就绪；原 CUDA ML 兼容检查通过，独立 CUDA 选装制品未构建。后端分组 667 通过、13 跳过，前端 30 项通过。日志 var/releases/validation；未发运动。status=awaiting-confirmation.
+
+- current(2026-11-18/linked-trajectory-test-direction): 示教页联动测试走独立 /trajectory-test-linked，按下拉框回 HOME（倒序）或到作业姿态（原序），仅播放已录的活动臂轨迹。沿用安全确认、反馈门禁和 ROS2 跟随停止，跳过采集准备、升降头部恢复及录制。模拟验证双向、单臂范围、起动前取消、回放中停止及禁录，前端构建通过。用户授权后已部署到所有发现的4个设备：示教PC .1.5、整机 .1.100、训练服务器 .1.7（.3.27为同一设备）、本机WSL .1.3（.3.43为同一设备）。校验4端新LeRobot实例及线上网页哈希，整机Driver1/身体网关PID仍1218/723且标定一致，1.5→.1.100只读ROS2探针通过；服务器和WSL该探针当前未就绪，WSL仍显示上次地址.101。发布前修正发送端旧标志判断后7项定向回归通过。发布日志及各端备份在var/deploy/linked-trajectory-20261118（WSL备份在wsl/backup）；未发实机动作。status=awaiting-confirmation.
+
+- current(2026-11-17/linked-trajectory-test-completion): 用户告知ChatGPT做整机联动轨迹测试未完成即额度用尽，要求审查。结论：后端链路完整（linked_trajectory_test→work()分发'linked_test'→_run_linked_test→_finish_linked_test；end_session特判停止；channel上报trajectory_test；前端按钮/方向下拉/停止/报错齐全，dist已重建），但①无任何单元测试（tests/ grep linked 为零）②follow_sender.py新增trajectory_test冻结块漏写兄弟块都有的spec.get('handheld_capture')短路保护，策略源路径capture_channel未绑定即求值→UnboundLocalError，test_act_policy_splits_grippers_through_existing_stream失败（ACT策略跟随会话崩）。已修：补短路保护（follow_sender.py:881），修复后定向95项过，全量652通过/13跳过（2026-11-17本机.venv-agent实测）。功能本体未现场实测、未部署远端。status=code-complete-awaiting-field-test（遗留：联动测试路径无专项单元测试；全批改动未提交git，待用户现场验收后一并提交）。
+
+- done(2026-11-17/ros-worker-network-rebind): 已发布示教PC .1.5（enp2s0）与整机 .1.101（wlan0），启用WSL worker（eth1 .1.3，系统用户服务的30-ros-release.conf指向var/deploy/ros-lan-20261117/wsl/src隔离发布副本）。沿用发现的已认证地址和实际掩码，断网等待；网络变化仅重建DDS worker，旧代次会话和帧作废。隔离服务使用真实Jazzy worker，晚联网4.70秒启动，换地址6.14秒换worker且主实例不变。实际以 .1.5 发起只读探针，目标/ACK端点匹配，motion_sent=false；.1.5 worker 4586→4641、LeRobot实例不变，WSL补充探针也通过。不触发实物动作，整机Driver1和gateway PID保持1246/719。远程备份var/deploy/ros-lan-20261117/backup/code.tar.gz，WSL配置备份同发布目录wsl-backup。两条广泛回归时序用例首轮失败、相关6项单独重跑通过。status=done(用户2026-11-17确认现场通过)。
+
+- current(2026-11-17/lan-address-self-recovery): 已分离无关删除改动，发布服务器 192.168.1.7 用户单元与整机 192.168.1.101 系统单元。训练端在整机更新前经主动扫描将同一配对 .4→.101，事件间隔约5秒，当前双向在线、原 HTTPS 配对可读取36个数据集。截图中的手持采集下拉框仅初始化读设备列表，已改用父组件持续刷新的 peers；Vue 组件验证不重载从 .4 更新 .101、选中 ID 保留。两端线上JS/CSS互相一致，等于发布包；整机 Driver1 和 gateway PID未变化。备份见两端 var/deploy/lan-discovery-20261117-{vSm3KE,live-picker}/backup（vSm3KE 仅服务器启用）。隔离 /24 禁用 mDNS 恢复6.58秒；现场真实关机/换网无需由 agent 自动触发，待用户现场反馈。status=done(用户2026-11-17确认现场通过)。
+
+- current(2026-11-17/deletion-lifecycle-fixes): 已实现删除任务拒绝领取/回执且解除引用，手动重试和删除串行；永久删除重试从未移动的正式目录继续并核实路径消失；导出提前校验并在任务目录暂存，封存后原子发布；启动恢复只续清 model-deleting 中已移出的模型。54项定向、30项前端和14项ML通过；全量642通过、13跳过，3项跟随时序测试失败后单独重跑均通过。只改本机代码，未部署、未重启服务、未清扫现场旧产物。status=done(用户2026-11-17确认现场通过)。
+
 - current(2026-11-11/user-validated-training-and-grasp): 用户确认本轮训练与模型运行测试均无问题，bc7e5a2c…已实机抓取，并要求将 xr-h1-lerobot 当前程序提交 Git。本轮以1.7上线的训练保存、模型管理、训练集分类及相关采集/运行改动为提交范围；本地数据、模型、ONNX中间产物及独立原生ROS仓库未纳入。status=done。
 
 - current(2026-11-11/latest-trainer-1.7): 用户反馈bc7e5a2c…实机已抓取，授权同步1.7。已更新10个差异文件、重启训练服务，验证新网页、删除确认接口、训练就绪和模型/训练集/配置哈希不变；配对保存，发布后从1.7探测1.4暂时离线，未发运动。status=awaiting-confirmation。
