@@ -78,7 +78,9 @@ class Execution:
         return spec
     def begin(self,body,owner,key):
         safe_id(key);spec=self.normalize(body)
-        with self.lock:
+        with self.lock,self.p.lock:
+            from .official_workflow import reject_official_owner
+            reject_official_owner(self.p)
             old=next((s for s in self.p.db.all('follow-execution') if s['owner']==owner and s['key']==key),None)
             if old:
                 if old['spec']!=spec:raise ValueError('幂等键参数冲突')

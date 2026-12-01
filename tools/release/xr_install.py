@@ -129,8 +129,14 @@ def active_database(state):
 
 
 def driver(contract_root):
-    data = json.loads(command('/usr/bin/python3', contract_root / 'tools/driver_bridge.py', 'snapshot',
-                              output=True, timeout=12))
+    import shlex
+    setup = Path(os.environ.get('XR_GATEWAY_SETUP', '/opt/xrlab/ros2/current/ros2/setup.bash'))
+    if not setup.is_file():
+        raise ReleaseError('缺少官方网关 ROS 环境；请设置 XR_GATEWAY_SETUP')
+    shell = ('source /opt/ros/jazzy/setup.bash && source /opt/wlab/robot/setup.bash && source '
+             + shlex.quote(str(setup)) + ' && RMW_IMPLEMENTATION=rmw_zenoh_cpp ROS_DOMAIN_ID=0 /usr/bin/python3 '
+             + shlex.quote(str(contract_root / 'tools/driver_bridge.py')) + ' snapshot')
+    data = json.loads(command('/bin/bash', '-c', shell, output=True, timeout=12))
     state = data['state']
     if data['contract']['calibration_sha256'] != state.get('calibration_sha256'):
         raise ReleaseError('整机磁盘标定与驱动已加载标定不同')
@@ -138,15 +144,14 @@ def driver(contract_root):
 
 
 def check_native(root, idle):
-    for unit in ('xr-arm-driver.service', 'xr-body-gateway.service'):
+    for unit in ('application.service', 'xr-body-gateway.service'):
         if command('systemctl', 'is-active', unit, output=True) != 'active':
             raise ReleaseError(f'整机缺少运行中的 {unit}')
     if not Path('/opt/ros/jazzy/setup.bash').is_file():
         raise ReleaseError('整机缺少系统 ROS2 Jazzy')
     state = driver(root)
-    if (not state.get('calibration_sha256') or not state.get('calibration', {}).get('applied')
-            or state.get('contract_version') != 3 or state.get('stream_protocol') != 1):
-        raise ReleaseError('整机 Driver1 接口或已加载标定不符合要求')
+    if state.get('contract_version') != 3 or state.get('backend') != 'vendor_ros':
+        raise ReleaseError('整机官方网关接口不符合要求')
     if idle:
         commands = state.get('active_commands')
         if (not isinstance(commands, dict) or not {'left', 'right'} <= commands.keys()
@@ -514,6 +519,7 @@ def install(args, prefix, settings, role):
                 if role != 'collector' or not setup.is_file():
                     raise ReleaseError('需指定整机外部 ROS 工作空间的 setup.bash')
                 config['guard_home_ros_setup'] = str(setup)
+                config['gateway_ros_setup'] = str(setup)
             atomic_write(config_path, canonical(config))
         if document(config_path)['role'] != role:
             raise ReleaseError('持久配置角色不匹配')

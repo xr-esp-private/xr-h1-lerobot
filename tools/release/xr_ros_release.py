@@ -20,23 +20,20 @@ SYSTEMD = Path('/etc/systemd/system')
 CALIBRATION = Path('/etc/xr-arm/arm-calibration.json')
 DEVICE = Path('/etc/xrlab/device.json')
 CONFIG = Path('/etc/xrlab/robot-config.json')
-DBUS_RULE = Path('/etc/dbus-1/system.d/com.xiaorgeek.XrArm.Driver1.conf')
 POLKIT_RULE = Path('/etc/polkit-1/rules.d/49-xr-arm-console.rules')
 DRIVER = 'xr-arm-driver.service'
 CONSOLE = 'xr-arm-console.service'
 GATEWAY = 'xr-body-gateway.service'
 LEROBOT = 'xr-lerobot.service'
-OBSERVING = ('xr-arm-can.service', DRIVER, GATEWAY, CONSOLE)
-OPERATING = (*OBSERVING, 'xr-bodycontrol.service', 'xr-vendor-base.service')
+OBSERVING = (GATEWAY, CONSOLE)
+OPERATING = OBSERVING
 GAMEPAD = 'xr-arm-gamepad.service'
-CALIBRATION_UNITS = ('xr-arm-calibration-apply.service', 'xr-arm-calibration-rollback.service')
+CALIBRATION_UNITS = ()
 NATIVE = (*OPERATING, GAMEPAD, *CALIBRATION_UNITS)
-VENDOR = ('x1.service', 'base_tracking.service', 'application.service')
+VENDOR = ('x1.service', 'application.service')
 GROUP = (*NATIVE, *VENDOR, LEROBOT)
-DRIVER_PATH = 'ros2/lib/xr_arm_driver/xr_arm_driverd'
+DRIVER_PATH = 'ros2/lib/xr_motion_guard/motion_guard'
 CONSOLE_PATH = 'ros2/share/xr_arm_console/web/static/console-vue'
-BUS = 'com.xiaorgeek.XrArm.Driver1'
-BUS_PATH = '/com/xiaorgeek/XrArm/Driver1'
 ROS_SETUP = Path('/opt/ros/jazzy/setup.bash')
 FACTORY_SETUP = Path('/opt/wlab/robot/setup.bash')
 ENABLED = ('enabled', 'disabled', 'static', 'not-found', '')
@@ -61,7 +58,7 @@ def vendor_gate(unit):
 
 
 def system_files():
-    return (CONFIG, DEVICE, DBUS_RULE, POLKIT_RULE,
+    return (CONFIG, DEVICE, POLKIT_RULE,
             *(SYSTEMD/unit for unit in NATIVE),
             *(SYSTEMD/(unit+'.d') for unit in NATIVE),
             *(vendor_gate(unit) for unit in VENDOR))
@@ -79,9 +76,11 @@ def lerobot_health():
 
 
 def driver_state():
-    wire = command('/usr/bin/busctl', '--system', '--json=short', 'call',
-                   BUS, BUS_PATH, BUS, 'GetState', output=True, timeout=6)
-    return json.loads(json.loads(wire)['data'][0])
+    import shlex
+    setup=PREFIX/'current/ros2/setup.bash'
+    script="from xr_motion_guard.gateway_client import GatewayClient; import json; c=GatewayClient(); print(json.dumps(c.state())); c.close()"
+    shell='source /opt/ros/jazzy/setup.bash && source /opt/wlab/robot/setup.bash && source '+shlex.quote(str(setup))+' && RMW_IMPLEMENTATION=rmw_zenoh_cpp ROS_DOMAIN_ID=0 python3 -c '+shlex.quote(script)
+    return json.loads(command('/bin/bash','-c',shell,output=True,timeout=12))
 
 
 def idle_state(state):
@@ -111,7 +110,7 @@ def interlock(stack, states):
             raise ReleaseError('LeRobot 当前实例没有切换互锁')
         if not readiness.get('ready'):
             raise Busy('LeRobot 正忙 ' + ', '.join(readiness['blockers']))
-    if states[DRIVER]['active'] == 'active':
+    if states[GATEWAY]['active'] == 'active':
         idle_state(driver_state())
     if states[CONSOLE]['active'] == 'active':
         if json.loads(http(8088, '/api/lift/status')).get('busy') is not False:
@@ -136,11 +135,12 @@ def verify_slot_runtime(slot):
     shell = r'''
 set -e
 source /opt/ros/jazzy/setup.bash
+source /opt/wlab/robot/setup.bash
 source "$1/ros2/setup.bash"
 test "$(ros2 pkg prefix xr_arm_console)" = "$1/ros2"
 test "$(ros2 pkg prefix xr_motion_guard)" = "$1/ros2"
-ldd "$1/ros2/lib/xr_arm_driver/xr_arm_driverd"
-python3 -c 'import flask, gi, numpy, rclpy, yaml; from xr_arm_msgs.msg import ArmStatus'
+test -f "$1/ros2/share/xr_motion_guard/package.xml"
+python3 -c 'import flask, numpy, rclpy, yaml; from xr_arm_msgs.msg import ArmStatus; from xr_arm_msgs.srv import ArmBackendCall; from control_msgs.action import FollowJointTrajectory; from xr_motion_guard.gateway_client import GatewayClient'
 '''
     output = command('/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
                      '/bin/bash', '--noprofile', '--norc', '-c', shell, 'xr-check', slot,
@@ -207,8 +207,6 @@ def restore_files(folder):
 
 def reload_units():
     system('daemon-reload')
-    command('/usr/bin/busctl', '--system', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus',
-            'org.freedesktop.DBus', 'ReloadConfig', timeout=10)
 
 
 def renderer(text, root, config, observe=None):
@@ -220,10 +218,9 @@ def renderer(text, root, config, observe=None):
         text = text.replace('/var/lib/xrlab/data', str(observe/'data'))
         text = text.replace('/var/lib/xr-arm/calibration', str(observe/'calibration'))
         text = text.replace('--host 0.0.0.0', '--host 127.0.0.1')
-        text = text.replace('ROS_DOMAIN_ID=0', 'ROS_DOMAIN_ID=213')
+        text = text.replace('ROS_DOMAIN_ID=213', 'ROS_DOMAIN_ID=0')
         text = text.replace('[Service]\n',
-                            '[Service]\nEnvironment=ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST\n'
-                            'Environment=ROS_DOMAIN_ID=213\n', 1)
+                            '[Service]\nEnvironment=ROS_DOMAIN_ID=0\n', 1)
     return text.encode()
 
 
@@ -240,10 +237,7 @@ def write_integration(slot, transaction, overlay, observe):
             template = template.replace('[Unit]\n',
                 f'[Unit]\nConditionPathExists={observe}/enable-control\n', 1)
         atomic_write(SYSTEMD/name, renderer(template, root, config, observe), 0o644)
-    for name in VENDOR:
-        gate = '[Unit]\nConditionPathExists=/run/xrlab-vendor-recovery\n'
-        atomic_write(vendor_gate(name), gate.encode(), 0o644)
-    atomic_write(DBUS_RULE, (slot/'integration/dbus'/DBUS_RULE.name).read_bytes(), 0o644)
+    # Factory services own hardware and remain enabled/running.
     atomic_write(POLKIT_RULE, (slot/'integration/polkit'/POLKIT_RULE.name).read_bytes(), 0o644)
     reload_units()
 
@@ -263,19 +257,16 @@ def enable_loaded(names, verb):
 
 def observe_state(state, pilot):
     idle_state(state)
-    if state.get('contract_version') != 3 or state.get('stream_protocol') != 1:
-        raise ReleaseError('Driver1 不符合当前 LeRobot 的执行流合同')
-    if pilot and (state.get('mode') != 'observe_only' or state.get('calibration', {}).get('command_ready') is not False):
-        raise ReleaseError('Driver1 未进入预期的无标定观察模式')
-    for key, count in (('joints', 14), ('grippers', 2)):
-        samples = state.get(key) or []
-        if len(samples) != count or any(sample.get('valid') is not True for sample in samples):
-            raise ReleaseError(f'Driver1 未取得 {count} 项 {key} 有效反馈')
+    if state.get('backend')!='vendor_ros':raise ReleaseError('需要官方机械臂网关')
+    for key,count in (('joints',14),('grippers',2)):
+        samples=state.get(key,[])
+        if len(samples)!=count or any(v.get('valid') is not True for v in samples):
+            raise ReleaseError('原厂反馈未就绪: '+key)
 
 
 def driver_exe(pid=None):
     if pid is None:
-        pid = int(property_of(DRIVER, 'MainPID'))
+        pid = int(property_of(GATEWAY, 'MainPID'))
     return str(Path(f'/proc/{pid}/exe').resolve(strict=True)) if pid else None
 
 
@@ -288,13 +279,13 @@ def check_live(slot, pilot):
             raise ReleaseError(f'实际加载的单元不匹配 {unit}')
         if property_of(unit, 'DropInPaths'):
             raise ReleaseError(f'检测到意外的单元覆盖 {unit}')
-    for unit in (CONSOLE, GATEWAY) if pilot else (CONSOLE, GATEWAY, 'xr-vendor-base.service'):
+    for unit in (CONSOLE, GATEWAY):
         if str(PREFIX/'current/ros2/setup.bash') not in property_of(unit, 'ExecStart'):
             raise ReleaseError(f'未从签名包启动 {unit}')
-    if driver_exe() != str(slot/DRIVER_PATH):
-        raise ReleaseError('Driver1 仍在使用其他运行目录')
-    if any(property_of(name, 'ActiveState') == 'active' for name in VENDOR):
-        raise ReleaseError('原厂冲突服务处于运行状态')
+    if property_of(GATEWAY,'ActiveState')!='active':
+        raise ReleaseError('官方网关未运行')
+    if any(property_of(name, 'ActiveState') != 'active' for name in VENDOR):
+        raise ReleaseError('原厂机械臂或整机服务未运行')
     if pilot and any(property_of(name, 'ActiveState') == 'active'
                      for name in (*[unit for unit in NATIVE if unit not in OBSERVING], LEROBOT)):
         raise ReleaseError('观察验收期间仍有整机或上层控制来源')
@@ -318,7 +309,7 @@ def check_live(slot, pilot):
         if http(8088, path.decode()) != (slot/CONSOLE_PATH/relative).read_bytes():
             raise ReleaseError('8088 实际网页资源与签名包不一致')
     return {'mode':latest['mode'], 'driver_executable':driver_exe(),
-            'stream_protocol':latest['stream_protocol'], 'joints':14, 'grippers':2, 'motion_sent':False}
+            'stream_protocol':latest.get('stream_protocol',0), 'joints':14, 'grippers':2, 'motion_sent':False}
 
 
 def wait_for(probe):
@@ -334,6 +325,11 @@ def wait_for(probe):
 
 def restore(transaction):
     previous = document(transaction/'snapshot.json')
+    if previous.get('saved_paths') != [str(p) for p in system_files()]:
+        raise ReleaseError('旧控制栈快照不支持官方网关回滚')
+    prior = previous.get('previous')
+    if prior and document(Path(prior['slot'])/MANIFEST).get('arm_backend') != 'vendor_ros':
+        raise ReleaseError('迁移前版本不支持官方网关回滚')
     states = {unit:unit_state(unit) for unit in GROUP}
     stop_loaded(states, (LEROBOT, *NATIVE))
     enable_loaded(NATIVE, 'disable')
@@ -347,7 +343,7 @@ def restore(transaction):
     active = [name for name in (*NATIVE, *VENDOR) if record['states'][name]['active'] == 'active']
     if active:
         system('start', *active)
-    if record['states'][DRIVER]['active'] == 'active':
+    if record['states'][GATEWAY]['active'] == 'active':
         def healthy():
             idle_state(driver_state())
             if driver_exe() != record['driver_executable']:
@@ -370,6 +366,7 @@ def stage_archive(args, temp):
         raise ReleaseError('需要 ROS2 安装包和 --trust-key')
     candidate = temp/'candidate'
     meta = verify_archive(args.bundle, args.trust_key, candidate, schema=ROS_SCHEMA)
+    if meta.get('arm_backend')!='vendor_ros':raise ReleaseError('拒绝旧Driver安装包；需要vendor_ros制品')
     verify_slot_runtime(candidate)
     return candidate, meta
 
@@ -381,14 +378,15 @@ def activate(args, previous):
         if not overlay.is_file():
             raise ReleaseError('首次安装需要本机 --device-config')
         pilot = args.observe_only or bool(previous and previous['observe_only'])
-        if not pilot and not CALIBRATION.is_file():
-            raise ReleaseError('未找到本机标定。只读首装请使用 --observe-only')
         states = {unit:unit_state(unit) for unit in GROUP}
         if any(item['enabled'] not in ENABLED or item['active'] not in ('active','inactive','failed')
                for item in states.values()):
             raise ReleaseError('存在未支持的单元启用状态或服务正在变化')
-        if any(states[name]['active']=='active' for name in VENDOR):
-            raise Busy('原厂控制服务处于运行状态，请先现场确认空闲并停用')
+        if any(states[name]['active']!='active' for name in VENDOR):
+            raise Busy('需要原厂application和x1正常运行')
+        for unit in (DRIVER, 'xr-arm-can.service', 'xr-bodycontrol.service', 'xr-vendor-base.service'):
+            if property_of(unit,'ActiveState')=='active' or property_of(unit,'UnitFileState') in ('enabled','enabled-runtime','linked','linked-runtime','alias'):
+                raise Busy('旧控制栈仍在运行或开机启用，需先完成维护迁移：'+unit)
         if Path('/run/xrlab-vendor-recovery').exists():
             raise ReleaseError('原厂恢复标志仍存在')
         slot = PREFIX/'versions'/meta['build_id']
@@ -422,14 +420,13 @@ def activate(args, previous):
                         os.chown(path,user.pw_uid,user.pw_gid)
                 # ProtectSystem=strict permits writing only the state paths for
                 # the console; calibration file remains absent.
-            snapshot(transaction, states, previous, driver_exe() if states[DRIVER]['active']=='active' else None)
+            snapshot(transaction, states, previous, driver_exe() if states[GATEWAY]['active']=='active' else None)
             if pilot and (transaction/'backup').exists():
                 (transaction/'backup').chmod(0o700)
             atomic_write(PREFIX/'pending.json', canonical({'transaction':str(transaction)}))
             try:
-                stop_loaded(states, (LEROBOT, GAMEPAD, CONSOLE, GATEWAY, 'xr-vendor-base.service',
-                                     'xr-bodycontrol.service', DRIVER, 'xr-arm-can.service'))
-                enable_loaded((*NATIVE, *VENDOR, *((LEROBOT,) if pilot else ())), 'disable')
+                stop_loaded(states, (LEROBOT, GAMEPAD, CONSOLE, GATEWAY))
+                enable_loaded((*NATIVE, *((LEROBOT,) if pilot else ())), 'disable')
                 switch(PREFIX/'current', slot)
                 write_integration(slot, transaction, overlay, observe)
                 active = OBSERVING if pilot else (*OPERATING, GAMEPAD)
@@ -458,7 +455,7 @@ def run_cli(args):
             raise ReleaseError('LeRobot 安装选项不能用于 ROS2 驱动包')
         if args.action == 'status':
             path = PREFIX/'active.json'
-            pid = int(property_of(DRIVER, 'MainPID'))
+            pid = int(property_of(GATEWAY, 'MainPID'))
             result = {'component':'ros2','release':document(path) if path.is_file() else None,
                       'driver_pid':pid,'pending':(PREFIX/'pending.json').exists()}
             try:

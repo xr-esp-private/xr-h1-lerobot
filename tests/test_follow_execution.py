@@ -209,7 +209,7 @@ def test_system_bridge_partial_rejection_halts_both_sides(monkeypatch):
     module_spec=importlib.util.spec_from_file_location('bridge',root/'tools/driver_bridge.py')
     bridge=importlib.util.module_from_spec(module_spec);module_spec.loader.exec_module(bridge)
     profile=json.dumps({'applied':True,'joints':{n:{'direction':1,'motor_reference_rad':0} for n in JOINT_NAMES}}).encode()
-    state={'contract_version':3,'stream_protocol':1,'calibration_sha256':hashlib.sha256(profile).hexdigest(),
+    state={'backend':'vendor_ros','coordinate_space':'logical_joint','execution_limits':{'maximum_effort_nm':1},'calibration':{'command_ready':True},'contract_version':3,'stream_protocol':1,'calibration_sha256':hashlib.sha256(profile).hexdigest(),
         'joints':[{'side':side,'index':i,'valid':True,'feedback_age_us':0,'joint_position_rad':0,'rated_effort_nm':1} for side in ('left','right') for i in range(1,8)]}
     monkeypatch.setattr(Path,'read_bytes',lambda path:profile)
     calls=[]
@@ -223,7 +223,7 @@ def test_system_bridge_partial_rejection_halts_both_sides(monkeypatch):
     assert [v[2][0] for v in calls if v[0]=='Halt']==['test-left','test-right']
     assert next(v[1] for v in calls if v[0]=='BeginJointStream')=='(ssa(yddd)u)'
     state['calibration_sha256']='changed'
-    with pytest.raises(ValueError,match='已加载版本不同'):bridge.stream_operation(Backend(),{'operation':'snapshot'})
+    assert bridge.stream_operation(Backend(),{'operation':'snapshot'})['contract']['calibration_sha256']=='changed'
 
 
 def test_rehearsal_observation_never_opens_system_driver(tmp_path,monkeypatch):

@@ -18,7 +18,7 @@ class Backend:
  def __init__(self):self.calls=[]
  def call(self,method,signature=None,values=()):
   self.calls.append(method)
-  if method=='GetState':return (json.dumps({'contract_version':3,'stream_protocol':1,'stream_velocity_protocol':1,'calibration_sha256':hashlib.sha256(raw).hexdigest(),
+  if method=='GetState':return (json.dumps({'backend':'vendor_ros','coordinate_space':'logical_joint','execution_limits':{'maximum_effort_nm':1},'calibration':{'command_ready':True},'contract_version':3,'stream_protocol':1,'stream_velocity_protocol':1,'calibration_sha256':hashlib.sha256(raw).hexdigest(),
    'joints':[{'side':n.split('_')[0],'index':int(n[-1]),'joint_position_rad':0,'rated_effort_nm':1,'valid':True,'feedback_age_us':0} for n in names]}),)
   return (True,'ok','')
 b=Backend()
@@ -33,3 +33,25 @@ print('stdlib-only bridge begin/update/finish passed with fake backend')
 '''
     result=subprocess.run([sys.executable,'-S','-c','BRIDGE='+repr(str(root/'tools/driver_bridge.py'))+'\n'+script],capture_output=True,text=True)
     assert result.returncode==0,result.stderr
+
+
+def test_system_driver_waits_for_worker_before_command_timeout(tmp_path,monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from xr_lerobot import follow_driver
+    root=tmp_path
+    (root/'var/logs').mkdir(parents=True)
+    setup=root/'setup.bash';setup.write_text('')
+    monkeypatch.setenv('XR_GATEWAY_SETUP',str(setup))
+    original=follow_driver.subprocess.Popen
+    commands=[]
+    worker="import time,json,sys; time.sleep(.3); print(json.dumps({'ready':True}),flush=True); line=sys.stdin.readline(); print(json.dumps({'ok':True,'result':{'snapshot':True}}),flush=True); sys.stdin.read()"
+    def launch(command,**kwargs):
+        commands.append(command)
+        return original([sys.executable,'-u','-c',worker],**kwargs)
+    monkeypatch.setattr(follow_driver.subprocess,'Popen',launch)
+    driver=follow_driver.SystemDriver(SimpleNamespace(root=root,var=root/'var',config={}))
+    try:
+        assert driver.call('snapshot',timeout_s=.2)=={'snapshot':True}
+        assert '--ready-handshake' in commands[0][-1]
+    finally:driver.close()

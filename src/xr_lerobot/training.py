@@ -146,6 +146,9 @@ def train(p, job):
     spec = job["spec"]
     dataset = p.var / "datasets" / safe_id(spec["dataset_id"])
     manifest = json.loads((dataset / "manifest.json").read_text())
+    if manifest.get('engine') == 'onero-official-0.6.1':
+        from .official_training import train as native_train
+        return native_train(p, job)
     info = json.loads((dataset / "lerobot/meta/info.json").read_text())
     if manifest["category"] != "trainable" or "action" not in info["features"]:
         raise ValueError("数据不可训练")
@@ -209,6 +212,9 @@ def infer(p, job):
     spec = job["spec"]
     model = p.var / "models" / safe_id(spec["model_id"])
     manifest = json.loads((model / "manifest.json").read_text())
+    if manifest.get('engine') == 'onero-official-0.6.1':
+        from .official_training import infer as native_infer
+        return native_infer(p, job)
     if manifest.get("policy") not in ('act','act-smoke','smolvla'):
         raise ValueError("该推理入口需要 ACT 或 SmolVLA 模型")
     for file in manifest["files"]:
@@ -230,6 +236,9 @@ def install_model(p, body):
     mid = safe_id(body["model_id"])
     folder = p.var / "models" / mid
     manifest = json.loads((folder / "manifest.json").read_text())
+    if manifest.get('engine') == 'onero-official-0.6.1':
+        from .official_training import install
+        return install(p, mid)
     validate_manifest(manifest)
     if manifest.get("kind") != "model":
         raise ValueError("不是模型包")

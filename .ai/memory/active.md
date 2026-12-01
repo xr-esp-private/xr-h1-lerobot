@@ -1,5 +1,38 @@
 # Active Context
 
+- current(2026-12-01/official-local-ros-workflow): 接续2026-11-30未完工作。前序已完成T05(official_training/official_policy/official_ml_worker/official_policy_worker及training/model_management分支，var/checks/official-training-061/latest-acceptance.json ok=true)与T06训练/模型UI。本轮补齐T06余项与打包配置：①OfficialWorkflowPanel.vue接入CaptureCameraPreview相机预览（支持collector本机或选择已配对整机），App.vue数据中心与模型表区分官方(onero-official-0.6.1)/传统及显示owner主机；②tools/release/build_release.py纳入official_*.py工作脚本与official-runtime.example.json；③本机config/local.json更新为192.168.3.46/eth5并配置official_runtime(domain 0, rmw_fastrtps_cpp)与official_ml(.venv-official)。验证：pytest 251 passed (test_official_*, platform, leader, follow_execution, ros_release, bridge_isolation)、frontend vue-tsc+vite build通过、official_runtime_probe实测ok=true (lerobot 0.6.1, onero_h1 0.2.5)。未完成/阻塞：tools/official_ros_acceptance.py在本机WSL2 loopback上因跨进程8KB CompressedImage UDP包未送达超时；192.168.3.51当前8092仍为旧版collector且SSH公钥无权限、7447 Zenoh未开放，本机无arm_record_node，需后续部署3.51与示教机并现场联调。status=awaiting-confirmation。
+
+
+- current(2026-11-30/source-version-not-proven-latest): 用户担忧3.204源码过旧影响零重力。只读确认无.git、package0.0.0、源码mtime2025-10-14（非权威版本）、CMakeCache旧路径/home/woan，不能证明最新/对应安装二进制。确有RBDL InverseDynamics补偿；已固定核验的官方包则CalTotalTorque路径，不保证同手感。GitHub最新HEAD查询HTTP失败，未声称核对到今日最新。status=version-audit-only，无动作/无代码改动；next=优先取得选定官方运行时匹配源码/动力学参数，旧源仅定位入口，不直接覆盖。用户录制轨迹/按钮/流程保留。
+
+
+- current(2026-11-30/trainer-204-full-arm-record-source): 用户提供示教电脑3.204。SSH公钥匹配原3.49，机器d5ce6a4d...；已在/home/wlab/robot_ws/src/armcontrol找到完整1093行arm_record_node.cpp（ba2b6c57...），只读下载构建/头/模型等10文件到相邻ROS var/checks/arm-record-source-search-20261130/trainer-project。20分支922-930入队默认restore、944 start=true，与独立补偿710/730可拆；构造211-228仍自动使能/失能，21退出回零需一并处理。源码版本与在线包不同，未编译/部署/运行；status=source-found-analysis-only。next=按已有录制轨迹准备/返回+原位补偿设计，不用MoveIt，按钮/录制保留，USB单一控制者。详见相邻ROS docs/plan/arm-record-node-source-audit-20261130.md最新顶段。
+
+
+- current(2026-11-30/arm-record-source-found-excerpts): 用户要求找官方源码、跳过默认restore只进入遥操补偿；去作业姿态明确用已有录制轨迹，不用MoveIt，保留手持按钮/自有录制。公开6仓默认分支及机器人3.53扫描未找到完整arm_record_node.cpp；本地历史核查保存旧源码摘录：909判20、922-930入队双restore、944 start_=true，662起补偿控制710 InverseDynamics。当前包静态结构相符但版本未完整匹配；不可宣称已拿到最新版完整工程/现成skip参数。报告相邻ROS docs/plan/arm-record-node-source-audit-20261130.md；status=source-audit-only，未改运行代码/无动作。next=示教电脑原robot_ws工程或厂家匹配源，拆原位补偿与默认动作并用自有轨迹准备，模式/按钮单USB所有者。
+
+
+- current(2026-11-30/replace-teleop-default-restore): 用户要求去自定义作业姿态避桌，同时保持官方遥操。方案末项明确拆开官方20触发的restore与原位补偿；没有已核实skip_restore参数，需匹配C++源码或厂商接口，不能只改Python/remap。机器人准备段由官方场景纳入桌子后规划，需核实场景接口和控制/规划模型坐标一致；保持自有按钮/分段录制及无跳变接管。status=proposal-only，无运行代码修改/场景写入/动作；不能宣称当前规划已检测桌子。
+
+
+- current(2026-11-30/teleop-gravity-capture-plan): 用户要求保留自定义作业姿态、手柄按钮和自有采集，只绑定官方驱动，并引入官方进入遥操自动重力补偿。新IP3.53已同步ROS.env并只读核验原machine-id/公钥；未进入模式。方案新增主臂GRAVITY_COMPENSATION/固定保持/自定义返回独立状态；现有CaptureHold.release最终disable不等于补偿。官方20会启动进入动作，不能绑到每段开始；主臂单写者必须同时提供按钮/模式/返回接口，预编译包尚未证明完整合同。status=proposal-only，方案在相邻ROS docs/plan/lerobot-official-driver-plan.md末项；不使用官方录制CLI，不写journal已解决。
+
+
+- current(2026-11-27/official-installer-source-audit): 用户要求核对官方一键部署并适配现有逻辑，强调不大改界面。仅本地下载/静态核对setup08a1439d与adapter e93a71c1(0.2.5)，方案补充在相邻ROS仓docs/plan/lerobot-official-driver-plan.md。当前源码固定16维interleaved（修正手册state17），我们16维末尾两爪需显式重排；默认连接自动起arm_record_node，必须与现有Reader互斥，passive不代表全链路只读。部署脚本可能复用激活venv并改Zenoh/.bashrc，未执行。status=proposal-only，19文件SHA/AST通过，无安装/运行代码修改/重启/动作；next=保留现有UI/HTTP与Reader，接官方原生流后台，后续再评估官方主臂ROS后端。
+
+
+- current(2026-11-27/official-native-lerobot-plan): 用户确认控制台回零“可以了”，转向LeRobot并明确“先给我方案”。方案位于相邻xr-h1-ros2/docs/plan/lerobot-official-driver-plan.md：保留平台/主臂/训练，迁移vendor_joint观测/16维数据与原生流式会话，经现有gateway调用官方record_data；回零/指定起点走官方规划。现有bridge虽已用GatewayClient，但logical_joint/旧标定与stream门禁仍不兼容native。公开官方适配器文档0.6.1，本地vendor LeRobot源码0.5.2，不能整套覆盖环境。status=proposal-only，未实施/未部署/无动作；next=用户选定方案后只读T0→原生流T1，旧数据/权重保留。实时record_data不冒充MoveIt碰撞规划。其余历史未完成任务不自动重启。
+
+
+- current(2026-11-25/vendor-native-jog): 用户要求开放动作，先调通xr-arm-console。已部署3.51标定页顶部官方关节微调(J1-J7两侧、单次0.5/1/2度、官方倍率1/3/5%、停止)，native能力独立于旧logical；不伪造confirmed/verified，旧轨迹/卸力/保持/LeRobot流式仍关闭。策略取实际armcontrol_node限位并绑定machine-id+原厂文件SHA；健康/新鲜反馈/静止/全局busy/5s期限/.003rad到位、取消IDtombstone+stop_fence。native HTTP intent+confirm+字段白名单；浏览器HTTP环境crypto ID兼容；失焦离页取消本ID。411全回归+最新32补测通过；真实Chrome按钮交互0脚本异常，全部3个操作请求mock拦截，实机运动转发0；GET enabled/ready左右均true。原厂PID1823/1830未变。报告相邻var/deploy/h1-20261125/native-control-acceptance.md。status=awaiting-confirmation（界面和链路已启用，待用户手动运动效果确认）。
+- current(2026-11-25/vendor-gateway-migration): 11/24本地迁移测试后，用户授权部署原厂H1，IP1.101→3.36→3.51，machine-id f07720afdef840a5ab3b86736b0ded07。已部署网关/控制台/手柄遥测/LeRobot，8088/8092健康和HTML+JS哈希核验通过；14关节2爪反馈新鲜；SystemDriver隔离ROS worker只读snapshot通过(vendor_joint/valid=false/stream0为未映射预期)。原厂application/x1本次前后PID1823/1830未变，NRestarts0。修复首次源码部署data目录、补joy_linux及几何依赖、worker独立15秒ready握手，业务超时不变；相关107+部署21回归、新握手2通过，Reviewer无P0/P1。配置h1-f07720af后续已单独开放原生点动、body仍observe，旧坐标与执行物理合同未实机验收；未发运动/卸力/freedrive、未git提交。新机可选ML环境.venv-lerobot/模型未安装，不将网页上线视为模型运行已就绪。报告相邻xr-h1-ros2/var/deploy/h1-20261125/acceptance.md，迁移说明docs/plan/vendor-gateway-migration.md。status=awaiting-confirmation（已部署待用户现场反馈）。
+
+- current(2026-11-24/pi05-formal-training): 用户授权1.7正式微调并评估。运行目录`/home/xrrobot/pi05-formal-20261124-01`，脚本`var/checks/pi05-formal-20261124-01/formal_pi05.py`；复用上次隔离venv与官方base，fresh训练不接20步smoke。两sealed黑色色块数据3298帧/35原录制，train2201/23源、val460/5源、test637/7源（沿用此前holdout，绝不选模）。最多10epoch=5510updates，batch1累积4，warmup100+cosine，val每epoch源均衡125点，min4epochs后patience3提前停；保存各epoch全权重/优化器。CPU缓存精确官方预处理并预测一致性检查。runner.py依次新进程fit→evaluate；最终全test对比base/holdstate、1/10/50步有效目标、活动关节角度/爪误差与源bootstrap。status=in-progress；读status.json、fit.log、runner-error.json确认进度，不重复启动，不发实机动作。
+
+- current(2026-11-24/pi05-low-memory-acceptance): 1.7独立实验目录`/home/xrrobot/pi05-lowmem-real-20261124`，本地脚本/报告`var/checks/pi05-real-20261124/`。官方pi05_base revision22c30e5b、14.47GB完整SHA已核验；公开Google tokenizer与20条真实提示一致。真实442b8e3f数据按原录制拆2344训练/637留出帧，只算训练统计；冻结VLM/BF16/检查点/batch1累积4完成20次AdamW更新、80真实样本，allocated峰值12498MiB。完整权重9.35GB+优化器保存，首轮配置缺type，经独立venv pin draccus0.10.0及显式type=pi05修复（权重SHA不变），随后新进程离线813/813严格重载、动作输出差0，恢复优化器20→21步验证通过（额外一步不保存）。`pipeline-status.json`最终PASS，初次失败留attempts/；现有Torch/NumPy超LeRobot包上界但本固定流程实测通过，非全库兼容承诺。源数据哈希不变、生产服务PID298084未变、未发实机动作。status=awaiting-confirmation（技术验收报告已输出，20步不代表收敛或实机成功率）。
+
+- current(2026-11-23/jetson-inference-service): 分支 jetson-inference-service。整机页面保留，新增无网页推理服务、整机桥和 Orin 安装脚本。Orin DHCP 地址变化时，整机在 orin0 上按 MAC 嗅探并写回 local.json，计算板改绑当前内网地址。未在板上执行安装，未改运行中的设备。status=awaiting-confirmation.
+
 - done(2026-11-20/ros2-0.1.1-rc.2): xr-h1-ros2 whole-body 已是 origin 上的 af1440e；未推送的是本地改动。已提交 2e022fb（头部俯仰方向和签名打包）并推送，标签 0.1.1-rc.2。在 H1 上独立 colcon，签名包 var/releases/ros2-0.1.1-rc.2，构建 9553e5fa，未安装、未停服务。status=done.
 
 - done(2026-11-20/release-0.1.1-rc.3): 提交 3ae073d 已推到 origin/codex/lerobot-offline-installer，标签 0.1.1-rc.3。签名包在 var/releases/0.1.1-rc.3，amd64-trainer 与 arm64-collector，公钥与 rc.2 相同。尚未安装到现场设备。status=done.

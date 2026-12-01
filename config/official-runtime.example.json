@@ -1,0 +1,14 @@
+{
+  "official_runtime": {
+    "python": "/path/to/xr-h1-lerobot/.venv-official/bin/python",
+    "ros_setup": "/opt/ros/jazzy/setup.bash",
+    "ros_domain_id": 0,
+    "rmw_implementation": "rmw_zenoh_cpp",
+    "arm_node_executable": "/home/wlab/robot-h1/install/armcontrol/lib/armcontrol/arm_record_node",
+    "arm_node_sha256": "REPLACE_WITH_VERIFIED_OFFICIAL_BINARY_SHA256"
+  },
+  "official_ml": {
+    "python": "/path/to/xr-h1-lerobot/.venv-official/bin/python",
+    "device": "auto"
+  }
+}

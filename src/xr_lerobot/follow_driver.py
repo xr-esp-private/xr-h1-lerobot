@@ -1,7 +1,10 @@
-"""Execution backends. Only SystemDriver may reach the existing Driver1 writer."""
+"""Execution backends. Only SystemDriver may reach the existing 官方网关 writer."""
 # 注意:driver_bridge 以 python -S 运行并导入本模块的vector——顶层只能用标准库,
 # httpx/math/base64 等在需要它们的函数内延迟导入。
 import json
+import os
+import shlex
+from pathlib import Path
 import select
 import subprocess
 import threading
@@ -20,17 +23,30 @@ class SystemDriver:
 
     def call(self,operation,timeout_s=3,**body):
         with self.lock:
-            if self.closed:raise ValueError("Driver1桥接已关闭")
+            if self.closed:raise ValueError("官方网关桥接已关闭")
             if self.proc is None:
                 self.err=(self.p.var/'logs/follow-bridge.log').open('a')
-                self.proc=subprocess.Popen(['/usr/bin/python3',str(self.p.root/'tools/driver_bridge.py'),'serve'],
+                setup=Path(os.environ.get('XR_GATEWAY_SETUP',self.p.config.get('gateway_ros_setup','/opt/xrlab/ros2/current/ros2/setup.bash')))
+                if not setup.is_file():raise ValueError('缺少网关ROS环境，请配置gateway_ros_setup或XR_GATEWAY_SETUP')
+                command='source /opt/ros/jazzy/setup.bash && source /opt/wlab/robot/setup.bash && source '+shlex.quote(str(setup))+' && exec /usr/bin/python3 '+shlex.quote(str(self.p.root/'tools/driver_bridge.py'))+' serve --ready-handshake'
+                env={**os.environ,'ROS_DOMAIN_ID':'0','RMW_IMPLEMENTATION':'rmw_zenoh_cpp'}
+                env.pop('CYCLONEDDS_URI',None)
+                self.proc=subprocess.Popen(['/bin/bash','-c',command],env=env,
                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.err,text=True,bufsize=1)
-            if self.proc.poll() is not None: raise ValueError("Driver1桥接进程已退出")
+                try:
+                    if not select.select([self.proc.stdout],[],[],15.)[0]:
+                        raise ValueError("官方网关 ROS worker 启动超时")
+                    if json.loads(self.proc.stdout.readline()) != {'ready': True}:
+                        raise ValueError("官方网关 ROS worker 启动确认无效")
+                except Exception:
+                    self.close()
+                    raise
+            if self.proc.poll() is not None: raise ValueError("官方网关桥接进程已退出")
             self.proc.stdin.write(json.dumps({'operation':operation,**body},allow_nan=False)+'\n');self.proc.stdin.flush()
             if not select.select([self.proc.stdout],[],[],timeout_s)[0]:
-                self.close();raise ValueError("Driver1确认超时；由驱动watchdog结束")
+                self.close();raise ValueError("官方网关确认超时；由驱动watchdog结束")
             reply=json.loads(self.proc.stdout.readline())
-            if not reply.get('ok'): raise ValueError(reply.get('error','Driver1拒绝'))
+            if not reply.get('ok'): raise ValueError(reply.get('error','官方网关拒绝'))
             return reply['result']
 
     def snapshot(self):return self.call('snapshot')

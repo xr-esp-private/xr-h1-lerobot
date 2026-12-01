@@ -67,7 +67,8 @@ def build_base(stage, arch, profile, scratch, ui):
     copy_tree(ui, app / 'frontend/dist')
     (app / 'systemd').mkdir()
     shutil.copy2(Path(__file__).parent / 'xr-lerobot.service.in', app / 'systemd')
-    for name in ('trainer', 'collector', 'leader-joint-semantics', 'source', 'vlm-assets'):
+    for name in ('trainer', 'collector', 'leader-joint-semantics', 'source', 'vlm-assets',
+                 'official-runtime.example'):
         (app / 'config').mkdir(exist_ok=True)
         shutil.copy2(ROOT / 'config' / (name + '.json'), app / 'config')
     copy_tree(ROOT / 'assets/capture-voice', app / 'assets/capture-voice')
@@ -76,8 +77,11 @@ def build_base(stage, arch, profile, scratch, ui):
     # Runtime subprocess scripts and their imports. Fleet/data migration helpers
     # and experimental tools are separate from the installed program.
     for name in ('active_state_processor', 'act_workflow', 'dataset_stats', 'driver_bridge', 'export_demonstrations',
-                 'live_policy_worker', 'metrics_to_tb', 'ml_runtime', 'ml_worker', 'prepare_vla',
-                 'probe_ml', 'smolvla_worker'):
+                 'jetson_inference_service', 'jetson_install', 'jetson_policy_bridge',
+                 'live_policy_worker', 'metrics_to_tb', 'ml_runtime', 'ml_worker',
+                 'official_dataset_validate', 'official_ml_worker', 'official_policy_worker',
+                 'official_runtime_probe', 'official_session_runtime', 'official_stop', 'official_worker',
+                 'prepare_vla', 'probe_ml', 'smolvla_worker'):
         shutil.copy2(ROOT / 'tools' / (name + '.py'), app / 'tools')
     if profile == 'trainer':
         vendor = ROOT / 'vendor/xr_arm_reference'

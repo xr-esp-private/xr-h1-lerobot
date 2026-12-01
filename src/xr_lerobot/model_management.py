@@ -30,6 +30,7 @@ def delete_model(p, mid, body, actor):
                 referenced = (
                     (job["kind"] == "training" and mid in (job["id"], spec.get("resume_model_id")))
                     or (job["kind"] in ("inference", "follow-control") and spec.get("model_id") == mid)
+                    or (job['kind'] == 'official-policy' and spec.get('policy', {}).get('model_id') == mid)
                     or (job["kind"] in ("transfer", "receive") and spec.get("kind") == "model"
                         and spec.get("episode_id") == mid)
                 )

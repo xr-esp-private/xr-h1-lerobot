@@ -38,7 +38,9 @@ class Leader:
 
     def connect(self,side,device_id,baudrate=921600,protocol_confirmed=False,passive_only=False,query_only=False):
         if side not in ("left","right"): raise ValueError("请选择左臂或右臂")
-        with self.lock:
+        with self.lock,self.p.lock:
+            from ..official_workflow import reject_official_owner
+            reject_official_owner(self.p)
             self.busy()
             if any(a["device_id"]==device_id and s!=side for s,a in self.arms.items()): raise ValueError("左右臂必须使用两个独立适配器")
             if side in self.arms: raise ValueError("请先断开该臂")

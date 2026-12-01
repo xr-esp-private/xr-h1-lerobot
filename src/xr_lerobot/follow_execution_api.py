@@ -123,6 +123,8 @@ def robot_return_safe(p,engine,body,owner='admin'):
     if not rid.startswith('ret-'):raise ValueError('轨迹回位请求标识错误')
     cancel_file=p.var/'jobs'/(rid+'.cancel')
     with engine.lock,p.lock:
+        from .official_workflow import reject_official_owner
+        reject_official_owner(p)
         if engine.live_id:raise ValueError('跟随会话进行中，请先结束会话')
         if cancel_file.exists():raise ValueError('本轮轨迹回位已取消')
         if getattr(p,'park_active',None):raise ValueError('整机正在准备运动')
@@ -162,6 +164,8 @@ def park_robot(p,engine,body,owner='admin'):
     if not rid.startswith('park-'):raise ValueError('回零请求标识错误')
     cancel_file=p.var/'jobs'/(rid+'.cancel')
     with engine.lock,p.lock:
+        from .official_workflow import reject_official_owner
+        reject_official_owner(p)
         if engine.live_id:raise ValueError('跟随会话进行中，请先结束会话')
         if cancel_file.exists():raise ValueError('本轮回零已取消')
         if getattr(p,'park_active',None):raise ValueError('整机正在回零')
@@ -355,8 +359,12 @@ def register(app,p,collector,trainer):
             if p.paired(safe_id(body.target_device_id))['role']!='collector':raise ValueError('目标角色需collector')
         elif spec['record']:raise ValueError('本机演练不录制真实数据，请选择采集端')
         with p.lock:
+            from .official_workflow import reject_official_owner
+            reject_official_owner(p)
             if spec['source']=='policy' and not (p.var/'models'/spec['model_id']/'manifest.json').is_file():
                 raise ValueError('本机未找到该模型')
+            if spec['source']=='policy' and json.loads((p.var/'models'/spec['model_id']/'manifest.json').read_text()).get('engine') == 'onero-official-0.6.1':
+                raise ValueError('官方模型请使用官方策略运行入口')
             job,new=p.new_job('follow-control',spec,x_idempotency_key)
             if new:
                 kinds=('training','inference','follow-control')
@@ -382,6 +390,8 @@ def register(app,p,collector,trainer):
         if not manifest_path.is_file():raise ValueError('本机未找到该模型，请先从训练端部署')
         manifest_text=manifest_path.read_text()
         manifest=json.loads(manifest_text)
+        if manifest.get('engine') == 'onero-official-0.6.1':
+            raise ValueError('官方模型请使用官方策略运行入口')
         if manifest.get('kind')!='model':raise ValueError('不是模型包')
         if manifest.get('policy') not in ('act','act-smoke','smolvla'):raise ValueError('仅支持ACT/SmolVLA策略')
         if mode=='hardware' and (str(manifest.get('robot_model','')).startswith('synthetic') or str(manifest.get('policy','')).endswith('smoke')):
@@ -420,6 +430,8 @@ def register(app,p,collector,trainer):
             'local':True,'open_ended':open_ended,'action_contract':manifest.get('action_contract'),
             'async_replan':async_replan,'policy_chunk_points':chunk_points,'work_entry':work_entry}
         with p.lock:
+            from .official_workflow import reject_official_owner
+            reject_official_owner(p)
             if not manifest_path.is_file():raise ValueError('本机未找到该模型，请先从训练端部署')
             if manifest_path.read_text()!=manifest_text:raise ValueError('模型版本已变化，请刷新后重试')
             job,new=p.new_job('follow-control',spec,x_idempotency_key)

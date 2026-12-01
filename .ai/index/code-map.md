@@ -1,5 +1,26 @@
 # Code Map（路由总表）
 
+## task-doc: 官方ROS本机录制与训练改造（2026-11-30实施中）
+- entry: docs/agent-tasks/official-local-ros-workflow/plan.md；handoff.md记录当前步骤。
+- goal: 官方遥操/原生LeRobot流程，原网页适配，启动任务的后台主机订阅ROS并本机保存，不强制collector录制。
+- boundary: 独立官方环境、原生16维interleaved新合同，旧数据/模型保留；不自动实物测试。
+- implementation: src/xr_lerobot/official_{contract,api,workflow,dataset}.py；tools/official_{runtime_probe,worker,session_runtime,stop,dataset_validate}.py；frontend/OfficialWorkflowPanel.vue。
+- status: T02–04会话/官方worker/本机封存已有软件证据，T06工作台部分构建通过；T05官方训练/模型/推理、T06余项、T07真实ROS/部署未完成；详见handoff，不把模块通过当全链路完成。
+
+
+## task-doc: LeRobot官方原生驱动接入方案（2026-11-27，仅方案）
+- entry: 相邻`xr-h1-ros2/docs/plan/lerobot-official-driver-plan.md`。
+- scope: 保留现有平台/主臂，迁移vendor_joint观测、原生流式会话、16维数据与旧模型兼容；不自动升级训练环境。
+- route: tools/driver_bridge.py、src/xr_lerobot/{action_adapter,follow_driver,teleop_link,policy_schema}.py及相邻gateway vendor_backend/vendor_ros_backend。
+- status: proposal-only，未修改运行代码/部署；record_data流不等于MoveIt碰撞规划，先T0只读核验再T1。
+
+
+## task-doc: 官方机械臂网关迁移（2026-11-24待现场验收）
+- entry: 相邻`xr-h1-ros2/docs/plan/vendor-gateway-migration.md`。
+- implementation: 相邻motion_guard的vendor_backend/vendor_ros_backend/gateway_client；console的arm_client/state；本仓tools/driver_bridge.py、follow_driver.py、tools/release/xr_ros_release.py与xr_install.py。
+- responsibility: 原网页/HTTP与LeRobot业务接口保留；官方ROS适配融合网关；生产路径无机械臂D-Bus，保留原厂application/x1。
+- status: 软件迁移及统一回归完成，已部署3.51观察配置、待用户现场验收；未发实机动作。坐标、保持、流式停止、力矩等未经现场验证时明确拒绝执行；不恢复旧驱动。
+
 ## task-doc: 整机RK3576 NPU开发交接
 - next-route: `docs/wsl-closed-loop-next-plan-20261109.md`推荐以WSL GPU、新鲜观测及实际停稳后取帧先完成静态抓取，RKNN暂停为独立支线；仅方案未实施。
 - board-audit: `docs/agent-tasks/onboard-rk3576-npu/board-audit-20261109.md`为H1实际同缓存CPU/RKNN对照及选择性FFN量化107帧结果，原INT8在ORT1.19.2缺ConvInteger内核。
@@ -47,6 +68,13 @@
 - data: manifest、4MiB分块SHA256、upload/transfer与接收状态
 - depends: 已配对设备TLS、artifacts
 - notes: 上传成功保留源；传输中断与重复发送不等于删除/重新采集
+
+## module: Jetson 推理服务
+- entry: `src/xr_lerobot/jetson_inference.py`；`tools/jetson_inference_service.py`；`tools/jetson_policy_bridge.py`；`tools/jetson_install.py`
+- responsibility: 计算板只收命令并跑现有 live_policy_worker；整机桥接 stdin/stdout，把日志写回原监控窗
+- data: 内网 8096、token、模型目录；不打开 8092 网页
+- depends: 整机 config.jetson_inference；follow_sender.LivePolicy 在配置存在时改走桥
+- notes: 未配置时仍是本机推理。开机后 DHCP 地址变了，整机按 orin0 上保存的 MAC 重新找到计算板并写回 local.json；计算板按同一网段的当前地址监听。安装脚本默认只检查，`--apply` 才装 JetPack CUDA 13.2 与 aarch64 PyTorch。tests/test_jetson_inference.py
 
 ## module: 训练、离线推理与模型管理
 - removal: model_management.py 删除本机模型包、检查安装/回滚及任务占用；App.vue 模型列表确认；dataset_management.py 读取剩余模型引用。
@@ -152,3 +180,10 @@
 - entry: frontend/src/CameraMjpeg.vue、mjpeg.ts；CaptureCameraPreview.vue 与 PolicyRunMonitor.vue 共用。
 - backend: app.py 的固定相机路由及配对代理；camera_stream.py 复用控制台8088的压缩JPEG流，单路最多8fps。
 - data: 网页实时画面使用multipart MJPEG；数据集回放仍使用视频文件，录制、模型观测和单帧接口各走现有路径。
+
+## module: 官方原生关节点动（控制台）
+- entry: 相邻xr-h1-ros2/frontend/src/components/NativeArmPanel.vue，CalibrationPage顶部。
+- backend: console/vendor_control.py HTTP；motion_guard/vendor_native.py策略，vendor_backend的VendorJog/VendorStop；guard_node原生关卡与stop fence。
+- config: config/devices/h1-f07720af.json；config/vendor-arm/h1-f07720af.json（本机官方参数与来源SHA）。
+- contract: vendor_joint独立能力，保留旧logical/LeRobot映射门；0.5～2度单次点动、最高5%官方倍率，停止不代表卸力/保持。
+- tests: test_vendor_native.py、test_vendor_control.py、test_vendor_ros_integration.py；验收var/deploy/h1-20261125/native-control-acceptance.md。

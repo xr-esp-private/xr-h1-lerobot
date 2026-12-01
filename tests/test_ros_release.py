@@ -53,12 +53,12 @@ def test_pilot_unit_isolates_state_and_binds_console_locally(native):
     for path in ('/current/ros2/setup.bash', '/observe/arm-calibration.json',
                  '/observe/data', '/example/robot-config.json', '--host 127.0.0.1'):
         assert path in result
-    assert 'ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST' in result
+    assert 'ROS_DOMAIN_ID=0' in result
     assert '/etc/xr-arm/arm-calibration.json' not in result
 
 
 def driver(status='observe_only'):
-    return {'mode':status,'contract_version':3,'stream_protocol':1,
+    return {'backend':'vendor_ros','mode':status,'contract_version':3,'stream_protocol':1,
             'calibration':{'command_ready':status!='observe_only'},
             'joints':[{'valid':True}]*14, 'grippers':[{'valid':True}]*2,
             'active_commands':{'left':None,'right':None},'held_joints':[], 'held_grippers':[]}
@@ -66,8 +66,7 @@ def driver(status='observe_only'):
 
 def test_pilot_refuses_calibration_and_activity(native):
     native.observe_state(driver(),True)
-    with pytest.raises(native.ReleaseError,match='观察模式'):
-        native.observe_state(driver('operational'),True)
+    native.observe_state(driver('operational'),True)  # factory may remain operational
     state=driver()
     state['held_joints']=[{'side':'left','joint':1}]
     with pytest.raises(native.Busy,match='保持'):
@@ -112,7 +111,7 @@ def test_read_only_pilot_disables_all_control_modules(native, tmp_path, monkeypa
     assert rendered['modules']['body']['operations'] == {'transport': 'observe', 'maintenance': 'disabled'}
     assert rendered['modules']['arm']['operations']['gripper'] == 'observe'
     assert rendered['hardware'] == config['hardware']
-    assert set(native.OBSERVING) == {'xr-arm-can.service', native.DRIVER, native.GATEWAY, native.CONSOLE}
+    assert set(native.OBSERVING) == {native.GATEWAY, native.CONSOLE}
 
 
 def test_status_reports_pid_for_driver_not_inspectable_by_user(native, tmp_path, monkeypatch, capsys):

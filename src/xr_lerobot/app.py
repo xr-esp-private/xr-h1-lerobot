@@ -116,6 +116,8 @@ def create_app(p: Platform, discovery=True):
         if getattr(p,'handheld_capture',None):await asyncio.to_thread(p.handheld_capture.close)
         for stop in p.stops.values():
             stop.set()
+        from .official_workflow import shutdown_sessions
+        await asyncio.to_thread(shutdown_sessions, p)
         for proc in list(p.processes.values()):
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -184,6 +186,9 @@ def create_app(p: Platform, discovery=True):
             raise HTTPException(403, "此操作仅训练端管理员可用")
         return who
 
+    from .official_api import register as register_official
+    register_official(app, p, admin)
+
     from .leader_api import register as register_leader
     register_leader(app, p, trainer)
     from .follow_api import register as register_follow
@@ -241,7 +246,8 @@ def create_app(p: Platform, discovery=True):
         ready_file = p.var / "ml-status.json"
         ml = json.loads(ready_file.read_text()) if ready_file.exists() else {"ready": False, "state": "installing"}
         disk = shutil.disk_usage(p.var)
-        return {**p.identity(), "ros_teleop":p.ros_transport.status(), "collect": p.config["role"] == "collector", "train": p.config["role"] == "trainer" and ml.get("ready", False) and ml.get("training_ready",True),
+        from .official_training import capabilities as official_ml_capabilities
+        return {**p.identity(), 'official_ml': official_ml_capabilities(p), "ros_teleop":p.ros_transport.status(), "collect": p.config["role"] == "collector", "train": p.config["role"] == "trainer" and ml.get("ready", False) and ml.get("training_ready",True),
             "leader": p.config["role"] == "trainer", "leader_execution": False, "leader_homing": p.config["role"] == "trainer", "leader_motion_scope": "saved-zero-only", "follow_simulation": True, "follow_rehearsal": True, "follow_execution": p.config.get("allow_hardware_execution") is True, "motion": False, "motion_validation": "pending", "direct_driver_api": p.config["role"] == "collector", "inference_auto_execute": False, "ml": ml, "storage": {"free": disk.free, "total": disk.total},
             "capture_fps_max": 5, "capture_limit": "现有相机缓存上限约 6.7Hz，录制限定 1–5Hz；缓存接收时间，非传感器采样时间"}
 
@@ -944,6 +950,9 @@ def create_app(p: Platform, discovery=True):
             raise ValueError("未知训练预设")
         folder = p.var / "datasets" / safe_id(body.dataset_id)
         data = json.loads((folder / "manifest.json").read_text())
+        if data.get('engine') == 'onero-official-0.6.1':
+            from .official_training import admission
+            admission(p, body.model_dump(), data)
         if data["category"] != "trainable":
             raise ValueError("缺少有效动作标签，不能训练")
         if data.get("source_kind")=="h1-follow":
@@ -951,6 +960,8 @@ def create_app(p: Platform, discovery=True):
         with p.lock:
             if not (folder / "manifest.json").is_file():
                 raise ValueError("数据已删除或移入回收站")
+            from .official_workflow import reject_official_owner
+            reject_official_owner(p)
             continuation_source(p, body.model_dump(), data)
             job, new = p.new_job("training", body.model_dump(), x_idempotency_key)
             if new:
@@ -964,6 +975,8 @@ def create_app(p: Platform, discovery=True):
     def inference(body: Inference, x_idempotency_key: str | None = Header(None)):
         model = p.var / "models" / safe_id(body.model_id)
         with p.lock:
+            from .official_workflow import reject_official_owner
+            reject_official_owner(p)
             manifest = json.loads((model / "manifest.json").read_text())
             if manifest.get("policy") not in ('act','act-smoke','smolvla'):
                 raise ValueError("请选择已训练的 ACT 或 SmolVLA 模型")
@@ -994,6 +1007,8 @@ def create_app(p: Platform, discovery=True):
         mid = safe_id(body["model_id"])
         folder = p.var / "models" / mid
         manifest = json.loads((folder / "manifest.json").read_text())
+        if manifest.get('engine') == 'onero-official-0.6.1':
+            raise ValueError('官方模型不能交给旧动作映射，请使用官方策略运行入口')
         from .core import digest
         from .action_adapter import move_calls
         for file in manifest["files"]:
