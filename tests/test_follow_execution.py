@@ -1359,3 +1359,31 @@ def test_home_rejects_planning_when_no_recorded_path(tmp_path,monkeypatch,payloa
     assert result.status_code==409
     assert '轨迹' in result.text
     assert not getattr(p,'park_active',None)
+
+
+def test_execution_reuses_warm_observation_driver_without_cold_restart(tmp_path,monkeypatch):
+    import xr_lerobot.follow_execution as fe_mod
+    p=platform(tmp_path,'collector')
+    p.config['allow_hardware_execution']=True
+    created=[];closed=[]
+    class WarmDriver(FakeDriver):
+        def __init__(self,plat):
+            super().__init__()
+            self.proc=None;self.closed=False
+            created.append(self)
+        def close(self):
+            self.closed=True;closed.append(self)
+    monkeypatch.setattr(fe_mod,'SystemDriver',WarmDriver)
+    warm=WarmDriver(p);p.observation_driver=warm
+    engine=Execution(p)
+    spec={'mode':'hardware','source':'leader','task':'warm-test','fps':5,'velocity':.05,'ttl_ms':1000,
+          'cameras':['left'],'record':False,'confirm':True,'leader_profile_version':'p1','mapping_version':'m1',
+          'action_contract':warm.contract}
+    s1=engine.begin(spec,'admin','k1')
+    assert engine.driver is warm and len(created)==1
+    engine.stop(s1['id'],'admin')
+    assert warm.closed is False and p.observation_driver is warm and len(closed)==0
+    s2=engine.begin(spec,'admin','k2')
+    assert engine.driver is warm and len(created)==1
+    engine.close()
+    assert warm.closed is True and p.observation_driver is None

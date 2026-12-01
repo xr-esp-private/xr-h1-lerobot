@@ -256,17 +256,24 @@ def register(app,p,collector,trainer):
         return engine.stop(sid,who['id'],'capture_fault:'+fault if fault else 'user_stop')
     @app.get('/api/v1/follow-driver-state')
     def driver_state(motion_only:bool=False,who=Depends(collector)):
-        if motion_only:
-            with engine.lock:
-                if engine.driver is not None:return engine.snapshot()
+        with engine.lock:
+            if engine.driver is not None:
+                state=engine.snapshot() if motion_only else engine.snapshot(max_age=.05)
+                return state if motion_only else {**state,**lift_state(p),**head_state(p)}
         with p.lock:
             driver=getattr(p,'observation_driver',None)
-            if driver is None:
+            if driver is None or getattr(driver,'closed',False) or (getattr(driver,'proc',None) is not None and driver.proc.poll() is not None):
+                if driver is not None:
+                    try:driver.close()
+                    except Exception:pass
                 driver=SystemDriver(p);p.observation_driver=driver
-            try:state=driver.snapshot()
-            except Exception:
-                driver.close();p.observation_driver=None
-                raise
+        try:state=driver.snapshot()
+        except Exception:
+            with p.lock:
+                if getattr(p,'observation_driver',None) is driver:
+                    p.observation_driver=None
+            driver.close()
+            raise
         return state if motion_only else {**state,**lift_state(p),**head_state(p)}
     @app.post('/api/v1/body-restore')
     def body_restore_route(body:dict,who=Depends(collector)):return body_restore(p,body)

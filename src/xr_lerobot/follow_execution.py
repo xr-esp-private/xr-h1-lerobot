@@ -76,6 +76,24 @@ class Execution:
         if type(spec['record']) is not bool or not isinstance(spec['cameras'],list) or not 1<=len(spec['cameras'])<=3:raise ValueError('录制配置错误')
         if any(c not in ('left','right','head') for c in spec['cameras']) or len(set(spec['cameras']))!=len(spec['cameras']):raise ValueError('相机名称错误')
         return spec
+    def _acquire_hardware_driver(self):
+        driver=getattr(self.p,'observation_driver',None)
+        if driver is not None and not getattr(driver,'closed',False) and (getattr(driver,'proc',None) is None or driver.proc.poll() is None):
+            return driver
+        if driver is not None:
+            try:driver.close()
+            except Exception:pass
+        driver=SystemDriver(self.p)
+        self.p.observation_driver=driver
+        return driver
+    def _release_driver(self,driver,broken=False):
+        if driver is None:return
+        shared=driver is getattr(self.p,'observation_driver',None)
+        dead=getattr(driver,'closed',False) or (getattr(driver,'proc',None) is not None and driver.proc.poll() is not None)
+        if not shared or broken or dead:
+            try:driver.close()
+            except Exception:pass
+            if shared:self.p.observation_driver=None
     def begin(self,body,owner,key):
         safe_id(key);spec=self.normalize(body)
         with self.lock,self.p.lock:
@@ -96,7 +114,7 @@ class Execution:
             if self.last_recorder and self.last_recorder.thread.is_alive():raise ValueError('上一集正在封存，请稍后开始')
             self.recorder=None;self.last_recorder=None;self.audit=None;self.live_record=None
             self.p.free_check()
-            self.driver=self.factory() if self.factory else (FakeDriver(self.clock) if spec['mode']=='rehearsal' else SystemDriver(self.p))
+            self.driver=self.factory() if self.factory else (FakeDriver(self.clock) if spec['mode']=='rehearsal' else self._acquire_hardware_driver())
             s={'id':uuid.uuid4().hex,'owner':owner,'key':key,'spec':spec,'state':'STARTING','created_at':utc(),
                 'seq':0,'received_count':0,'execution':spec['mode']=='hardware'}
             self.live_id=s['id']
@@ -127,13 +145,14 @@ class Execution:
                 self.save(s)
                 if (spec.get('speed_mode')=='source' or spec['source']=='policy') and not spec['record']:self.audit=DiagnosticAudit(self.p.var/'jobs'/s['id'])
             except Exception as exc:
+                finish_failed=False
                 try:self.driver.finish(s['id'])
-                except Exception:pass
+                except Exception:finish_failed=True
                 if self.recorder:
                     self.recorder.errors.append(str(exc)[:500]);self.recorder.finish()
                 s.update(state='FAILED',reason=str(exc)[:500])
                 try:self.save(s)
-                finally:self.driver.close();self.live_id=None;self.driver=None
+                finally:self._release_driver(self.driver,broken=finish_failed);self.live_id=None;self.driver=None
                 raise
             return s
     def snapshot(self,max_age=0.):
@@ -263,9 +282,10 @@ class Execution:
                 # Stop both sides when driver or storage rejects; no partial success.
                 self._finish_locked(s,'FAILED',str(exc));raise
     def _finish_locked(self,s,state,reason):
+        finish_failed=False
         try:
             if self.driver:self.driver.finish(s['id'])
-        except Exception as exc:state='FAILED';reason+='; finish_failed='+str(exc)[:200]
+        except Exception as exc:finish_failed=True;state='FAILED';reason+='; finish_failed='+str(exc)[:200]
         if self.audit:
             self.audit.close()
             if self.audit.failed.is_set():state='FAILED';reason+='; audit_failed='+str(self.audit.error)
@@ -278,7 +298,7 @@ class Execution:
                 if state in ('FAILED','EXPIRED'):self.recorder.errors.append(reason)
                 self.recorder.finish()
                 self.last_recorder=self.recorder
-            if self.driver:self.driver.close()
+            if self.driver:self._release_driver(self.driver,broken=finish_failed)
             if self.recorder and not self.recorder.thread.is_alive():self.recorder=None
             self.driver=None;self.live_id=None;self.live_record=None
         return s
@@ -432,4 +452,9 @@ class Execution:
         sid=self.live_id
         if sid:self.stop(sid,'admin','service_shutdown')
         if self.driver:self.driver.close()
+        obs=getattr(self.p,'observation_driver',None)
+        if obs is not None:
+            try:obs.close()
+            except Exception:pass
+            self.p.observation_driver=None
         if self.recorder:self.recorder.finish(wait=True)

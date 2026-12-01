@@ -53,7 +53,7 @@ class PeerTarget:
         delay=.3
         for attempt in range(3):
             try:
-                r=self.client.get('/api/v1/'+path) if body is None else self.client.post('/api/v1/'+path,json=body,
+                r=self.client.get('/api/v1/'+path,**({'timeout':timeout} if timeout else {})) if body is None else self.client.post('/api/v1/'+path,json=body,
                     headers={'X-Idempotency-Key':key} if key else {},**({'timeout':timeout} if timeout else {}))
                 break
             except (httpx.ConnectError,httpx.ConnectTimeout) as exc:
