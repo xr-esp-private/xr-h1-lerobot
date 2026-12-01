@@ -259,11 +259,15 @@ def register(app,p,collector,trainer):
         if motion_only:
             with engine.lock:
                 if engine.driver is not None:return engine.snapshot()
-        driver=SystemDriver(p)
-        try:
-            state=driver.snapshot()
-            return state if motion_only else {**state,**lift_state(p),**head_state(p)}
-        finally:driver.close()
+        with p.lock:
+            driver=getattr(p,'observation_driver',None)
+            if driver is None:
+                driver=SystemDriver(p);p.observation_driver=driver
+            try:state=driver.snapshot()
+            except Exception:
+                driver.close();p.observation_driver=None
+                raise
+        return state if motion_only else {**state,**lift_state(p),**head_state(p)}
     @app.post('/api/v1/body-restore')
     def body_restore_route(body:dict,who=Depends(collector)):return body_restore(p,body)
 

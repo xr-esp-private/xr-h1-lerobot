@@ -71,15 +71,15 @@ class PeerTarget:
             raise ValueError('整机拒绝: '+str(detail)[:700])
         return r.json()
     def begin(self,body,key):
-        s=self.call('follow-sessions',body,key);self.session_id=s['id'];return s
+        s=self.call('follow-sessions',body,key,timeout=20);self.session_id=s['id'];return s
     def update(self,sid,body):return self.call('follow-sessions/'+sid+'/targets',body)
     def stop(self,sid,fault=None):
         r=self.client.post('/api/v1/follow-sessions/'+sid+'/stop',json={'fault':fault} if fault else {},timeout=8);r.raise_for_status();return r.json()
     def get(self,sid):return self.call('follow-sessions/'+sid)
     def state(self,sid):return self.call('follow-sessions/'+sid+'/state')
-    def driver_state(self):return self.call('follow-driver-state')
+    def driver_state(self):return self.call('follow-driver-state',timeout=20)
     def motion_state(self):
-        started=time.monotonic();state=self.call('follow-driver-state?motion_only=true')
+        started=time.monotonic();state=self.call('follow-driver-state?motion_only=true',timeout=20)
         elapsed=time.monotonic()-started
         state['feedback_source_age_s']=state.get('feedback_age_s')
         if isinstance(state.get('feedback_age_s'),(int,float)):state['feedback_age_s']+=elapsed
