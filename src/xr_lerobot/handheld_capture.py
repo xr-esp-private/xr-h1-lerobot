@@ -1019,9 +1019,9 @@ class HandheldCapture:
                 self._wait_capture_phase('following',token,message='整机跟随确认超时：请稍候重试')
                 with self.leader.lock:
                     initial={side:self._raw_waypoint(side) for side in capture_sides(self.config)}
-                self.say('single_mode',token)
                 # 2026-10-29 定稿:调姿期间即录轨迹——卸力侧从HOME拖到作业姿态
                 # 的动作被自动记录,长按保存时随作业姿态一起落库。
+                # 先切入 ADJUSTING 再异步播报语音，避免播报期间按末端切换键被 PREPARING 拦截。
                 with self.lock:
                     self.require(token);self.state='ADJUSTING'
                     self._traj={'left':[],'right':[],'started':time.monotonic()}
@@ -1029,6 +1029,7 @@ class HandheldCapture:
                         if point is not None:self._traj[side].append(point)
                 self._traj_thread=threading.Thread(target=self._trajectory_sampler,daemon=True,name='capture-traj-sampler')
                 self._traj_thread.start()
+                self._say_async('single_mode',lambda:self.current(token) and self.state=='ADJUSTING')
             else:
                 self.resume_following(token)
                 self.say('adjusting',token)

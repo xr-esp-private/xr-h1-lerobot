@@ -1387,3 +1387,32 @@ def test_execution_reuses_warm_observation_driver_without_cold_restart(tmp_path,
     assert engine.driver is warm and len(created)==1
     engine.close()
     assert warm.closed is True and p.observation_driver is None
+
+
+def test_execution_auto_resumes_when_driver_reports_stream_not_active_before_local_deadline(tmp_path):
+    clock=[10.0]
+    class SkewDriver(FakeDriver):
+        def __init__(self):
+            super().__init__(clock=lambda: clock[0])
+            self.dropped_once=False
+        def update(self,sid,seq,positions,velocities=None,gripper=None):
+            if seq==2 and not self.dropped_once:
+                self.dropped_once=True
+                self.active=None
+                raise ValueError("官方网关拒绝 right: (False, 'stream_not_active', '')")
+            return super().update(sid,seq,positions,velocities=velocities,gripper=gripper)
+    p=platform(tmp_path,'collector')
+    p.config['allow_hardware_execution']=True
+    drv=SkewDriver()
+    engine=Execution(p,factory=lambda: drv,clock=lambda: clock[0])
+    spec={'mode':'hardware','source':'leader','task':'skew-resume','fps':5,'velocity':.05,'ttl_ms':1000,
+          'cameras':['left'],'record':False,'confirm':True,'leader_profile_version':'p1','mapping_version':'m1',
+          'action_contract':drv.contract}
+    s=engine.begin(spec,'admin','k-skew')
+    frame=lambda seq:{'seq':seq,'joint_names':JOINT_NAMES,'position_rad':[0.]*14,'unit':'rad',
+        'leader_profile_version':'p1','mapping_version':'m1','phase':'aligning'}
+    assert engine.update(s['id'],frame(1),'admin')['seq']==1
+    clock[0]=10.5  # still before local deadline (11.0), but backend dropped right side
+    ack=engine.update(s['id'],frame(2),'admin')
+    assert ack['seq']==2 and drv.begins==2 and engine.get(s['id'],'admin')['state']=='ACTIVE'
+    engine.stop(s['id'],'admin')

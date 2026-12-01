@@ -167,29 +167,34 @@ class Execution:
             if state.get('gripper_feedback_age_s') is not None:
                 state['gripper_feedback_age_s']=[v+max(0,self.clock()-self.snapshot_at) if isinstance(v,(int,float)) else None for v in state['gripper_feedback_age_s']]
             return state
+    def _resume_stream_locked(self,s):
+        # 2026-10-27 用户要求：目标流短暂中断后自动恢复继续，不再判死会话。
+        # 恢复时以整机"当前实际反馈位置"重新开流——用最后目标会在跟踪滞后/
+        # 保持漂移超过0.05rad时触发 stream_start_misaligned 被拒。
+        def resume_begin():
+            try:start=vector(self.snapshot(0.)['position_rad'])
+            except Exception:start=s['last_target_rad']
+            started=self.clock()
+            self.driver.begin(s['id'],start,s['spec']['velocity'],s['spec']['ttl_ms'],dynamic=s['spec'].get('speed_mode')=='source')
+            self.last_snapshot=None  # 开流前的快照active_id已过期，作废防止poll误判驱动结束
+            self.deadline=started+s['spec']['ttl_ms']/1000
+        try:
+            resume_begin()
+        except ValueError:
+            try:self.driver.finish(s['id'])
+            except Exception:pass
+            try:
+                resume_begin()
+            except ValueError as exc:
+                raise ValueError('整机当前姿态无法接续跟随流：'+str(exc)[:200]+'；若刚触发越限保持，请托住并把关节调回限位内后重新开始') from exc
+
     def update(self,sid,body,owner,origin="http"):
         with self.lock:
             s=self.get(sid,owner)
             if s['state']!='ACTIVE' or self.live_id!=sid:raise ValueError('会话已结束')
             if s['spec'].get('transport','http')!=origin:raise ValueError('此会话目标必须使用已选通信通道')
             if self.clock()>=self.deadline:
-                # 2026-10-27 用户要求：目标流短暂中断后自动恢复继续，不再判死会话。
-                # 恢复时以整机"当前实际反馈位置"重新开流——用最后目标会在跟踪滞后/
-                # 保持漂移超过0.05rad时触发 stream_start_misaligned 被拒。
-                def resume_begin():
-                    try:start=vector(self.snapshot(0.)['position_rad'])
-                    except Exception:start=s['last_target_rad']
-                    self.driver.begin(s['id'],start,s['spec']['velocity'],s['spec']['ttl_ms'],dynamic=s['spec'].get('speed_mode')=='source')
-                    self.last_snapshot=None  # 开流前的快照active_id已过期，作废防止poll误判驱动结束
-                try:
-                    resume_begin()
-                except ValueError:
-                    try:self.driver.finish(s['id'])
-                    except Exception:pass
-                    try:
-                        resume_begin()
-                    except ValueError as exc:
-                        raise ValueError('整机当前姿态无法接续跟随流：'+str(exc)[:200]+'；若刚触发越限保持，请托住并把关节调回限位内后重新开始') from exc
+                self._resume_stream_locked(s)
             if s['spec'].get('handheld_capture') and body.get('capture_generation')!=s.get('capture_generation',0):
                 # Old ROS packets cannot resume motion after a capture pause.
                 return {**s.get('last_ack',{}),'seq':body.get('seq'),'accepted':True,'ignored':True,'position_rad':s['last_target_rad']}
@@ -260,7 +265,18 @@ class Execution:
                 if gripper is not None and velocities is None:
                     if self.snapshot(.1).get('stream_gripper_protocol')!=1:raise ValueError('整机夹爪流接口未就绪')
                     velocities=[0.]*14
-                result=self.driver.update(sid,seq,q,velocities,gripper=gripper) if gripper is not None else (self.driver.update(sid,seq,q,velocities) if velocities is not None else self.driver.update(sid,seq,q))
+                def dispatch_update():
+                    if gripper is not None:return self.driver.update(sid,seq,q,velocities,gripper=gripper)
+                    if velocities is not None:return self.driver.update(sid,seq,q,velocities)
+                    return self.driver.update(sid,seq,q)
+                try:
+                    result=dispatch_update()
+                except ValueError as exc:
+                    if not any(code in str(exc) for code in ('stream_not_active','stream_expired','command_timeout','stream_ended','no_active_goal')):
+                        raise
+                    self._resume_stream_locked(s)
+                    lease_started=self.clock()
+                    result=dispatch_update()
                 if not result.get('accepted') or result.get('seq')!=seq:raise ValueError('驱动未确认目标')
                 ack={'capture_state':body.get('capture_state'),'capture_generation':body.get('capture_generation'),'active_side':s['spec'].get('active_side','both'),'session_id':sid,'seq':seq,'position_rad':q,'joint_names':JOINT_NAMES,'unit':'rad','accepted_at':utc(),
                     'accepted_monotonic_s':self.clock(),'received_count':s['received_count']+1,'update_ms':(self.clock()-lease_started)*1000,'phase':phase,'driver':result,'execution':s['execution'],'leader_observation':trace}
