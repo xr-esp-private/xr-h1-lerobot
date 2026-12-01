@@ -6,7 +6,7 @@ import GripDiagram from './GripDiagram.vue'
 const props=defineProps<{state:Item;peers:Item[]}>()
 const emit=defineEmits<{enabled:[value:boolean],data:[device:string]}>()
 const status=ref<Item>({state:'DISABLED',voice:{},holding:{state:'RELEASED'}})
-const task=ref('苹果按颜色分类'),target=ref(''),cameras=ref(['left','right','head']),startSide=ref('left'),startBit=ref(0),stopSide=ref('left'),stopBit=ref(1),saveSide=ref('left'),saveBit=ref(2),activeHigh=ref(true),singleSide=ref(false),toggleBit=ref(3),showMap=ref(false)
+const task=ref('苹果按颜色分类'),target=ref(''),cameras=ref(['left','right','head']),startSide=ref('left'),startBit=ref(0),stopSide=ref('left'),stopBit=ref(1),saveSide=ref('left'),saveBit=ref(2),activeHigh=ref(true),singleSide=ref(false),toggleBit=ref(3),showMap=ref(false),gravityComp=ref(true)
 const activeSide=ref('both')
 const busy=ref(false),error=ref(''),confirmed=ref(false),heard=ref(false),supported=ref(false)
 const stoppingPark=ref(false)
@@ -100,7 +100,7 @@ const path='leader/handheld-capture'
 async function refresh(){if(loading)return;loading=true;try{
  status.value=await api(path);emit('enabled',status.value.enabled||status.value.holding?.state!=='RELEASED')
  if(!initialized){const c=status.value.config
-  if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=!!c.single_side;if(c.toggle)toggleBit.value=c.toggle.bit;syncDirsFromBits()}
+  if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=!!c.single_side;if(c.toggle)toggleBit.value=c.toggle.bit;gravityComp.value=c.gravity_compensation!==undefined?!!c.gravity_compensation:!!status.value.holding?.gravity_available;syncDirsFromBits()}
   else chooseInitialTarget.value=true
   initialized=true
  }
@@ -115,7 +115,7 @@ async function configure(){if(activeSide.value!=='both'&&status.value.active_sid
  const stop={side:stopSide.value,bit:bitOf(stopSide.value,stopDir.value),active_high:activeHigh.value}
  const save={side:saveSide.value,bit:bitOf(saveSide.value,saveDir.value),active_high:activeHigh.value}
  const toggle={bit:bitOf('left',toggleDir.value),active_high:true}
- const r=await api(path+'/configure','POST',{task:task.value,target_device_id:target.value,cameras:cameras.value,active_side:activeSide.value,start,stop,save,...(singleSide.value?{single_side:true,toggle}:{})})
+ const r=await api(path+'/configure','POST',{task:task.value,target_device_id:target.value,cameras:cameras.value,active_side:activeSide.value,start,stop,save,gravity_compensation:gravityComp.value&&!!status.value.holding?.gravity_available,...(singleSide.value?{single_side:true,toggle}:{})})
  startBit.value=start.bit;stopBit.value=stop.bit;saveBit.value=save.bit;toggleBit.value=toggle.bit
  return r}
 async function savePose(){await perform(async()=>{await api(path+'/start-pose','POST',{})})}
@@ -132,7 +132,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
 </script>
 <template>
  <section class="panel handheld-capture">
-  <div class="section-title"><h3>示教采集 · {{scopeLabel}}</h3><span class="pill">{{labels[status.state]||status.state}}</span></div>
+  <div class="section-title"><h3>示教采集 · {{scopeLabel}}</h3><div><span v-if="status.holding?.state==='GRAVITY_COMPENSATION'" class="pill" style="margin-right:8px">零重力模式</span><span class="pill">{{labels[status.state]||status.state}}</span></div></div>
   <p class="intro">先进入跟随调姿（示教臂自动回HOME）→ 按切换键从HOME拖到作业姿态，自动录成轨迹 → 长按保存作业姿态 → 按键录制，每段保存后自动返回固定作业姿态。跟随卸力期间持续托住示教臂。</p>
   <p v-if="activeSide!=='both'" class="note" style="margin-bottom:16px">本次仅{{scopeLabel}}动作，另一侧关节与夹爪保持作业姿态。两侧反馈连接保持正常。头部画面需完整看清接触、抬起和放置。</p>
   <div class="capture-layout">
@@ -146,7 +146,8 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
      
      <div class="inline-row voice-row"><button class="secondary" @click="perform(async()=>{await api(path+'/voice-test','POST',{});heard=true})">试听声音</button><label class="check"><input type="checkbox" v-model="heard">已听到训练端声音</label><span class="hint">提示音已增强 · 不录音</span></div>
      <div class="prepare-box"><label class="check safety-check"><input type="checkbox" v-model="confirmed"><span>我已站到示教臂旁并托住、让开双方运动区域。跟随调姿及录制卸力期间不离开；启用已存作业姿态及片段结束会自动返回固定作业姿态。</span></label><div class="fields"><button class="prepare-button" :disabled="!confirmed||!heard||!target||!cameras.length" @click="enable(true)">{{poseReady?'重新跟随调姿 · 设置作业姿态':'进入跟随调姿 · 设置作业姿态'}}</button><button class="prepare-button secondary" :disabled="!confirmed||!heard||!target||!cameras.length||!poseReady" @click="enable(false)">使用已存作业姿态 · 启用本轮</button></div></div>
-     <div v-if="activeSide==='both'" class="inline-row"><label class="check"><input type="checkbox" v-model="singleSide">单条示教（逐侧卸力，另一侧保持受力，切换键在按键映射中配置）</label><button v-if="singleSide" class="secondary" :disabled="!target" @click="perform(configure)">应用模式</button></div>
+     <div class="inline-row"><label class="check"><input type="checkbox" v-model="gravityComp" :disabled="!status.holding?.gravity_available">示教时启用零重力模式（官方动力学重力补偿）</label><span v-if="!status.holding?.gravity_available" class="hint">未检测到示教臂动力学模型</span></div>
+     <div v-if="activeSide==='both'" class="inline-row"><label class="check"><input type="checkbox" v-model="singleSide">单条示教（逐侧卸力/零重力，另一侧保持受力，切换键在按键映射中配置）</label><button v-if="singleSide" class="secondary" :disabled="!target" @click="perform(configure)">应用模式</button></div>
      
     </fieldset>
     <div v-if="status.start_pose?.return_trajectory" class="inline-row traj-test-row">

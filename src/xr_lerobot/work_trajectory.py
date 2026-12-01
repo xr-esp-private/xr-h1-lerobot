@@ -29,7 +29,8 @@ def portable_trajectory(pose, profile, mapping):
         delta=max(abs(a-b) for a,b in zip(lane['positions'][-1],goal))
         lane['positions'].append(goal)
         lane['times'].append(lane['times'][-1]+max(.08,delta/.1745))
-    return {'coordinate_space':'logical_joint','unit':'rad','joint_names':JOINT_NAMES,
+    space=(pose.get('action_contract') or {}).get('coordinate_space','logical_joint')
+    return {'coordinate_space':space if space in ('logical_joint','vendor_joint') else 'logical_joint','unit':'rad','joint_names':JOINT_NAMES,
             'leader_profile_version':profile['id'],'mapping_version':mapping['id'],**out}
 
 
@@ -85,7 +86,7 @@ def deployment_trajectory(environment):
         return None
     if not isinstance(trajectory,dict) or any(not isinstance(trajectory.get(s),dict) for s in ('left','right')):
         raise ValueError('模型作业轨迹是示教6轴原始角度，需使用对应标定转换为整机7轴逻辑轨迹；尚未发送回HOME或策略动作')
-    if trajectory.get('coordinate_space','logical_joint')!='logical_joint' or trajectory.get('unit','rad')!='rad':
+    if trajectory.get('coordinate_space','logical_joint') not in ('logical_joint','vendor_joint') or trajectory.get('unit','rad')!='rad':
         raise ValueError('整机作业轨迹必须为逻辑角度/弧度')
     out={}
     anchor=vector(environment['position_rad']) if environment.get('position_rad') is not None else None

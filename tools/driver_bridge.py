@@ -99,7 +99,7 @@ def _stream_operation(backend, request):
         bases=[v.rsplit('-',1)[0] if v else None for v in ids]
         grippers={g.get('side'):g for g in state.get('grippers',[]) if isinstance(g,dict)}
         return {'contract':current,'snapshot_monotonic_s':backend.snapshot_monotonic_s,'position_rad':[by_name[n].get('joint_position_rad') for n in JOINT_NAMES],
-            'valid':current['coordinate_space']=='logical_joint' and all(by_name[n].get('valid') and isinstance(by_name[n].get('joint_position_rad'),(int,float)) for n in JOINT_NAMES),
+            'valid':current['coordinate_space'] in ('logical_joint','vendor_joint') and all(by_name[n].get('valid') and isinstance(by_name[n].get('joint_position_rad'),(int,float)) for n in JOINT_NAMES),
             'feedback_age_s':max(by_name[n].get('feedback_age_us',-1) for n in JOINT_NAMES)/1e6,
             'stream_protocol':state.get('stream_protocol',0),'stream_velocity_protocol':state.get('stream_velocity_protocol',0),'active_id':bases[0] if bases[0] and bases[0]==bases[1] else None,
             'stream_dynamic_protocol':state.get('stream_dynamic_protocol',0),

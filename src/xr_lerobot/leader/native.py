@@ -44,6 +44,9 @@ class Core:
         self.lib.leader_payload.restype = ctypes.c_int
         self.lib.leader_home_payload.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_double,ctypes.c_double,ctypes.c_double,ctypes.POINTER(ctypes.c_ubyte)]
         self.lib.leader_home_payload.restype=ctypes.c_int
+        if hasattr(self.lib, "leader_gravity_payload"):
+            self.lib.leader_gravity_payload.argtypes=[ctypes.c_int,ctypes.c_double,ctypes.c_double,ctypes.POINTER(ctypes.c_ubyte)]
+            self.lib.leader_gravity_payload.restype=ctypes.c_int
 
     def decode(self, joint, can_id, payload):
         if len(payload) != 8: return None
@@ -65,4 +68,12 @@ class Core:
         data=(ctypes.c_ubyte*8)()
         cid=self.lib.leader_home_payload(joint,int(position is None),0. if position is None else position,kp,kd,data)
         if not cid:raise ValueError('非法示教回零指令，限J1–J6及固定增益范围')
+        return cid,bytes(data)
+
+    def gravity_payload(self,joint,kd=0.,torque_ff=0.):
+        if type(joint) is not int or not 1<=joint<=6:raise ValueError("重力补偿仅支持J1–J6")
+        if not hasattr(self.lib, "leader_gravity_payload"):raise ValueError("当前原生库不支持重力补偿指令")
+        data=(ctypes.c_ubyte*8)()
+        cid=self.lib.leader_gravity_payload(joint,float(kd),float(torque_ff),data)
+        if not cid:raise ValueError('非法重力补偿力矩/阻尼参数')
         return cid,bytes(data)

@@ -28,4 +28,12 @@ int leader_home_payload(int joint,int enable,double position,double kp,double kd
  if(!p)return 0;
  for(int i=0;i<8;i++)bytes[i]=(*p)[i];return joint;
 }
+int leader_gravity_payload(int joint,double kd,double torque_ff,unsigned char* bytes) {
+ if(joint<1||joint>6||!std::isfinite(kd)||!std::isfinite(torque_ff)) return 0;
+ double max_tau=joint<=4?8.0:2.5;
+ if(kd<0||kd>(joint<=4?0.5:0.2)||std::fabs(torque_ff)>max_tau) return 0;
+ auto p=xr_arm_core::EncodeMitCommand(xr_arm_core::DefaultA1MotorSpecs()[joint-1],xr_arm_core::MitCommand{0.0,0.0,0.0,kd,torque_ff});
+ if(!p)return 0;
+ for(int i=0;i<8;i++)bytes[i]=(*p)[i];return joint;
+}
 }

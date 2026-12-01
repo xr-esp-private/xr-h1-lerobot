@@ -27,10 +27,10 @@ def inspect_input(body, snapshot, identity, hardware_enabled,ros_ready=False):
     held=body.get('held_joint_names',[])
     raw = source_vector(body.get('raw_rad'),held)
     target = source_vector(body['target_rad'],held) if body.get('target_rad') is not None else None
-    if target is not None and (body.get('target_space') != 'logical_joint' or not body.get('leader_profile_version') or not body.get('mapping_version') or body.get('raw_ready') is not True):
+    if target is not None and (body.get('target_space') not in ('logical_joint','vendor_joint') or not body.get('leader_profile_version') or not body.get('mapping_version') or body.get('raw_ready') is not True):
         raise ValueError('逻辑目标缺少标定/映射或新鲜输入')
     state = snapshot['state']; contract = snapshot['contract']
-    if contract.get('joint_names') != JOINT_NAMES or contract.get('coordinate_space') != 'logical_joint' or contract.get('unit') != 'rad':
+    if contract.get('joint_names') != JOINT_NAMES or contract.get('coordinate_space') not in ('logical_joint','vendor_joint') or contract.get('unit') != 'rad':
         raise ValueError('整机逻辑关节合同错误')
     by_name = {f"{j['side']}_joint_{j['index']}": j for j in state.get('joints', [])}
     if len(state.get('joints', [])) != 14 or set(by_name) != set(JOINT_NAMES):

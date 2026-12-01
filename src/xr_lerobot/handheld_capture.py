@@ -161,8 +161,13 @@ class HandheldCapture:
         self._work_grippers=copy.deepcopy(pose.get('gripper_opening'))
         return {'active_side':side,'work_pose':pose}
 
+    def _use_gravity(self):
+        hold=getattr(self.leader,'capture_hold',None)
+        return bool(self.config.get('gravity_compensation') and hold is not None
+                    and hasattr(hold,'gravity_comp') and getattr(hold,'gravity',None) and hold.gravity.available)
+
     def toggle_side(self,side):
-        """单条示教：切换一侧卸力/保持，并把该侧锚定到当前姿态。"""
+        """单条示教：切换一侧零重力/卸力与保持，并把该侧锚定到当前姿态。"""
         if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
         with self.lock:
             if not self.enabled or self.state not in ('ADJUSTING','HOLDING','RECORDING'):raise ValueError('当前状态不支持切换（'+str(self.state)+'）')
@@ -171,14 +176,23 @@ class HandheldCapture:
             self.switching=True
         token=self.token
         try:
-            hold=self.leader.capture_hold;releasing=hold.owns(side)
+            hold=self.leader.capture_hold
+            is_holding=getattr(hold,'is_holding',hold.owns)
+            releasing=is_holding(side)
+            use_gravity=self._use_gravity()
             if not self.channel().get('holding'):self.control('hold',token)
             mapped=preview(self.leader.state(),self.leader.mapping)
             with self.leader.lock:
-                if releasing:hold.release_side(side)
+                if releasing:
+                    if use_gravity:hold.gravity_comp_side(side)
+                    else:hold.release_side(side)
                 else:hold.hold_side(side)
-            self.wait(lambda:not hold.owns(side) if releasing else hold.public().get('sides',{}).get(side)=='HELD',token,10,
-                message='示教臂卸力/保持确认超时，请托住后重试')
+            if releasing and use_gravity:
+                self.wait(lambda:hold.public().get('sides',{}).get(side)=='GRAVITY_COMPENSATION',token,10,
+                    message='示教臂零重力切换确认超时，请托住后重试')
+            else:
+                self.wait(lambda:not hold.owns(side) if releasing else hold.public().get('sides',{}).get(side)=='HELD',token,10,
+                    message='示教臂卸力/保持确认超时，请托住后重试')
             with self.lock:
                 self._sides_held[side]=not releasing
                 if not releasing:self._side_parked[side]=mapped['position_rad'][:7] if side=='left' else mapped['position_rad'][7:]
@@ -253,8 +267,11 @@ class HandheldCapture:
             used={(b['side'],b['bit']) for b in buttons.values()}
             if ('left',toggle['bit']) in used or ('right',toggle['bit']) in used:raise ValueError('单条示教切换键不能与开始/结束/记录键相同')
         elif single_side:raise ValueError('请指定单条示教切换按键')
+        gravity_comp=body.get('gravity_compensation', self.config.get('gravity_compensation', False))
+        if type(gravity_comp) is not bool:raise ValueError('零重力模式参数错误')
         self.config={'task':task,'cameras':cameras,'target_device_id':target,'active_side':side,**buttons,
-            **({'toggle':toggle} if toggle else {}),**({'single_side':True} if single_side else {})}
+            **({'toggle':toggle} if toggle else {}),**({'single_side':True} if single_side else {}),
+            **({'gravity_compensation':True} if gravity_comp else {})}
         self.p.db.put('leader','handheld-capture',self.config)
         return self.status()
 
@@ -540,8 +557,9 @@ class HandheldCapture:
         period=1./TRAJ_HZ
         while not self.shutdown.wait(period) and not self.p.closing.is_set():
             with self.leader.lock:
+                is_free=getattr(self.leader.capture_hold,'is_free',lambda s:not self.leader.capture_hold.owns(s))
                 sampled={side:self._raw_waypoint(side) for side in ('left','right')
-                         if not self.leader.capture_hold.owns(side)}
+                         if is_free(side)}
             with self.lock:
                 traj=self._traj
                 if self.state!='ADJUSTING' or not self.config.get('single_side') or traj is None:break
@@ -643,7 +661,7 @@ class HandheldCapture:
             if self.job_id and (self.p.db.get('job',self.job_id) or {}).get('state') not in TERMINAL:
                 raise ValueError('上一轮跟随尚未停止')
             if (self.leader.home.active or self.leader.following or self.leader.recording
-                    or self.leader.capture_hold.public()['state'] not in ('HELD','RELEASED')):
+                    or self.leader.capture_hold.public()['state'] not in ('HELD','RELEASED','GRAVITY_COMPENSATION')):
                 raise ValueError('示教臂未处于可测试状态')
             pose = copy.deepcopy(capture_pose.validate(self.start_pose,self.leader,did))
             trajectory = pose.get('return_trajectory') or {}
@@ -1164,19 +1182,24 @@ class HandheldCapture:
         self.wait(lambda:self.leader.capture_hold.public()['state']=='HELD',token,10)
 
     def resume_following(self,token):
-        self.say('support',token)
+        use_gravity=self._use_gravity()
+        if not use_gravity:
+            self.say('support',token)
         with self.lock:
             self.require(token)
-            self.leader.capture_hold.release()
-        self.wait(lambda:self.leader.capture_hold.public()['state']=='RELEASED',token)
+            if use_gravity:self.leader.capture_hold.gravity_comp()
+            else:self.leader.capture_hold.release()
+        target_state='GRAVITY_COMPENSATION' if use_gravity else 'RELEASED'
+        self.wait(lambda:self.leader.capture_hold.public()['state']==target_state,token)
         self.control('resume',token)
         self._wait_capture_phase('following',token)
 
     def ensure_both_held(self,token):
-        """单条示教：把仍卸力的侧自动重新保持（锚定到当前姿态），双臂保持后继续。"""
+        """单条示教：把仍卸力或零重力中的侧自动重新保持（锚定到当前姿态），双臂保持后继续。"""
         hold=self.leader.capture_hold
+        is_holding=getattr(hold,'is_holding',hold.owns)
         for side in ('left','right'):
-            if not hold.owns(side):
+            if not is_holding(side):
                 mapped=preview(self.leader.state(),self.leader.mapping)
                 with self.leader.lock:
                     with self.lock:self._side_parked[side]=mapped['position_rad'][:7] if side=='left' else mapped['position_rad'][7:]

@@ -185,7 +185,7 @@ class ActionRecorder:
                     'provenance':'real H1 leader accepted actions' if real_expert else 'software rehearsal or policy rollout; not expert training data',
                     'device_id':self.p.device_id,'created_at':self.job['created_at'],'ended_at':utc(),'task':spec['task'],
                     'samples':len(rows),'fps':spec['fps'],'cameras':spec['cameras'],'joint_names':JOINT_NAMES,
-                    'joint_space':'logical_joint','joint_unit':'rad','robot_model':'xr-aih1','action_contract':self.session['contract'],
+                    'joint_space':self.session['contract'].get('coordinate_space','logical_joint'),'joint_unit':'rad','robot_model':'xr-aih1','action_contract':self.session['contract'],
                     'calibration_version':self.session['contract']['calibration_sha256'],'leader_profile_version':spec['leader_profile_version'],
                     'mapping_version':spec['mapping_version'],'start_mode':spec.get('start_mode','absolute'),'held_joint_names':spec.get('held_joint_names',[]),'synthetic':spec['mode']!='hardware','quality':quality,
                     'files':[{'path':str(f.relative_to(self.folder)),'size':f.stat().st_size,'sha256':digest(f)} for f in sorted(self.folder.rglob('*')) if f.is_file() and f.name!='manifest.json']}

@@ -71,6 +71,8 @@ def build_base(stage, arch, profile, scratch, ui):
                  'official-runtime.example'):
         (app / 'config').mkdir(exist_ok=True)
         shutil.copy2(ROOT / 'config' / (name + '.json'), app / 'config')
+    if (ROOT / 'config/leader-urdf').is_dir():
+        copy_tree(ROOT / 'config/leader-urdf', app / 'config/leader-urdf')
     copy_tree(ROOT / 'assets/capture-voice', app / 'assets/capture-voice')
     for helper in ('ros', 'native'):
         copy_tree(ROOT / 'tools' / helper, app / 'tools' / helper)

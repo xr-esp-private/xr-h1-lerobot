@@ -1,19 +1,38 @@
-"""Capture-only fixed-pose hold. Only Reader's USB owner thread transmits."""
+"""Capture-only fixed-pose hold and official-URDF zero-gravity compensation.
+
+Only Reader's USB owner thread transmits.
+"""
 import copy
 import math
+from pathlib import Path
 import time
+from .gravity import DEFAULT_DAMPING_KD, LeaderGravityCompensation
 from .handheld import HANDHELD_LAYOUT
 from .homing import Homing
 
 
 class CaptureHold:
-    def __init__(self, leader, clock=time.monotonic):
+    def __init__(self, leader, clock=time.monotonic, gravity=None):
         self.leader=leader; self.clock=clock; self.arms={}; self.error=None
+        if gravity is not None:
+            self.gravity=gravity
+        else:
+            root=getattr(getattr(leader,'p',None),'root',None)
+            urdf_dir=(Path(root)/'config'/'leader-urdf') if root and (Path(root)/'config'/'leader-urdf').is_dir() else None
+            self.gravity=LeaderGravityCompensation(urdf_dir)
 
     @property
     def active(self): return bool(self.arms)
 
     def owns(self, side): return side in self.arms
+
+    def is_holding(self, side):
+        a=self.arms.get(side)
+        return bool(a and a['phase'] in ('PENDING','ENABLING','HELD','RETURNING'))
+
+    def is_free(self, side):
+        a=self.arms.get(side)
+        return not a or a['phase']=='GRAVITY_COMPENSATION'
 
     def adopt(self,side,token,targets):
         # Transfer the existing home lease without a disable/re-enable gap.
@@ -23,8 +42,10 @@ class CaptureHold:
         with self.leader.lock:
             phases=[a['phase'] for a in self.arms.values()]
             state=('FAULT' if self.error else 'HELD' if phases and all(v=='HELD' for v in phases)
+                   else 'GRAVITY_COMPENSATION' if phases and all(v=='GRAVITY_COMPENSATION' for v in phases)
                    else 'RELEASED' if not phases else 'TRANSITION')
-            return {'state':state,'error':self.error,'sides':{s:a['phase'] for s,a in self.arms.items()}}
+            return {'state':state,'error':self.error,'sides':{s:a['phase'] for s,a in self.arms.items()},
+                    'gravity_available':bool(self.gravity.available)}
 
     def hold(self):
         with self.leader.lock:
@@ -35,16 +56,21 @@ class CaptureHold:
             # 2026-10-30 现场修正:不再"有任一侧保持就整体早退"——轮次故障时常
             # 留下只有一侧保持的半状态,早退使另一侧永远补不上,回HOME被"请先
             # 等待双方示教臂保持确认"永久卡死。改为逐侧补齐:已在保持的侧不动,
-            # 缺失的侧按当前反馈锚定并保持。
+            # 缺失或零重力中的侧按当前反馈锚定并保持。
             now=self.clock()
             for side in ('left','right'):
-                if side in self.arms: continue
+                existing=self.arms.get(side)
+                if existing and existing['phase']!='GRAVITY_COMPENSATION': continue
                 arm=self.leader.arms.get(side,{})
                 if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):
                     raise ValueError(side+'：示教USB连接不可用')
                 rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
-                for i,j in enumerate(rows,1): Homing.guard_sample(j,now,initial=True,index=i)
-                self.arms[side]={'phase':'PENDING','target':[j['raw_rad'] for j in rows], 'token':object(), 'leased':True,'began':now}
+                for i,j in enumerate(rows,1): Homing.guard_sample(j,now,initial=existing is None,index=i)
+                if existing:
+                    existing.update(phase='ENABLING',target=[j['raw_rad'] for j in rows],began=now)
+                    existing.pop('settled',None)
+                else:
+                    self.arms[side]={'phase':'PENDING','target':[j['raw_rad'] for j in rows], 'token':object(), 'leased':True,'began':now}
             return self.public()
 
     def hold_side(self,side):
@@ -52,7 +78,8 @@ class CaptureHold:
         if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
         with self.leader.lock:
             if self.error: raise ValueError(self.error)
-            if side in self.arms: return self.public()
+            existing=self.arms.get(side)
+            if existing and existing['phase']!='GRAVITY_COMPENSATION': return self.public()
             if self.leader.home.active: raise ValueError('回零尚未完成')
             profile=self.leader.calibration.active
             if self.leader.layout!=HANDHELD_LAYOUT or not profile or profile.get('source_layout')!=HANDHELD_LAYOUT: raise ValueError('需要已标定的官方示教臂')
@@ -61,8 +88,47 @@ class CaptureHold:
                 raise ValueError(side+'：示教USB连接不可用')
             now=self.clock()
             rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+            for i,j in enumerate(rows,1): Homing.guard_sample(j,now,initial=existing is None,index=i)
+            if existing:
+                existing.update(phase='ENABLING',target=[j['raw_rad'] for j in rows],began=now)
+                existing.pop('settled',None)
+            else:
+                self.arms[side]={'phase':'PENDING','target':[j['raw_rad'] for j in rows], 'token':object(), 'began':now}
+            return self.public()
+
+    def gravity_comp_side(self,side):
+        """原位进入单侧零重力模式（保持电机使能并持续下发官方URDF重力补偿力矩）。"""
+        if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
+        with self.leader.lock:
+            if self.error: raise ValueError(self.error)
+            if not self.gravity.available: raise ValueError('缺少官方示教臂零重力动力学模型')
+            if self.leader.home.active: raise ValueError('回零尚未完成')
+            profile=self.leader.calibration.active
+            if self.leader.layout!=HANDHELD_LAYOUT or not profile or profile.get('source_layout')!=HANDHELD_LAYOUT:
+                raise ValueError('需要已标定的官方示教臂')
+            now=self.clock()
+            existing=self.arms.get(side)
+            if existing:
+                if existing['phase']=='GRAVITY_COMPENSATION': return self.public()
+                if existing['phase']!='HELD': raise ValueError(side+'侧尚未保持确认，请稍候再切换零重力')
+                rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+                for i,j in enumerate(rows,1): Homing.guard_sample(j,now,index=i,torque_limit=12. if i<=4 else 4.)
+                existing.update(phase='GRAVITY_COMPENSATION',target=[j['raw_rad'] for j in rows],gravity_at=now)
+                existing.pop('settled',None)
+                return self.public()
+            arm=self.leader.arms.get(side,{})
+            if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):
+                raise ValueError(side+'：示教USB连接不可用')
+            rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
             for i,j in enumerate(rows,1): Homing.guard_sample(j,now,initial=True,index=i)
-            self.arms[side]={'phase':'PENDING','target':[j['raw_rad'] for j in rows], 'token':object(), 'began':now}
+            self.arms[side]={'phase':'GRAVITY_PENDING','target':[j['raw_rad'] for j in rows],'token':object(),'began':now,'gravity_at':now}
+            return self.public()
+
+    def gravity_comp(self,sides=('left','right')):
+        """原位进入零重力模式（支持双臂或指定单侧）。"""
+        with self.leader.lock:
+            for side in sides:
+                self.gravity_comp_side(side)
             return self.public()
 
     def release_side(self,side):
@@ -72,15 +138,26 @@ class CaptureHold:
             if self.error: raise ValueError(self.error)
             arm=self.arms.get(side)
             if not arm: return self.public()
-            if arm['phase']!='HELD': raise ValueError(side+'侧尚未保持确认，请稍候再切换')
-            arm.update(phase='RELEASING',release_at=self.clock())
+            if arm['phase'] not in ('HELD','GRAVITY_COMPENSATION'): raise ValueError(side+'侧尚未保持确认，请稍候再切换')
+            now=self.clock()
+            if arm['phase']=='GRAVITY_COMPENSATION':
+                rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+                if all(isinstance(j.get('raw_rad'),(int,float)) and math.isfinite(j['raw_rad']) for j in rows):
+                    arm['target']=[j['raw_rad'] for j in rows]
+            arm.update(phase='RELEASING',release_at=now)
 
     def release(self):
         with self.leader.lock:
             if self.error: raise ValueError('保持故障，请托住示教臂后人工检查：'+self.error)
             for a in self.arms.values():
-                if a['phase']!='HELD': raise ValueError('请等待双方保持确认')
-            for a in self.arms.values(): a.update(phase='RELEASING',release_at=self.clock())
+                if a['phase'] not in ('HELD','GRAVITY_COMPENSATION'): raise ValueError('请等待双方保持确认')
+            now=self.clock()
+            for side,a in self.arms.items():
+                if a['phase']=='GRAVITY_COMPENSATION':
+                    rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+                    if all(isinstance(j.get('raw_rad'),(int,float)) and math.isfinite(j['raw_rad']) for j in rows):
+                        a['target']=[j['raw_rad'] for j in rows]
+                a.update(phase='RELEASING',release_at=now)
 
     def return_to(self,pose):
         """Move only to a coordinator-validated recorded pose, keeping USB leases."""
@@ -212,6 +289,19 @@ class CaptureHold:
                     if not a.get('period') and all(abs(g-q)<1e-6 for g,q in zip(a['goal'],a['target'])) and a.get('path') is not None and a['wp']+1<len(a['path']):
                         a['wp']+=1;a['goal']=a['path'][a['wp']]  # 当前途经点到达，推进下一点
                     a['last_step']=now
+                if a['phase']=='GRAVITY_PENDING':
+                    transport.begin_home(a['token']); a['leased']=True; a['phase']='GRAVITY_COMPENSATION'; a['began']=now; a['gravity_at']=now
+                    for i,q in enumerate(a['target'],1):
+                        transport.home_command(i,a['token'],q,0.,0.); transport.home_command(i,a['token'])
+                if a['phase']=='GRAVITY_COMPENSATION':
+                    if now-a['began']>2 and not all(j['status']==1 for j in rows): raise ValueError('未确认零重力使能')
+                    q_cur=[j['raw_rad'] for j in rows]
+                    a['target']=q_cur
+                    ramp_g=min(1.,max(0.2,(now-a.get('gravity_at',now))/.15+0.2))
+                    taus=self.gravity.torques(side,q_cur,scale=ramp_g,clamp=True)
+                    for i in range(1,7):
+                        transport.gravity_command(i,a['token'],DEFAULT_DAMPING_KD[i-1],taus[i-1])
+                    return
                 if a['phase']=='PENDING':
                     transport.begin_home(a['token']); a['leased']=True; a['phase']='ENABLING'; a['began']=now
                     for i,q in enumerate(a['target'],1):

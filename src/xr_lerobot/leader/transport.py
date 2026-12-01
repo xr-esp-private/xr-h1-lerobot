@@ -97,6 +97,13 @@ class SerialTransport:
         key='home_enable' if position is None else 'home_position'
         self.tx_counts[key]=self.tx_counts.get(key,0)+1
 
+    def gravity_command(self,joint,token,kd=0.,torque_ff=0.):
+        if token is None or token is not getattr(self,'_home_token',None):raise ValueError('没有有效的示教控制会话')
+        if not self.confirmed or not self.handheld_enabled or type(joint) is not int or not 1<=joint<=6:raise ValueError('重力补偿仅支持官方主臂J1–J6')
+        cid,payload=self.core.gravity_payload(joint,kd,torque_ff)
+        self._write_frame(cid,payload)
+        self.tx_counts['gravity_torque']=self.tx_counts.get('gravity_torque',0)+1
+
     def end_home(self,token):
         if token is getattr(self,'_home_token',None):self._home_token=None
 
