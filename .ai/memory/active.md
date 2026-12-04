@@ -1,5 +1,7 @@
 # Active Context
 
+- current(2026-12-04/readme-refresh): README 改为官方环境加最新标签安装。写明发布包不含电机驱动二进制，示教臂协议源码在安装时编译成 var/native/leader-*.so，整机 ROS 驱动不在包内。status=awaiting-confirmation。
+
 - current(2026-12-04/github-release-install): 仓库已公开，跟踪文件里没有 RKNN。jetson-inference-service 快进合并到 main。install.sh 默认下载最新标签的安装包，不再自动改成本地源码。公开安装命令是 releases/latest/download/install.sh。还没有标签，最新发布目前不存在，推一个标签后 Actions 才会放出安装包。status=awaiting-confirmation。
 
 - current(2026-12-04/trainer-reinstall-package): 3.204 的 xr-lerobot 用户服务已停并删除。安装目录、`~/src/xr-h1-lerobot` 和官方环境里的可编辑安装已去掉。官方 venv 仍是 torch 2.8.0+cpu / torchvision 0.23.0+cpu / lerobot 0.6.1。原配置和 state 在 ~/xr-lerobot-kept。安装包在 ~/xr-lerobot-bundle/xr-h1-lerobot-trainer.tar.gz，由用户自己部署。status=awaiting-confirmation。
