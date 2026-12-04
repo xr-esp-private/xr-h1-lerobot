@@ -1,6 +1,12 @@
 # Active Context
 
-- current(2026-12-04/official-h1-env): 示教机唯一解释器改为官方 ~/.venvs/h1-lerobot。install_ml 不再创建 .venv-lerobot，也不安装 vendor/lerobot 0.5.2。约束只允许 torch 2.8 与 torchvision 0.23 的已有本地版本，lerobot 保持 0.6.1。PyPI 的 0.6.1 不再因缺少 git 提交被拒绝。网页、训练和策略子进程都走这个 Python。3.204 已有 torch 2.8.0+cpu / torchvision 0.23.0+cpu / lerobot 0.6.1。status=awaiting-confirmation。
+- current(2026-12-04/github-release-install): 仓库已公开，跟踪文件里没有 RKNN。jetson-inference-service 快进合并到 main。install.sh 默认下载最新标签的安装包，不再自动改成本地源码。公开安装命令是 releases/latest/download/install.sh。还没有标签，最新发布目前不存在，推一个标签后 Actions 才会放出安装包。status=awaiting-confirmation。
+
+- current(2026-12-04/trainer-reinstall-package): 3.204 的 xr-lerobot 用户服务已停并删除。安装目录、`~/src/xr-h1-lerobot` 和官方环境里的可编辑安装已去掉。官方 venv 仍是 torch 2.8.0+cpu / torchvision 0.23.0+cpu / lerobot 0.6.1。原配置和 state 在 ~/xr-lerobot-kept。安装包在 ~/xr-lerobot-bundle/xr-h1-lerobot-trainer.tar.gz，由用户自己部署。status=awaiting-confirmation。
+
+- current(2026-12-04/drop-rknn): 代码已去掉 RKNN、板端 NPU 转换链和 Jetson 推理桥。策略子进程只接受 auto/torch/onnx_cpu，走官方 Python。有线跟随、零重力和官方环境保留。相关 139 项测试通过。整机 WlabRobot（10.42.0.2）已卸掉 rknn-toolkit-lite2，删掉检出里的 RKNN/Jetson 工具，运行中的采集服务仍健康，没有 RKNN 进程。原厂人脸和语音模型仍在 /opt/wlab/robot，未动。status=awaiting-confirmation。
+
+- current(2026-12-04/official-h1-env): 示教机唯一解释器改为官方 ~/.venvs/h1-lerobot。install_ml 不再创建 .venv-lerobot，也不安装 vendor/lerobot 0.5.2。约束只允许 torch 2.8 与 torchvision 0.23 的已有本地版本，lerobot 保持 0.6.1。PyPI 的 0.6.1 不再因缺少 git 提交被拒绝。网页、训练和策略子进程都走这个 Python。已提交 867c227 并推到 intranet/jetson-inference-service。3.204 官方环境安装本包前后均为 torch 2.8.0+cpu / torchvision 0.23.0+cpu / lerobot 0.6.1；worker 读到的修订号是 0.6.1，包位置在该 venv 的 site-packages。用户服务已切到这个 Python，--root 仍是原安装目录，双臂已按 query_only 重连，未发关节目标。status=awaiting-confirmation。
 
 - current(2026-12-04/wired-gripper-calibration): 有线示教页重新露出夹爪张合标定，按键标定保留。对照 arm_record_node：松开（JOY<1900）发 199/299，按住（JOY>2300）发 100/200；本系统 0 闭合发 100/200、1 张开发 199/299，标定页文案也是松开=张开。源码方向与官方一致，未改映射。标定入口改成按键、夹爪各一行。手柄标定卡片与上方示教臂卡片间隔 20px。已只替换 3.204 静态页 index-qUUsl4Rb.js，备份 /home/wlab/deploy-backups/h1-policy-ui-20261204.LX5aGjKg，未重启，双臂仍 query_only。status=awaiting-confirmation。
 

@@ -3,16 +3,16 @@
 官方环境装好之后，一条命令安装本包。它进入 `~/.venvs/h1-lerobot`，不新建第二套环境，也不安装、不升级 `torch`、`torchvision`、`lerobot`。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/xr-esp-private/xr-h1-lerobot/HEAD/install.sh | bash
+curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
 ```
 
-指定标签：
+不写标签时安装最新发布。指定标签：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/xr-esp-private/xr-h1-lerobot/HEAD/install.sh | bash -s -- --tag v1.2.3
+curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash -s -- --tag v1.2.3
 ```
 
-脚本从公开的 GitHub Release 下载 `xr-h1-lerobot-trainer.tar.gz`。打上标签并推到 GitHub 后，Actions 会发布这个安装包。
+打上标签并推到 GitHub 后，Actions 会发布 `install.sh` 和 `xr-h1-lerobot-trainer.tar.gz`。
 
 官方环境需要先在这台机器上存在。检查：
 

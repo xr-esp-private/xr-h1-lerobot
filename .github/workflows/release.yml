@@ -55,9 +55,9 @@ jobs:
           set -euo pipefail
           notes="示教机安装包。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
 
-          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/HEAD/install.sh | bash -s -- --tag ${GITHUB_REF_NAME}
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.sh | bash
 
-          安装进 ~/.venvs/h1-lerobot，不升级 torch、torchvision、lerobot。"
+          这条命令安装最新标签。安装进 ~/.venvs/h1-lerobot，不升级 torch、torchvision、lerobot。"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --clobber xr-h1-lerobot-trainer.tar.gz install.sh
           else

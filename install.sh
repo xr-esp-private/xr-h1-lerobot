@@ -17,9 +17,9 @@ usage() {
 用法：install.sh [--tag <标签>] [--dest <目录>] [--local] [--no-service]
 
 先完成官方安装（存在 ~/.venvs/h1-lerobot，或已 source ~/h1_env.sh）。
-默认从 GitHub Release 下载最新安装包，解到 ~/xr-h1-lerobot，装进官方环境并启动用户服务。
+默认下载 GitHub 上最新标签的安装包，解到 ~/xr-h1-lerobot，装进官方环境并启动用户服务。
 
-  --tag v1.2.3   安装指定标签，默认最新发布
+  --tag v1.2.3   安装指定标签，不写则用最新标签
   --dest DIR     解压目录，默认 ~/xr-h1-lerobot
   --local        安装脚本所在的这份源码，不再下载
   --no-service   只安装包，不写 systemd、不启动
@@ -50,15 +50,10 @@ versions() {
 BEFORE="$(versions)"
 echo "安装前：$BEFORE"
 
-if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [[ "$LOCAL" -eq 0 && "$DEST_SET" -eq 0 && -f "$SCRIPT_DIR/tools/setup.py" && -f "$SCRIPT_DIR/pyproject.toml" ]]; then
-    LOCAL=1
-    DEST="$SCRIPT_DIR"
-  fi
-fi
-
 if [[ "$LOCAL" -eq 1 ]]; then
+  if [[ "$DEST_SET" -eq 0 && -f "${BASH_SOURCE[0]:-}" ]]; then
+    DEST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
   if [[ ! -f "$DEST/tools/setup.py" ]]; then
     echo "找不到 $DEST/tools/setup.py" >&2
     exit 1
