@@ -5,6 +5,7 @@ import {policyRunParams} from './policy-run-params'
 import {api,type Item} from './platform-api'
 // 2026-11-03 用户定稿:运行面板统一——训练端=本机GPU推理+整机执行;整机端=本机执行。
 // 两端同一套UI/语义(开放时长、停止按钮、监控页、环境恢复提示)。
+const props=defineProps<{wiredOnly?:boolean}>()
 const identity=ref<Item>({}),peers=ref<Item[]>([]),models=ref<Item[]>([]),target=ref('')
 const model=ref(''),mode=ref('rehearsal'),task=ref(''),confirmed=ref(false)
 const busy=ref(false),stopping=ref(false),error=ref(''),job=ref<Item|null>(null),monitor=ref(false)
@@ -49,9 +50,14 @@ async function refresh(){
   if(busy.value||monitor.value)return
   const current=revision
   try{
-    const [id,d,m,j]=await Promise.all([api('identity'),api('devices'),api('models'),api('jobs')])
+    const [id,source,m,j]=await Promise.all([api('identity'),props.wiredOnly?api('leader/wired-h1'):api('devices'),api('models'),api('jobs')])
     if(current!==revision||busy.value||monitor.value)return
-    identity.value=id;peers.value=d.filter((v:Item)=>v.paired&&v.role==='collector');models.value=m.filter((v:Item)=>v.engine!=='onero-official-0.6.1')
+    identity.value=id
+    if(props.wiredOnly){
+      peers.value=source?.enabled?[{device_id:source.device_id,name:source.name,url:source.url}]:[]
+      if(!target.value&&source?.device_id)target.value=source.device_id
+    }else peers.value=source.filter((v:Item)=>v.paired&&v.role==='collector')
+    models.value=m.filter((v:Item)=>v.engine!=='onero-official-0.6.1')
     job.value=j.filter((v:Item)=>v.kind==='follow-control'&&v.spec?.source==='policy').sort((a:Item,b:Item)=>b.created_at.localeCompare(a.created_at))[0]||null
     if(!hydrated){
       if(job.value)restoreRun(job.value.spec)
@@ -81,12 +87,14 @@ async function start(previous?:Item){
   try{
     const runtime=policyRunParams(mode.value!=='rehearsal',previous)
     if(isTrainer.value){
-      if(!target.value)throw Error('请选择目标整机')
+      const rehearsal=mode.value==='rehearsal'
+      if(!rehearsal&&!target.value)throw Error('请选择目标整机')
       const obsKeys=Object.keys(chosen.value?.observation_schema||{})
       const cameras=obsKeys.filter(k=>k.startsWith('observation.images.')).map(k=>k.slice('observation.images.'.length))
-      job.value=await api('follow-jobs','POST',{target_device_id:target.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',source:'policy',
+      job.value=await api('follow-jobs','POST',{target_device_id:rehearsal&&props.wiredOnly?undefined:target.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',source:'policy',
         model_id:model.value,task:task.value||chosen.value?.dataset_task||undefined,cameras:cameras.length?cameras:['left'],
-        fps:5,ttl_ms:1000,record:false,confirm:confirmed.value,...runtime})
+        fps:5,ttl_ms:1000,record:false,confirm:confirmed.value,...runtime,
+        transport:props.wiredOnly&&!rehearsal?'wired':runtime.transport||'http'})
     }else{
       job.value=await api('local-policy-jobs','POST',{model_id:model.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',task:task.value||undefined,confirm:confirmed.value,...runtime})
     }
@@ -144,5 +152,5 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
     <span v-if="homeNote" class="muted small" style="align-self:center">{{homeNote}}</span>
   </div>
   <p v-if="error" class="error" role="alert">{{error}}</p>
-  <PolicyRunMonitor v-if="monitor&&job" :key="job.id" :job="job" :busy="busy" :error="error" @retry="retry" @fresh="freshRound" @updated="value=>job=value" :target="isTrainer?target||undefined:undefined" @close="monitor=false;refresh()"/>
+  <PolicyRunMonitor v-if="monitor&&job" :key="job.id" :job="job" :busy="busy" :error="error" :wired="wiredOnly" @retry="retry" @fresh="freshRound" @updated="value=>job=value" :target="isTrainer&&!wiredOnly?target||undefined:undefined" @close="monitor=false;refresh()"/>
 </section></template>

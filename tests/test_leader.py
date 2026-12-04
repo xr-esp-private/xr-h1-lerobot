@@ -187,6 +187,30 @@ def test_api_role_no_auto_connect_and_restart(p):
     assert client.post('/api/v1/leader/connect',json={'side':'left','device_id':'x'}).status_code==403
 
 
+def test_wired_leader_profile_is_read_only_and_home_uses_native_zero(p):
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p.config.update(ros_direct_wired=True, leader_layout='vendor-handheld-v1')
+    app = create_app(p, discovery=False)
+    client = TestClient(app, base_url='http://testserver:8092')
+    preview = client.get('/api/v1/leader/home/preview')
+    assert preview.status_code == 200
+    assert preview.json()['profile_version'] == NATIVE_ANGLE_SOURCE
+    state = client.get('/api/v1/leader/state').json()
+    assert state['control_raw_ready'] is False and 'alignment_readiness' not in state
+    assert all('方向适配' not in error for error in state['readiness_errors'])
+    assert any('串口未连接' in error for error in state['readiness_errors'])
+    assert client.get('/api/v1/leader/handheld-capture/button-calibration').status_code == 200
+    assert client.post('/api/v1/leader/home', json={'profile_version':'old-generic-profile'}).status_code == 409
+    for method, suffix in (
+        ('GET','alignment'), ('POST','alignment/start'), ('POST','calibration/capture'),
+        ('POST','calibration/apply'), ('POST','calibration/reset'), ('POST','calibration/rollback'),
+        ('POST','mapping'), ('POST','gripper-mapping'), ('POST','sessions'),
+    ):
+        assert client.request(method, '/api/v1/leader/'+suffix, json={}).status_code in (404,405)
+    assert client.get('/api/v1/leader/sessions').json() == []
+
+
 def test_unconfirmed_silent_adapter_sends_nothing(p,core):
     class Silent(FakeTransport):
         def receive(self): return []
@@ -388,3 +412,71 @@ def test_handheld_j7_zero_anchored_to_formula_midpoint(leader):
     profile=leader.calibration.apply_zero_direction(True,True)
     for n,v in profile['joints'].items():
         assert v['motor_reference_rad']==(0. if n.endswith('_7') else pytest.approx(.123))
+
+
+def test_official_usb_aliases_keep_device_ids_and_choose_correct_sides(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from serial.tools import list_ports
+    from xr_lerobot.leader import transport
+
+    serial_root = tmp_path / 'serial'
+    (serial_root / 'by-path').mkdir(parents=True)
+    nodes = [tmp_path / 'ttyACM1', tmp_path / 'ttyACM0']
+    aliases = {}
+    for side, suffix, node in zip(('left', 'right'), ('L', 'R'), nodes):
+        node.touch()
+        (serial_root / 'by-path' / side).symlink_to(node)
+        alias = tmp_path / ('ttyMasterCAN' + suffix)
+        alias.symlink_to(node)
+        aliases[side] = str(alias)
+    monkeypatch.setattr(transport, '_MASTER_ALIASES', aliases)
+    monkeypatch.setattr(transport, 'Path', lambda p: serial_root if p == '/dev/serial' else Path(p))
+    monkeypatch.setattr(list_ports, 'comports', lambda: [
+        SimpleNamespace(device=str(node), vid=1, pid=2, serial_number='same') for node in nodes
+    ])
+
+    inventory = transport.devices()
+    defaults = transport.connection_defaults(inventory, {'left': {'device_id': 'old', 'baudrate': 921600}},
+                                              handheld=True)
+    for side in aliases:
+        device = next(d for d in inventory if d['preferred_side'] == side)
+        assert device['path'] == aliases[side]
+        assert defaults[side]['device_id'] == device['id'] == 'by-path/' + side
+
+
+def test_official_process_blocks_before_serial_open(tmp_path, monkeypatch):
+    from xr_lerobot.leader import transport
+    import serial
+
+    proc = tmp_path / 'proc'
+    (proc / '123').mkdir(parents=True)
+    (proc / '123/comm').write_text('arm_record_node\n')
+    monkeypatch.setattr(transport, 'Path', lambda p: proc if p == '/proc' else Path(p))
+    monkeypatch.setattr(transport, 'devices', lambda: [{'id': 'test', 'path': '/unused'}])
+    monkeypatch.setattr(serial, 'Serial', lambda **kw: pytest.fail('must reject before opening serial'))
+    with pytest.raises(ValueError, match='官方 arm_record_node'):
+        transport.SerialTransport('test', 921600, None)
+
+
+def test_serial_exclusive_prevents_other_program_opening_same_tty(monkeypatch):
+    import errno
+    import os
+    import pty
+    from xr_lerobot.leader import transport
+
+    master, slave = pty.openpty()
+    port = os.ttyname(slave)
+    os.close(slave)
+    monkeypatch.setattr(transport, 'devices', lambda: [{'id': 'test', 'path': port}])
+    monkeypatch.setattr(transport, '_reject_official_node', lambda: None)
+    try:
+        connection = transport.SerialTransport('test', 921600, None)
+        try:
+            with pytest.raises(OSError) as exc:
+                os.open(port, os.O_RDWR | os.O_NOCTTY)
+            assert exc.value.errno == errno.EBUSY
+        finally:
+            connection.close()
+        os.close(os.open(port, os.O_RDWR | os.O_NOCTTY))
+    finally:
+        os.close(master)

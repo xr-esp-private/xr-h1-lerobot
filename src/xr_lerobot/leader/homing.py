@@ -8,7 +8,7 @@ import time
 import uuid
 from ..core import utc
 from .handheld import HANDHELD_LAYOUT
-from .mapping import held_names
+from .mapping import NATIVE_ANGLE_SOURCE, held_names
 
 TERMINAL=('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED')
 DEFAULT_SPEED_DEG_S=10.
@@ -50,7 +50,7 @@ class Homing:
         if force or now-self.saved_at>=.2:
             self.p.db.put('leader-home',self.session['id'],self.public());self.saved_at=now
 
-    def preview(self,side='both',speed_deg_s=DEFAULT_SPEED_DEG_S):
+    def preview(self,side='both',speed_deg_s=DEFAULT_SPEED_DEG_S,*,native_zero=False):
         if side not in ('left','right','both'):raise ValueError('请选择左臂、右臂或双臂')
         speed=number(speed_deg_s)
         if not 1<=speed<=MAX_SPEED_DEG_S:raise ValueError('示教回零速度限定1–10°/s')
@@ -60,13 +60,14 @@ class Homing:
         alignment=getattr(self.leader,'alignment',None)
         if alignment and alignment.public().get('state') in ('OBSERVING','PASSED'):blockers.append('请先取消或保存当前方向检测，再返回零位')
         if self.leader.layout!=HANDHELD_LAYOUT:blockers.append('仅支持已确认的6电机+手持布局')
-        if not profile or profile.get('source_layout')!=HANDHELD_LAYOUT:blockers.append('请先应用当前示教设备的完整零位/方向适配')
+        if not native_zero and (not profile or profile.get('source_layout')!=HANDHELD_LAYOUT):blockers.append('请先应用当前示教设备的完整零位/方向适配')
         for s in sides:
             arm=self.leader.arms.get(s,{})
             devices[s]=arm.get('device_id')
             if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):blockers.append(s+'：需连接已确认的可查询USB-CAN')
             for i in range(1,7):
-                n=f'{s}_joint_{i}';j=self.leader.samples.get(n,{});target=(profile or {}).get('joints',{}).get(n,{}).get('motor_reference_rad')
+                n=f'{s}_joint_{i}';j=self.leader.samples.get(n,{})
+                target=0.0 if native_zero else (profile or {}).get('joints',{}).get(n,{}).get('motor_reference_rad')
                 try:target=number(target)
                 except ValueError:target=None
                 raw=j.get('raw_rad');age=now-j.get('received_monotonic',-1)
@@ -84,16 +85,18 @@ class Homing:
         if duration+12>180:blockers.append('预计时长超过180秒，请手动靠近记录姿态后重试')
         manual_inputs=[]
         for s in sides:
-            target=(profile or {}).get('joints',{}).get(f'{s}_joint_7',{}).get('motor_reference_rad')
+            target=0.0 if native_zero else (profile or {}).get('joints',{}).get(f'{s}_joint_7',{}).get('motor_reference_rad')
             sample=getattr(self.leader,'handheld',{}).get(s,{})
             valid_target=isinstance(target,(int,float)) and math.isfinite(target)
+            j7_rad=sample.get('official_j7_rad',sample.get('j7_input_rad')) if native_zero else sample.get('j7_input_rad')
             manual_inputs.append({'side':s,'name':f'{s}_joint_7','current_adc1':sample.get('adc1_raw'),
-                'reference_adc1':round(2000+target*1000,1) if valid_target else None,
-                'logical_rad':None if not valid_target or sample.get('j7_input_rad') is None else
-                    (sample['j7_input_rad']-target)*(profile['joints'][f'{s}_joint_7'].get('direction',1)),
+                'reference_adc1':2047.5 if native_zero else (round(2000+target*1000,1) if valid_target else None),
+                'logical_rad':None if not valid_target or j7_rad is None else
+                    (j7_rad if native_zero else (j7_rad-target)*(profile['joints'][f'{s}_joint_7'].get('direction',1))),
                 'source_kind':'handheld_adc','actuated':False})
+        profile_version=NATIVE_ANGLE_SOURCE if native_zero else (profile['id'] if profile else None)
         return {'manual_inputs':manual_inputs,'available':not blockers,'blockers':list(dict.fromkeys(blockers)),'rows':rows,'side':side,'speed_deg_s':speed,
-            'estimated_s':round(duration+2,1),'profile_version':profile['id'] if profile else None,'device_ids':devices,
+            'estimated_s':round(duration+2,1),'profile_version':profile_version,'device_ids':devices,
             'motion_scope':'leader-only','manual_j7':True,'j7_note':('J7滚轮未参与映射，无需回中' if held_names(self.leader.mapping) else 'J7为手持滚轮输入，需手动回到参考中位；不会发送CAN8动作'),
             'after_return':'disable-and-verify','execution':False}
 
@@ -128,7 +131,7 @@ class Homing:
                     return old
             self.leader.busy()
             if spec['confirm'] is not True or spec['supported'] is not True:raise ValueError('请确认已托住示教臂并让开运动范围；结束将卸力')
-            v=self.preview(spec['side'],spec['speed_deg_s'])
+            v=self.preview(spec['side'],spec['speed_deg_s'],native_zero=spec['profile_version']==NATIVE_ANGLE_SOURCE)
             if not v['available']:raise ValueError('；'.join(v['blockers']))
             if spec['profile_version']!=v['profile_version'] or spec['device_ids']!=v['device_ids']:raise ValueError('零位版本或USB绑定已变化，请重新预览')
             now=self.clock();arms={}
@@ -199,7 +202,8 @@ class Homing:
             try:
                 if self.leader.p.closing.is_set():raise ValueError('服务关闭')
                 profile=self.leader.calibration.active
-                if not profile or profile['id']!=self.session['profile_version'] or self.leader.arms[side]['device_id']!=self.session['device_ids'][side]:raise ValueError('零位或USB设备版本变化')
+                native_zero=self.session['profile_version']==NATIVE_ANGLE_SOURCE
+                if (not native_zero and (not profile or profile['id']!=self.session['profile_version'])) or self.leader.arms[side]['device_id']!=self.session['device_ids'][side]:raise ValueError('零位或USB设备版本变化')
                 rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
                 for i,j in enumerate(rows,1):
                     try:self.guard_sample(j,now,index=i)

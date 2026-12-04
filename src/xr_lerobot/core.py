@@ -219,8 +219,9 @@ class Platform:
         self.pair_code = None
         self.closing = threading.Event()
         self.discovery = None
-        # Preserve existing identity/tokens while migrating the old shared TLS port.
-        for kind in ("peer", "discovered"):
+        # Preserve historical pairings as-is on a wired deployment.
+        from .wired_teleop import direct_enabled
+        for kind in (() if direct_enabled(self) else ("peer", "discovered")):
             for device in self.db.all(kind):
                 if not device.get("url") or (device.get("peer_url") and device["url"].startswith("http://")):
                     continue
@@ -243,11 +244,13 @@ class Platform:
             host = self.config["host"]
             host_source = "autodetected" if self.host_autodetected else "config"
         from .jetson_inference import inference_backend
+        from .wired_teleop import direct_enabled
+        peer_url = {} if direct_enabled(self) else {"peer_url": f"https://{host}:{self.config.get('peer_port',8094)}"}
         return {"device_id": self.device_id, "name": self.config["name"], "role": self.config["role"], "protocol": 1,
                 "capabilities": ["trainer", "leader"] if self.config["role"] == "trainer" else ["collector"],
                 "inference_backend": inference_backend(self.config),
                 "version": VERSION, "url": f"http://{host}:{self.config['port']}",
-                "peer_url": f"https://{host}:{self.config.get('peer_port',8094)}", "fingerprint": self.fingerprint,
+                **peer_url, "fingerprint": self.fingerprint,
                 "host_source": host_source}
 
     def free_check(self, extra=0):

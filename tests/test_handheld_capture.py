@@ -86,6 +86,20 @@ def test_same_session_hold_generation_and_resume(tmp_path):
     e.close()
 
 
+def test_save_hold_keeps_command_when_feedback_sags(tmp_path):
+    p=platform(tmp_path);e=Execution(p)
+    s=e.begin(SPEC|{'record':False,'handheld_capture':True},'peer','capture-hold');sid=s['id']
+    e.capture_control(sid,{'action':'resume','event_id':'resume1','position_rad':[0.]*14},'peer')
+    commanded=[.2]*14
+    e.update(sid,body(1,position_rad=commanded,capture_generation=1),'peer')
+    e.driver.q=[.05]*14
+    held=e.capture_control(sid,{'action':'hold','event_id':'hold-sag'},'peer')
+    assert held['capture_hold']['position_rad']==commanded
+    ack=e.update(sid,body(2,position_rad=[0.]*14,capture_generation=2),'peer')
+    assert ack['position_rad']==commanded and e.driver.target==commanded
+    e.close()
+
+
 @pytest.mark.parametrize('v',[None,[-1,1],[False,1],[float('nan'),1],[0,2]])
 def test_gripper_sentinels_and_invalid_feedback_rejected(v):
     with pytest.raises(ValueError):grippers(v)
@@ -450,6 +464,49 @@ def test_saved_pose_prepare_hold_record_and_return_same_session(tmp_path,monkeyp
     assert c.state=='RECORDING' and c.sid=='same-session' and count[0]==2
     assert events.count('home')==0 and events.count('follow')==1 and events.count('release')==2
     assert events.count('return-local')==2 and events.count('voice:at_start')==2
+
+
+@pytest.mark.parametrize(('scope','active'), [('both', ('left','right')), ('left', ('left',)), ('right', ('right',))])
+def test_record_start_opens_zero_gravity_for_the_capture_scope(tmp_path, monkeypatch, scope, active):
+    events = []
+    phases = dict.fromkeys(('left','right'), 'HELD')
+
+    def gravity(sides):
+        events.append(('gravity', sides))
+        phases.update(dict.fromkeys(sides, 'GRAVITY_ENTERING'))
+
+    p = platform(tmp_path,'trainer')
+    p.leader = SimpleNamespace(capture_hold=SimpleNamespace(
+        gravity_available=True, gravity_comp=gravity, public=lambda:{'sides':phases}))
+    c = HandheldCapture(p, voice=SimpleNamespace(status=lambda:{}))
+    c.enabled = c.work_pose_ready = True
+    c.token = 'token'
+    c.config = {'task':'test','cameras':['left'],'single_side':True,'active_side':scope,'gravity_compensation':True}
+    c.target = SimpleNamespace(call=lambda *args:{'recording_ready':True})
+
+    def wait(predicate, token, timeout=8, message=None):
+        if '零重力' in message:
+            assert not predicate()
+            phases.update(dict.fromkeys(active, 'GRAVITY_COMPENSATION'))
+        assert predicate()
+
+    def resume(token):
+        assert c.channel()['sides_held'] == {side:side not in active for side in phases}
+        events.append('resumed')
+
+    def begin(path, body):
+        assert path == 'recording' and body['action'] == 'start'
+        events.append('recording')
+        return {'recording':{'dataset_id':'segment'}}
+
+    monkeypatch.setattr(c, 'wait', wait)
+    monkeypatch.setattr(c, '_resume_and_wait', resume)
+    monkeypatch.setattr(c, 'call', begin)
+    monkeypatch.setattr(c, '_announce', lambda *args:None)
+    c.record_start('token')
+    assert events == [('gravity', active), 'resumed', 'recording']
+    assert c.state == 'RECORDING'
+    assert all(phases[side] == 'HELD' for side in phases if side not in active)
 
 
 def test_resume_source_capture_does_not_require_pose_alignment(tmp_path):
@@ -1008,6 +1065,119 @@ def test_linked_trajectory_replays_only_requested_path(controller,direction,acti
         assert p.db.get('job','test-job')['result']['session_state']=='STOPPED'
 
 
+@pytest.mark.parametrize('scenario', ['success','already_home','robot_wait','stop_return','stop_release','off_path','off_path_near_home'])
+def test_linked_home_release_follows_both_and_unpowers_only_after_home(controller, monkeypatch, scenario):
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    _, leader, _ = controller
+    p = leader.p
+    p.leader = leader
+    p.config.update(role='trainer',ros_direct_wired=True,allow_hardware_execution=True)
+    p.ros_transport = SimpleNamespace(ensure_wired=lambda *args,**kwargs:None)
+    leader.following = leader.recording = None
+    leader.state = lambda:{'source_layout':'vendor-handheld-v1'}
+    robot = {'valid':True,'position_rad':[.32]*14,
+             'contract':{'coordinate_space':'vendor_joint'},
+             'joint_limits':[{'minimum_rad':-2.,'maximum_rad':2.} for _ in range(14)]}
+    events = []
+    initial = {'already_home':0.,'off_path':1.,'off_path_near_home':-.32}.get(scenario,.32)
+    leader.samples = {n:{'raw_rad':initial,'received_monotonic':time.monotonic(),'status':1} for n in JOINT_NAMES}
+    if scenario=='already_home':robot['position_rad']=[0.]*14
+    path = [[value]*6 for value in (0.,.16,.32)]
+
+    class Hold:
+        error = None
+        arms = {'left':{},'right':{}}
+
+        def public(self):
+            return {'state':'HELD' if self.arms else 'RELEASED'}
+
+        def owns(self,side):
+            return side in self.arms
+
+        def hold(self):
+            events.append('hold-teacher')
+
+        def return_to_waypoints(self, paths, **kwargs):
+            assert paths == {'left':path[::-1],'right':path[::-1]}
+            events.append('reverse')
+            if scenario == 'stop_return':
+                c.end_session()
+                return
+            for name, row in leader.samples.items():
+                if not name.endswith('_joint_7'):row['raw_rad'] = 0.
+            if scenario != 'robot_wait':
+                robot['position_rad'] = [0.]*6+[.32]+[0.]*6+[.32]
+
+        def cancel_return(self):
+            pass
+
+        def cancel_release(self):
+            events.append('cancel-release')
+
+        def release_slow(self, side):
+            assert all(abs(robot['position_rad'][i])<.01 for i in range(14) if i not in (6,13))
+            events.append('release-'+side)
+            if scenario == 'stop_release':
+                c.end_session()
+                return
+            del self.arms[side]
+
+    target = SimpleNamespace(driver_state=lambda:copy.deepcopy(robot),close=lambda:None)
+    leader.capture_hold = Hold()
+    c = HandheldCapture(p,voice=SimpleNamespace(status=lambda:{},interrupt=lambda:None),target_factory=lambda *_:target)
+    c.config = {'active_side':'left'}
+    c.start_pose = {'leader_profile_version':'saved-profile','mapping_version':leader.mapping['id'],
+                    'target_device_id':'wired-h1', 'action_contract':robot['contract'],
+                    'position_rad':[.32]*14,'leader_angle_source':NATIVE_ANGLE_SOURCE,
+                    'return_trajectory':{'left':path,'right':path,'robot_home_rad':[0.]*14}}
+
+    def start_job(spec,token):
+        assert spec['active_side']=='both' and spec['transport']=='wired' and not spec['record']
+        events.append('connect')
+        c.job_id='linked-home-job'
+        c.attach({'id':'sid','last_target_rad':robot['position_rad']})
+        p.db.put('job',c.job_id,{'state':'RUNNING','ack_seq':1})
+        p.stops[c.job_id] = SimpleNamespace(set=lambda:p.db.put('job',c.job_id,{'state':'CANCELLED'}))
+
+    def control(action,token,*,replay=None):
+        assert replay==('home' if action=='resume' else None)
+        events.append(action)
+
+    def wait(predicate,token,timeout=8,message=None):
+        c.require(token)
+        if not predicate():raise ValueError(message)
+
+    p.start_follow_job = start_job
+    monkeypatch.setattr(c,'control',control)
+    monkeypatch.setattr(c,'wait',wait)
+    monkeypatch.setattr(c,'_wait_capture_phase',lambda *a,**kw:None)
+    monkeypatch.setattr(c,'_say_async',lambda *a,**kw:None)
+    request={'confirm':True,'supported':True,'target_device_id':'wired-h1','active_side':'left'}
+    with pytest.raises(ValueError,match='请确认'):
+        c.linked_home_release({**request,'supported':False})
+    assert c.linked_home_release(request)['home_release']['active']
+    action, token = c.commands.get_nowait()
+    assert action=='linked_test'
+    c._run_linked_test(token)
+    outcome = c.status()['home_release']
+    assert not outcome['active']
+    if scenario=='success':
+        assert events==['hold-teacher','connect','resume','reverse','hold','release-left','release-right']
+        assert outcome['result']=='completed' and outcome['error'] is None
+    elif scenario=='already_home':
+        assert events==['release-left','release-right']
+        assert outcome['result']=='completed'
+    else:
+        assert 'release-right' not in events and outcome['result']!='completed'
+        if scenario.startswith('off_path'):
+            assert 'reverse' not in events and '离已录轨迹过远' in outcome['error']
+        elif scenario=='robot_wait':
+            assert 'release-left' not in events and '整机未到达' in outcome['error']
+        else:
+            assert outcome['result']=='stopped' and 'cancel-release' in events
+
+
 def test_linked_trajectory_session_cannot_record(tmp_path):
     execution=Execution(platform(tmp_path))
     try:
@@ -1428,6 +1598,166 @@ def test_capture_resume_waits_for_aligned_sample_before_remote_request(tmp_path)
     c.control('resume','token')
     assert len(samples)==2 and len(calls)==1
     assert calls[0][1]['position_rad']==[.01]*14 and c.channel()['generation']==1
+
+
+@pytest.mark.parametrize('demo', ['left', 'right'])
+def test_native_single_demonstration_replays_measured_and_mirrored_lanes(tmp_path, monkeypatch, demo):
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+    from xr_lerobot.work_trajectory import portable_trajectory
+
+    p = platform(tmp_path, 'trainer')
+    profile = {'id':'cal', 'joints':{
+        f'{side}_joint_{i}':{'motor_reference_rad': .1, 'direction': 1 if side=='left' else -1,
+                            'joint_rad_per_motor_rad': 2. if side=='left' else 1.}
+        for side in ('left','right') for i in range(1,7)}}
+    mapping = {'id':'map', 'joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+    p.leader = SimpleNamespace(calibration=SimpleNamespace(active=profile), mapping=mapping,
+                               samples={}, capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'}))
+    c = HandheldCapture(p, voice=SimpleNamespace(status=lambda:{'available':True}))
+    other = 'right' if demo=='left' else 'left'
+    base = 7 if other=='right' else 0
+    raw_home = {'left':[.01]*6,'right':[-.02]*6}
+    travel = .2 if demo=='left' else -.4
+    path = [raw_home[demo][:], [raw_home[demo][0]+travel/2]+raw_home[demo][1:],
+            [raw_home[demo][0]+travel]+raw_home[demo][1:]]
+    robot_home = [0.]*14
+    bounds = [{'minimum_rad':-1.,'maximum_rad':1.} for _ in JOINT_NAMES]
+    raw_pose = {demo:path[-1],other:raw_home[other][:]}
+    saved = {'id':'pose','leader_angle_source':NATIVE_ANGLE_SOURCE,'raw_motor_rad':raw_pose,
+             'position_rad':raw_pose['left']+[.4]+raw_pose['right']+[-.3],
+             'gripper_opening':[.1,.8], 'leader_profile_version':'cal','mapping_version':'map',
+             'robot_joint_limits':bounds, 'action_contract':{'coordinate_space':'vendor_joint'}}
+    c.config = {'single_side':True, 'active_side':'both', 'target_device_id':'robot'}
+    c._traj = {demo:path,other:[raw_home[other][:], raw_home[other][:]],'robot_home_rad':robot_home}
+    assert c._seal_trajectory(saved, validate_path=True)
+    saved = p.db.get('leader','capture-start-pose')
+    assert saved['return_trajectory']['mirrored'] is False
+    assert c._with_native_mirror(saved | {'return_trajectory':{
+        **saved['return_trajectory'], 'demonstrated_scope':demo}})['return_trajectory']['mirrored'] is False
+    # An older saved pose lacks the recording-scope field.
+    saved['return_trajectory'].pop('demonstrated_scope')
+    c.start_pose = saved
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate', lambda pose,*args,**kwargs:pose)
+
+    assert c._with_native_mirror(saved,demo) is saved
+    both_measured = copy.deepcopy(saved)
+    both_measured['return_trajectory'][other][-1][0] += .3
+    assert c._with_native_mirror(both_measured) is both_measured
+    status = c.enable({'confirm':True,'supported':True})
+    assert status['mirrored_from']==demo
+    playback = c.round_pose
+    expected = [raw_home[other][0]+(-.4 if demo=='left' else .2)]+raw_home[other][1:]
+    assert playback['return_trajectory'][demo]==path
+    assert playback['return_trajectory'][other][0]==raw_home[other]
+    assert playback['return_trajectory'][other][-1]==pytest.approx(expected)
+    assert playback['raw_motor_rad'][other]==pytest.approx(expected)
+    assert playback['return_trajectory']['robot_home_rad']==robot_home
+    assert playback['gripper_opening']==saved['gripper_opening']
+    assert playback['position_rad'][6]==.4 and playback['position_rad'][13]==-.3
+    outgoing = portable_trajectory(playback,profile,mapping)
+    assert outgoing[other]['positions'][-1][:6]==pytest.approx(expected)
+    assert outgoing[other]['positions'][0][:6]==robot_home[base:base+6]
+    for side, home in raw_home.items():
+        p.leader.samples.update({f'{side}_joint_{axis}':{'raw_rad':value}
+                                 for axis,value in enumerate(home,1)})
+    paths, periods = c._replay_paths(playback['return_trajectory'],'work')
+    assert paths[demo][-1]==path[-1]
+    assert paths[other][-1]==pytest.approx(expected)
+    assert periods[demo]==periods[other]
+    assert c.start_pose['raw_motor_rad'][other]==raw_home[other]
+    assert p.db.get('leader','capture-start-pose')['return_trajectory']['mirrored'] is False
+
+    tighter = copy.deepcopy(bounds)
+    tighter[base] = {'minimum_rad':-.15,'maximum_rad':.15}
+    with pytest.raises(ValueError,match='J1 镜像轨迹超出'):
+        c._with_native_mirror(saved | {'robot_joint_limits':tighter})
+    with pytest.raises(ValueError,match='原示教标定'):
+        c._with_native_mirror(saved | {'leader_profile_version':'changed'})
+
+
+@pytest.mark.parametrize('scope',['left','both'])
+def test_wired_measured_pose_can_be_reused_with_no_manual_profile(tmp_path, scope):
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    mapping = {'id':'existing-j7-mapping', 'joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+    p.leader = SimpleNamespace(lock=threading.RLock(), mapping=mapping, calibration=SimpleNamespace(active=None),
+        arms={side:{'connected':True} for side in ('left','right')},
+        capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'}))
+    c = HandheldCapture(p, voice=SimpleNamespace(status=lambda:{'available':True}))
+    terminal_right = [0.]*6 if scope=='left' else [.2]*6
+    c.start_pose = {'id':'measured','target_device_id':'wired-h1','leader_angle_source':NATIVE_ANGLE_SOURCE,
+        'leader_profile_version':NATIVE_ANGLE_SOURCE,'mapping_version':mapping['id'],
+        'action_contract':{'coordinate_space':'vendor_joint'},'position_rad':[.2]*7+terminal_right+[0.],
+        'raw_motor_rad':{'left':[.2]*6,'right':terminal_right},
+        'return_trajectory':{'left':[[0.]*6,[.2]*6],'right':[[0.]*6,terminal_right]}}
+    c.config = {'target_device_id':'wired-h1','active_side':scope,'single_side':True}
+    status = c.enable({'confirm':True,'supported':True})
+    assert status['state']=='PREPARING' and status['mirrored_from'] is None
+    assert c.round_pose==c.start_pose
+    c.enabled = False
+    p.leader.mapping['id'] = 'changed-j7-mapping'
+    with pytest.raises(ValueError, match='标定或映射已变化'):
+        c.enable({'confirm':True,'supported':True})
+
+
+def test_wired_mirror_reuses_verified_device_profile_without_rewriting_pose(tmp_path):
+    from xr_lerobot.core import atomic_json
+    from xr_lerobot.leader.calibration import Calibration
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    devices = {'left':'left-adapter', 'right':'right-adapter'}
+    profile = {'id':'verified-cal', 'schema':'xr.leader-calibration/v1', 'source_layout':HANDHELD_LAYOUT,
+               'scale_operator_confirmed':True, 'devices':devices, 'joints':{}}
+    for side, direction, scale in (('left',1,1.5), ('right',-1,1.)):
+        for i in range(1,7):
+            name = f'{side}_joint_{i}'
+            profile['joints'][name] = {
+                'direction':direction, 'joint_rad_per_motor_rad':scale,
+                'direction_evidence':{'physical_motion_confirmed':True, 'name':name, 'direction':direction,
+                                      'source_layout':HANDHELD_LAYOUT, 'device_ids':{side:devices[side]}}}
+    archived_path = p.var/'leader/calibration/verified-cal.json'
+    atomic_json(archived_path, profile)
+    calibration = Calibration(p)
+    calibration.activate(profile)
+    p.leader = SimpleNamespace(calibration=calibration, arms={
+        side:{'device_id':did,'connected':True} for side,did in devices.items()})
+    c = HandheldCapture(p)
+    raw_home = {'left':[.01]*6, 'right':[-.02]*6}
+    robot_home = [0.]*14
+    saved = {'id':'already-saved', 'leader_angle_source':NATIVE_ANGLE_SOURCE, 'device_ids':devices,
+             'leader_profile_version':'verified-cal', 'raw_motor_rad':{'left':[.21]*6,'right':[-.02]*6},
+             'position_rad':[.21]*6+[.4]+[-.02]*6+[-.3],
+             'robot_joint_limits':[{'minimum_rad':-1.,'maximum_rad':1.} for _ in range(14)],
+             'return_trajectory':{'left':[raw_home['left'],[.21]*6],
+                                  'right':[raw_home['right']]*2, 'robot_home_rad':robot_home}}
+    original = copy.deepcopy(saved)
+    p.db.put('leader','capture-start-pose',saved)
+    archive_before = archived_path.read_bytes()
+    playback = c._with_native_mirror(saved, 'both')
+    assert playback['return_trajectory']['right'][0] == raw_home['right']
+    assert playback['return_trajectory']['right'][-1] == pytest.approx([-.32]*6)
+    assert playback['return_trajectory']['robot_home_rad'] == robot_home
+    assert playback['id'] == saved['id'] and saved == original
+    assert p.db.get('leader','capture-start-pose') == original
+    assert archived_path.read_bytes() == archive_before
+    p.leader.arms['right']['device_id'] = 'new-adapter'
+    with pytest.raises(ValueError,match='右臂 USB 绑定已变化'):
+        c._with_native_mirror(saved, 'both')
+    assert c._with_native_mirror(saved, 'left') is saved
+    p.leader.arms['right']['device_id'] = devices['right']
+    unverified = copy.deepcopy(profile)
+    unverified['joints']['right_joint_6']['direction_evidence'] = {}
+    atomic_json(archived_path, unverified)
+    with pytest.raises(ValueError,match='配置版本'):
+        c._with_native_mirror(saved, 'both')
+    calibration.activate(unverified)
+    with pytest.raises(ValueError,match='右臂 J6 镜像方向'):
+        c._with_native_mirror(saved, 'both')
 
 
 @pytest.mark.parametrize('demo', ['left', 'right'])

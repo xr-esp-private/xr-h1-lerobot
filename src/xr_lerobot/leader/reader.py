@@ -17,6 +17,9 @@ from .handheld import HANDHELD_LAYOUT, MOTOR_LAYOUT, CAN_ID, decode as decode_ha
 
 class Leader:
     def __init__(self,p,transport_factory=SerialTransport,core_factory=Core):
+        from ..wired_teleop import direct_enabled
+
+        self.wired_native = direct_enabled(p)
         self.p=p; self.factory=transport_factory; self.core_factory=core_factory; self.core=None
         self.layout=p.config.get("leader_layout",MOTOR_LAYOUT)
         if self.layout not in (HANDHELD_LAYOUT,MOTOR_LAYOUT):raise ValueError("未知示教布局")
@@ -73,10 +76,13 @@ class Leader:
                         with self.lock:
                             old=self.samples.get(n);dt=now-old['received_monotonic'] if old else 0
                             velocity=(sample['j7_input_rad']-old['raw_rad'])/dt if dt>0 else 0.
+                            official_prev=old.get('official_j7_rad',old['raw_rad']) if old else 0.
+                            official_vel=(sample['official_j7_rad']-official_prev)/dt if old and dt>0 else 0.
                             self.seq+=1;sample.update(received_monotonic=now,seq=self.seq)
                             self.handheld[side]=sample
                             self.handheld_history[side].append((now,sample["adc1_raw"],sample["joy_raw"]))
-                            value={'raw_rad':sample['j7_input_rad'],'velocity_rad_s':velocity,'velocity_estimated':True,
+                            value={'raw_rad':sample['j7_input_rad'],'official_j7_rad':sample['official_j7_rad'],
+                                'velocity_rad_s':velocity,'official_j7_velocity_rad_s':official_vel,'velocity_estimated':True,
                                 'status':None,'torque_nm':None,'source_kind':'handheld_adc','adc1_raw':sample['adc1_raw'],
                                 'received_monotonic':now,'seq':self.seq}
                             self.samples[n]=value;self.history[n].append((now,value['raw_rad'],velocity))
@@ -189,10 +195,10 @@ class Leader:
                 motor_velocity=sum(velocity_samples)/len(velocity_samples) if velocity_samples else None
                 # The latest measured velocity has the same freshness contract
                 # as its position; a shorter smoothing window must not erase it.
-                if motor_velocity is None and valid:motor_velocity=v.get('velocity_rad_s')
+                if motor_velocity is None and raw_valid:motor_velocity=v.get('velocity_rad_s')
                 logical_velocity=motor_velocity*c['direction']*c.get('joint_rad_per_motor_rad',1) if valid and c and motor_velocity is not None else None
                 if logical_velocity is not None and abs(logical_velocity)<.01:logical_velocity=0.
-                joints.append({"name":name,**v,"logical_velocity_rad_s":logical_velocity,"mapped":name not in held,"feedback_age_s":age,"feedback_fresh":feedback_fresh,"raw_valid":raw_valid,"valid":bool(valid),"position_rad":position,"calibrated":bool(c),"feedback_hz":frequency,"capture_ready":not reason,"capture_reason":reason,"direction_capture_ready":direction_ready,"feedback_gap_count":sum(d>.05 for d in diffs)})
+                joints.append({"name":name,**v,"motor_velocity_rad_s":motor_velocity,"logical_velocity_rad_s":logical_velocity,"mapped":name not in held,"feedback_age_s":age,"feedback_fresh":feedback_fresh,"raw_valid":raw_valid,"valid":bool(valid),"position_rad":position,"calibrated":bool(c),"feedback_hz":frequency,"capture_ready":not reason,"capture_reason":reason,"direction_capture_ready":direction_ready,"feedback_gap_count":sum(d>.05 for d in diffs)})
             span=max(received)-min(received) if len(received)==14 else None
             control_span=max(control_received)-min(control_received) if len(control_received)==len(required) else None
             intervals.sort()
@@ -209,7 +215,8 @@ class Leader:
                 "gripper":{"supported":False,"reason":"按官方采集方式仅记录手持原始输入，不提供独立夹爪控制"},"execution":False,"homing":self.home.public()}
             result['calibration_ready']=all(j['calibrated'] for j in joints if j['name'] in required)
             errors=[]
-            if not result['calibration_ready']:errors.append('示教零位/方向适配未应用、布局不匹配或示教臂未连接')
+            if not self.wired_native and not result['calibration_ready']:
+                errors.append('示教零位/方向适配未应用、布局不匹配或示教臂未连接')
             for side,label in (('left','左'),('right','右')):
                 rows=[j for j in joints if j['name'] in required and j['name'].startswith(side+'_')]
                 bad=[j for j in rows if not j['raw_valid']]
@@ -223,11 +230,13 @@ class Leader:
                 elif all(j.get('feedback_fresh') for j in bad):reason='电机使能中（反馈正常）：开始采集时会自动失能'
                 else:reason='电机未卸力或状态异常'
                 errors.append(label+'示教臂 '+axes+'：'+reason)
-            if result['control_raw_ready'] and not result['valid'] and result['calibration_ready']:errors.append('示教逻辑角超出标定范围或换算无效')
+            if not self.wired_native:
+                if result['control_raw_ready'] and not result['valid'] and result['calibration_ready']:
+                    errors.append('示教逻辑角超出标定范围或换算无效')
+                from .alignment import readiness
+                result['alignment_readiness']={n:readiness(result,n) for n in NAMES}
             if not result['control_raw_ready'] and all(j['raw_valid'] for j in joints if j['name'] in required):errors.append('示教两侧采样时间差超过100毫秒')
             result['readiness_errors']=errors
-            from .alignment import readiness
-            result['alignment_readiness']={n:readiness(result,n) for n in NAMES}
             result['coordinates']={'input_space':'vendor_input','input_unit':'rad','logical_space':'h1_logical_joint','logical_ready':result['valid'],'requires_calibration_for_input_recording':False}
             return result
 

@@ -4,11 +4,12 @@ import copy,json,os,queue,threading
 class DiagnosticAudit:
     def __init__(self,folder):
         self.folder=folder;self.queue=queue.Queue(256);self.failed=threading.Event();self.stop=threading.Event();self.error=None
+        self.dropped=0
         self.thread=threading.Thread(target=self._write,daemon=True,name='follow-diagnostic-audit');self.thread.start()
     def append(self,value):
         if self.failed.is_set():raise OSError(self.error or '诊断日志写入失败')
         try:self.queue.put_nowait(copy.deepcopy(value))
-        except queue.Full:raise OSError('诊断日志队列已满')
+        except queue.Full:self.dropped+=1
     def _write(self):
         try:
             self.folder.mkdir(exist_ok=True)
@@ -25,3 +26,8 @@ class DiagnosticAudit:
     def close(self):
         self.stop.set();self.thread.join(2)
         if self.thread.is_alive():self.error='诊断日志刷新超时';self.failed.set()
+        try:
+            self.folder.mkdir(parents=True,exist_ok=True)
+            (self.folder/'summary.json').write_text(json.dumps({'dropped':self.dropped},ensure_ascii=False))
+        except Exception as exc:
+            if not self.failed.is_set():self.error=str(exc)[:300];self.failed.set()

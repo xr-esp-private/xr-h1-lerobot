@@ -23,4 +23,5 @@ test('rejects unbounded frames and truncated payloads',async()=>{
 test('uses same-origin direct and paired camera paths',()=>{
  assert.equal(cameraStreamUrl('left'),'/api/v1/cameras/left/stream.mjpeg')
  assert.equal(cameraStreamUrl('head','h1'),'/api/v1/devices/h1/proxy/cameras/head/stream.mjpeg')
+ assert.equal(cameraStreamUrl('left','wired-h1',true),'/api/v1/leader/wired-h1/cameras/left/stream.mjpeg')
 })

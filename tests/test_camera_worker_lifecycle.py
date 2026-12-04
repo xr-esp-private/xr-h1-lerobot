@@ -77,3 +77,38 @@ def test_prewarm_without_observations_expires_and_can_reopen(monkeypatch, tmp_pa
     assert feed.last_observation_at is None
     feed.set_subscription(True, cameras=['head'])
     assert feed.last_observation_at == 32.
+
+
+def test_wired_camera_retries_after_router_startup_failure(monkeypatch, tmp_path):
+    from xr_lerobot import camera_feed
+
+    setup = tmp_path / 'setup.bash'
+    setup.touch()
+    monkeypatch.setattr(camera_feed, 'ROS_SETUP', setup)
+    (tmp_path / 'logs').mkdir()
+    worker = tmp_path / 'tools/ros/camera_worker.py'
+    worker.parent.mkdir(parents=True)
+    worker.write_text("""
+from pathlib import Path
+import socket
+import sys
+
+attempt = Path(__file__).with_suffix('.attempt')
+if not attempt.exists():
+    attempt.touch()
+    raise SystemExit(1)
+
+ipc = socket.socket(fileno=int(sys.argv[2]))
+message = b'{"kind":"ready"}'
+ipc.sendall(len(message).to_bytes(4, 'big') + message)
+while ipc.recv(4096):
+    pass
+""")
+    feed = camera_feed.CameraFeed(SimpleNamespace(root=tmp_path, var=tmp_path, config={}), wired=True)
+    try:
+        assert not feed.start() and feed.failed and feed.proc is None and feed.ipc is None
+        assert not feed.start()
+        feed.retry_at = 0.
+        assert feed.start() and feed.ready and not feed.failed
+    finally:
+        feed.close()

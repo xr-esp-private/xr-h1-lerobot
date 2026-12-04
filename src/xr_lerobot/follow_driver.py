@@ -50,6 +50,7 @@ class SystemDriver:
             return reply['result']
 
     def snapshot(self):return self.call('snapshot')
+    def streaming_snapshot(self):return self.call('snapshot',prefer_cached=True)
     def begin(self,sid,positions,velocity,ttl_ms,dynamic=False):return self.call('stream_begin',id=sid,positions=positions,velocity=velocity,ttl_ms=ttl_ms,dynamic=dynamic)
     def update(self,sid,seq,positions,velocities=None,gripper=None):
         body={'id':sid,'seq':seq,'positions':positions}

@@ -2,6 +2,7 @@ import time
 import threading
 from types import SimpleNamespace
 import pytest
+from xr_lerobot.action_adapter import JOINT_NAMES
 from xr_lerobot.capture_scope import active_side, apply_scope, capture_positions
 from xr_lerobot.handheld_capture import HandheldCapture
 
@@ -21,17 +22,18 @@ def test_inactive_arm_and_claw_are_fixed_even_when_policy_requests_motion():
 
 def coordinator(tmp_path,monkeypatch):
     current={'q':[.2]*14}
-    leader=SimpleNamespace(lock=threading.RLock(),mapping={},samples={})
-    leader.state=lambda:{'position_rad':current['q'][:]}
+    mapping={'id':'map','joints':[{'source':name,'target':name} for name in JOINT_NAMES]}
+    leader=SimpleNamespace(lock=threading.RLock(),mapping=mapping,samples={})
+    leader.state=lambda:{'position_rad':current['q'][:],'joint_names':JOINT_NAMES,
+                         'valid':True,'leader_profile_version':'profile'}
     leader.samples={f'{side}_joint_{i}':{'raw_rad':.2,'received_monotonic':time.monotonic()} for side in ('left','right') for i in range(1,7)}
     db=SimpleNamespace(get=lambda *a:None,put=lambda *a:None)
-    p=SimpleNamespace(leader=leader,db=db,root=tmp_path,var=tmp_path,closing=threading.Event())
+    p=SimpleNamespace(leader=leader,db=db,root=tmp_path,var=tmp_path,closing=threading.Event(),config={'role':'trainer'})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None))
     c.enabled=True;c.token='t';c.state='HOLDING';c.config={'single_side':True,'active_side':'both','target_device_id':'robot'}
     c.round_pose={'position_rad':[.2]*14,'raw_motor_rad':{'left':[.2]*6,'right':[.2]*6},'return_trajectory':{'left':[[0.]*6,[.2]*6],'right':[[0.]*6,[.2]*6]}}
     c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':[.2]*14},get=lambda sid:{'state':'ACTIVE','last_ack':{'phase':'aligning','capture_generation':c.channel()['generation']}})
     c.sid='session';c._channel={'holding':True,'generation':1,'position_rad':[.2]*14}
-    monkeypatch.setattr('xr_lerobot.handheld_capture.preview',lambda state,*a:state)
     monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**kw:None)
     def control(action,token=None):c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
     c.control=control
@@ -87,7 +89,6 @@ def test_held_alone_does_not_mean_at_work_pose(tmp_path,monkeypatch):
 def test_collector_enforces_model_scope_on_every_update(tmp_path):
     from xr_lerobot.core import Platform
     from xr_lerobot.follow_execution import Execution
-    from xr_lerobot.action_adapter import JOINT_NAMES
     p=Platform(tmp_path,{'role':'collector','name':'test','host':'192.168.5.47','port':8092,'min_free_bytes':0})
     engine=Execution(p)
     spec={'mode':'rehearsal','source':'policy','task':'single-arm','leader_profile_version':'v','mapping_version':'m','record':False,'active_side':'left','work_pose':{'position_rad':[.02]*14,'gripper_opening':[.8,.9]}}
@@ -117,3 +118,15 @@ def test_stationary_legacy_trajectory_can_only_hold_at_the_actual_work_pose(tmp_
     monkeypatch.setattr(c,'_work_pose_reached',lambda:True)
     c.replay_return('t',traj,forward=True)
     assert c.work_pose_ready and c.channel()['holding']
+
+
+def test_parked_side_preserves_held_j7_for_native_capture(tmp_path,monkeypatch):
+    c,_=coordinator(tmp_path,monkeypatch)
+    c.leader.mapping['joints'][6]['mode']='hold'
+    c._channel['position_rad'][6]=.31
+    c._native_source=True
+    c.leader.state=lambda:{
+        'joint_names':JOINT_NAMES,'control_raw_ready':True,'leader_profile_version':'profile',
+        'joints':[{'name':n,'raw_rad':.12,'raw_valid':n!='left_joint_7'} for n in JOINT_NAMES]}
+    c._refresh_parked()
+    assert c.resume_goal()==[.12]*6+[.31]+[.12]*7

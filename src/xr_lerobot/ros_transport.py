@@ -2,8 +2,11 @@
 
 import copy
 import importlib.util
+import ipaddress
+import math
 import json
 import os
+import re
 import secrets
 import select
 import shlex
@@ -20,8 +23,7 @@ from typing import TextIO
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
-from .discovery import ADDRESS_TTL
-from .lan import Lan
+from .lan import Lan, current_lan
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,24 @@ class Worker:
     failed: bool = False
 
 
+def wired_ros_environment(config, env):
+    """Use the OEM router on the configured Ethernet device directly."""
+    robot = ipaddress.IPv4Address(config.get("ros_direct_robot_ip", "10.42.0.2"))
+    interface = config.get("ros_direct_interface", "enp2s0")
+    if (not isinstance(interface, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", interface)
+        or interface.startswith(("wl", "lo"))):
+        raise ValueError("原厂 ROS 直连需要明确的有线网卡")
+    endpoint = json.dumps([f"tcp/{robot}:7447#iface={interface}"])
+    result = dict(env)
+    for key in ("RMW_ZENOH_SESSION_CONFIG_URI", "ZENOH_SESSION_CONFIG_URI", "CYCLONEDDS_URI",
+                "ROS_LOCALHOST_ONLY", "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS"):
+        result.pop(key, None)
+    result.update(ROS_DOMAIN_ID="0", RMW_IMPLEMENTATION="rmw_zenoh_cpp",
+                  ZENOH_CONFIG_OVERRIDE=f'mode="client";connect/endpoints={endpoint};'
+                                        'listen/endpoints=[];scouting/multicast/enabled=false')
+    return result
+
+
 class RosTransport:
     check_interval = 1.0
     debounce = 1.0
@@ -86,7 +106,7 @@ class RosTransport:
         self.network_source = network_source
         self.worker = Path(p.config.get("ros_worker_path", p.root / "tools/ros/teleop_ros_worker.py"))
         self.wire = None
-        if self.worker.exists() and self.worker.with_name("teleop_wire.py").exists():
+        if not self.direct_wired and self.worker.with_name("teleop_wire.py").is_file():
             spec = importlib.util.spec_from_file_location("xr_teleop_wire_runtime", self.worker.with_name("teleop_wire.py"))
             self.wire = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.wire)
@@ -104,10 +124,25 @@ class RosTransport:
         self.session_peers = {}
         self.acks = {}
         self.rejected = 0
+        self.wired_feedback = {}
+        self.wired_graph = {}
+        self.wired_aux = {}
+        self.wired_events = {}
 
     def _network(self, *, fresh=False):
         if self.network_source is not None:
             return self.network_source()
+        if self.direct_wired:
+            local = str(ipaddress.IPv4Address(self.p.config.get("ros_direct_local_ip", "10.42.0.1")))
+            remote = str(ipaddress.IPv4Address(self.p.config.get("ros_direct_robot_ip", "10.42.0.2")))
+            interface = self.p.config.get("ros_direct_interface", "enp2s0")
+            if not isinstance(interface, str) or interface.startswith(("wl", "lo")):
+                raise ValueError("直连必须使用有线网卡")
+            lan = current_lan(interface=interface, preferred_host=local)
+            if lan is None or lan.host != local or not lan.contains_peer(remote):
+                return None
+            return DDSNetwork(lan, 0, ((self.direct_device_id, remote),))
+        from .discovery import ADDRESS_TTL
         discovery = self.p.discovery
         if discovery is None:
             return None
@@ -116,6 +151,14 @@ class RosTransport:
             if fresh:
                 cutoff = max(cutoff, time.time() - ADDRESS_TTL)
             return dds_network(discovery.lan, discovery.generation, self.p.db.all("peer"), cutoff)
+
+    @property
+    def direct_wired(self):
+        return self.p.config.get("role")=="trainer" and self.p.config.get("ros_direct_wired") is True
+
+    @property
+    def direct_device_id(self):
+        return self.p.config.get("ros_direct_device_id", "wired-h1")
 
     @staticmethod
     def _matches_peer(worker, network, did):
@@ -135,7 +178,10 @@ class RosTransport:
             worker = self.current
             return {
                 "ready": self.ready, "enabled": self.p.config.get("ros_teleop_enabled", False),
-                "domain_id": self.p.config.get("ros_teleop_domain", 81),
+                "domain_id": 0 if self.direct_wired else self.p.config.get("ros_teleop_domain", 81),
+                "direct_wired": self.direct_wired,
+                "wired_feedback_ready": self.wired_snapshot() is not None if self.direct_wired else False,
+                "wired_graph": dict(self.wired_graph) if self.direct_wired else None,
                 "error": self.error, "state": self.phase, "generation": self.generation,
                 "worker_pid": worker.process.pid if worker else None,
                 "interface": worker.network.lan.name if worker else None,
@@ -235,36 +281,47 @@ class RosTransport:
             self._retire()
 
     def _launch(self, network):
-        if self.wire is None:
+        if not self.worker.is_file() or (not self.direct_wired and self.wire is None):
             raise ValueError("ROS worker 源码未部署")
         setup = Path("/opt/ros/jazzy/setup.bash")
         if not setup.exists():
             raise ValueError("未安装 ROS2 Jazzy")
         folder = self.p.var / "ros"
         folder.mkdir(exist_ok=True)
-        config = folder / "cyclonedds.xml"
-        xml = network.xml()
-        with tempfile.NamedTemporaryFile(mode="w", dir=folder, encoding="utf-8", delete=False) as output:
-            temp = Path(output.name)
-            try:
-                output.write(xml)
-                output.flush()
-                temp.replace(config)
-            finally:
-                temp.unlink(missing_ok=True)
+        direct_wired = self.direct_wired
+        if not direct_wired:
+            config = folder / "cyclonedds.xml"
+            xml = network.xml()
+            with tempfile.NamedTemporaryFile(mode="w", dir=folder, encoding="utf-8", delete=False) as output:
+                temp = Path(output.name)
+                try:
+                    output.write(xml)
+                    output.flush()
+                    temp.replace(config)
+                finally:
+                    temp.unlink(missing_ok=True)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         log = None
         try:
             parent.setblocking(False)
             parent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
-            env = {**os.environ, "ROS_DOMAIN_ID": str(self.p.config.get("ros_teleop_domain", 81)),
-                   "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp", "CYCLONEDDS_URI": xml,
-                   "PYTHONUNBUFFERED": "1", "ROS_AUTOMATIC_DISCOVERY_RANGE": "SUBNET"}
+            env = {**os.environ,
+                   "ROS_DOMAIN_ID": "0" if direct_wired else str(self.p.config.get("ros_teleop_domain", 81)),
+                   "RMW_IMPLEMENTATION": "rmw_zenoh_cpp" if direct_wired else "rmw_cyclonedds_cpp",
+                   "PYTHONUNBUFFERED": "1"}
             env.pop("ROS_LOCALHOST_ONLY", None)
             env.pop("ROS_STATIC_PEERS", None)
+            env.pop("CYCLONEDDS_URI", None)
+            env.pop("ROS_AUTOMATIC_DISCOVERY_RANGE", None)
+            if direct_wired:
+                env = wired_ros_environment(self.p.config, env)
+            else:
+                env["CYCLONEDDS_URI"] = xml
+                env["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "SUBNET"
             command = "source " + shlex.quote(str(setup)) + " && exec " + shlex.join([
                 "/usr/bin/python3", str(self.worker), "--fd", str(child.fileno()),
                 "--role", self.p.config["role"], "--device-id", self.p.device_id,
+                *(["--direct-wired", "--sample-cache", str(folder)] if direct_wired else []),
             ])
             log = (self.p.var / "logs/ros-teleop.log").open("a")
             process = subprocess.Popen(["/bin/bash", "-c", command], env=env, pass_fds=(child.fileno(),),
@@ -307,6 +364,10 @@ class RosTransport:
                 self.probes.clear()
                 self.pending_probes.clear()
                 self.worker_stats = {}
+                self.wired_feedback.clear()
+                self.wired_graph.clear()
+                self.wired_aux.clear()
+                self.wired_events.clear()
                 self.condition.notify_all()
             if reason and engine is not None and engine.live_id:
                 try:
@@ -316,6 +377,12 @@ class RosTransport:
                 except Exception as exc:
                     self._state("error", "结束旧 ROS2 会话失败：" + str(exc)[:240])
         try:
+            if self.direct_wired and worker.ready and worker.process.poll() is None:
+                try:
+                    worker.channel.send(b'{"kind":"close"}')
+                    worker.process.wait(.3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             if worker.process.poll() is None:
                 worker.process.terminate()
                 try:
@@ -339,9 +406,9 @@ class RosTransport:
     def send(self, packet):
         self._send(self.current, packet)
 
-    def _send(self, worker, packet):
+    def _send(self, worker, packet, timeout=.25):
         data = json.dumps(packet, separators=(",", ":"), allow_nan=False).encode()
-        deadline = time.monotonic() + .25
+        deadline = time.monotonic() + timeout
         while True:
             with self.condition:
                 if worker is None or worker is not self.current or not self.ready:
@@ -361,6 +428,8 @@ class RosTransport:
             time.sleep(.004)
 
     def ensure_peer(self, did, timeout=5):
+        if self.direct_wired:
+            raise ValueError("官方有线直连不使用旧 DDS 对端探测")
         nonce = secrets.token_hex(16)
         deadline = time.monotonic() + timeout
         worker = None
@@ -430,6 +499,85 @@ class RosTransport:
             "session_id": sid, "destination": did, "payload": payload,
         }, key)})
 
+    def ensure_wired(self, did, timeout=3., *, commands=False):
+        if not self.direct_wired or did!=self.direct_device_id:
+            raise ValueError("请选择本机配置的原厂有线整机")
+        deadline=time.monotonic()+timeout
+        with self.condition:
+            while not self.stop.is_set():
+                snapshot=self.wired_snapshot()
+                if self.ready and snapshot is not None:
+                    if not commands or (self.wired_graph.get("commands_ready") is True
+                                        and self.wired_graph.get("health_ready") is True):
+                        return self.current.generation
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                self.condition.wait(min(.1,remaining))
+            if self.ready and self.wired_snapshot() is not None:
+                if not self.wired_graph.get("commands_ready"):
+                    competing=self.wired_graph.get("competing_publishers",[])
+                    if competing:
+                        raise ValueError("原厂位置控制权未就绪，其他控制源："+", ".join(competing))
+                    if self.wired_graph.get("native_motion_active"):
+                        raise ValueError("原厂机械臂仍在执行其他运动")
+                    if self.wired_graph and not self.wired_graph.get("command_monitor_ready"):
+                        raise ValueError("原厂控制话题监测尚未就绪")
+                    raise ValueError("原厂双臂位置订阅端未就绪")
+                raise ValueError("原厂双臂健康反馈缺失、陈旧或存在故障")
+            raise ValueError(self.error or "有线 ROS2 未收到新鲜的原厂双臂反馈，请检查网线与 Zenoh")
+
+    def wired_exchange(self, operation, values, *, generation=None, timeout=.35):
+        if not self.direct_wired:
+            raise ValueError("直连有线遥操未启用")
+        token=secrets.token_hex(8)
+        with self.condition:
+            worker=self.current
+            if not self.ready or (generation is not None and worker.generation!=generation):
+                raise ValueError("有线 ROS2 会话已断开，请人工重新接管")
+            self.wired_events[token]=None
+        try:
+            self._send(worker,{**values,"kind":operation,"request":token},timeout=timeout)
+            with self.condition:
+                self.condition.wait_for(
+                    lambda: worker is not self.current or self.wired_events.get(token) is not None,
+                    timeout)
+                answer=self.wired_events.get(token)
+                if worker is not self.current or answer is None:
+                    raise ValueError("有线 ROS2 本地发布结果未确认")
+                if not answer.get("ok"):
+                    raise ValueError(answer.get("error") or "有线 ROS2 指令被拒绝")
+                return answer
+        finally:
+            with self.condition:self.wired_events.pop(token,None)
+
+    def wired_status(self):
+        with self.condition:
+            return dict(self.wired_graph) if self.ready else {}
+
+    def wired_aux_snapshot(self):
+        now=time.monotonic()
+        with self.condition:
+            values={k:(v,now-at) for k,(v,at) in self.wired_aux.items() if 0<=now-at<=.5}
+        grips=[values.get(s+'_gripper',(None,None)) for s in ('left','right')]
+        return {**{k:v for k,(v,_) in values.items() if not k.endswith('_gripper')},
+                'gripper_opening':[g[0] for g in grips],
+                'gripper_valid':[g[0] is not None for g in grips],
+                'gripper_feedback_age_s':[g[1] for g in grips]}
+
+    def wired_snapshot(self, max_age=.2):
+        now=time.monotonic()
+        with self.condition:
+            if not self.ready:return None
+            rows=[self.wired_feedback.get(side) for side in ("left","right")]
+            if not all(rows):return None
+            ages=[now-row["received_monotonic_s"] for row in rows]
+            if not all(0<=age<=max_age for age in ages) or abs(ages[0]-ages[1])>.1:
+                return None
+            return {"position_rad":rows[0]["position"]+rows[1]["position"],
+                    "feedback_age_s":max(ages),
+                    "snapshot_monotonic_s":now,
+                    "active_id":self.wired_graph.get("active_id")}
+
     def latest_ack(self, sid):
         with self.condition:
             return copy.deepcopy(self.acks.get(sid))
@@ -479,7 +627,10 @@ class RosTransport:
                 self._state("ready")
             elif kind == "stats":
                 self.worker_stats = packet.get("value", {})
-            elif kind == "probe_reply":
+                if self.direct_wired:
+                    self.wired_graph = dict(self.worker_stats)
+                    self.condition.notify_all()
+            elif kind == "probe_reply" and self.wire:
                 reply = packet.get("value")
                 if isinstance(reply, dict) and packet.get("data_ready") is True:
                     nonce, did = reply.get("nonce"), packet.get("dst")
@@ -487,8 +638,30 @@ class RosTransport:
                             and self.pending_probes.get(nonce) == (did, worker.generation)):
                         self.probes[nonce] = did
                         self.condition.notify_all()
-            elif kind == "ack":
+            elif kind == "ack" and self.wire:
                 self._ack(packet.get("wire"))
+            elif kind == "wired_feedback" and self.direct_wired:
+                side=packet.get("side")
+                q=packet.get("position")
+                at=packet.get("received_monotonic_s")
+                if (side in ("left","right") and isinstance(q,list) and len(q)==7
+                    and all(type(v) in (float,int) and math.isfinite(v) for v in q)
+                    and type(at) in (float,int) and 0<=time.monotonic()-at<=.2):
+                    self.wired_feedback[side]={"position":q[:],"received_monotonic_s":at}
+                    self.condition.notify_all()
+            elif kind == "wired_aux" and self.direct_wired:
+                name=packet.get("field")
+                value=packet.get("value")
+                at=packet.get("received_monotonic_s")
+                if (name in ("left_gripper","right_gripper","lift_position_m","head_pitch_deg","head_yaw_deg")
+                    and type(value) in (float,int) and math.isfinite(value)
+                    and type(at) in (float,int) and 0<=time.monotonic()-at<=.5):
+                    self.wired_aux[name]=(value,at)
+            elif kind == "wired_result" and self.direct_wired:
+                token=packet.get("request")
+                if token in self.wired_events:
+                    self.wired_events[token]=packet
+                    self.condition.notify_all()
 
     def _ack(self,wire):
         try:
@@ -531,6 +704,7 @@ class RosTransport:
                 engine.stop(sid,s['owner'],'capture_fault:'+fault if fault else 'ros_operator_stop');ack={'seq':seq,'accepted':True,'stopped':True}
             else:
                 result=engine.update(sid,payload,s['owner'],origin='ros2')
+                snapshot_started=time.monotonic()
                 try:state=engine.snapshot(max_age=.05)
                 except Exception as snapshot_exc:
                     # update()成功后会话可能立即被poll()终止；原始“无活动驱动”文案
@@ -539,6 +713,7 @@ class RosTransport:
                     reason=ended.get('reason') or ended.get('state')
                     raise ValueError('会话已终止:'+str(reason)) if reason else snapshot_exc
                 ack={'seq':result['seq'],'accepted':True,'position_rad':state['position_rad'],'feedback_age_s':state['feedback_age_s'],'received_count':result['received_count'],'update_ms':result['update_ms'],
+                    'feedback_snapshot_ms':(time.monotonic()-snapshot_started)*1000,
                     'joint_limit_names':result.get('joint_limit_names',[]),
                     'velocity_limited':s['spec'].get('speed_mode')!='source' and any(abs(v)>s['spec']['velocity'] for v in payload.get('velocity_rad_s',[]))}
         except Exception as exc:

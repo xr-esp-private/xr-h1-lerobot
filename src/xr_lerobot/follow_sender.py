@@ -1,5 +1,6 @@
 """Trainer jobs send leader or postprocessed policy targets through one session protocol."""
 import json
+import copy
 import math
 import os
 import select
@@ -17,7 +18,7 @@ import hashlib
 from .follow_driver import vector
 from .leader.calibration import preview
 from .capture_scope import capture_positions, apply_scope
-from .leader.mapping import source_vector,preview_velocity,preview_gripper,capture_pose_errors,VelocityNotReady,is_control_frame_skew
+from .leader.mapping import source_vector,preview_velocity,preview_gripper,capture_pose_errors,VelocityNotReady,is_control_frame_skew,execution_input,native_handheld,OfficialArmFilter
 from .policy_schema import split_action,dimension,validate_model,inference_feedback,ObservationNotReady
 from .work_trajectory import deployment_trajectory,synchronized_preparation,nearest_work_trajectory,align_constant_wrists,safe_home_trajectory,playback_trajectory,PREPARATION_VELOCITY
 
@@ -144,7 +145,8 @@ class RosPeerTarget(PeerTarget):
         self.ros.publish(self.did,sid,body);self.last_seq=body['seq'];self.sent_times[body['seq']]=now
         while len(self.sent_times)>128:self.sent_times.pop(next(iter(self.sent_times)))
         if self.first_sent is None:self.first_sent=now
-        return {'seq':body['seq'],'queued':True,'ack_stale':stale,'ack_seq':ack['seq'] if ack else 0,'velocity_limited':ack.get('velocity_limited',False) if ack else False,'joint_limit_names':ack.get('joint_limit_names',[]) if ack else [],'receive_hz':ack.get('received_count',0)/max(.001,now-self.first_sent) if ack else 0.,'ack_rtt_ms':(ack['received_at']-self.sent_times[ack['seq']])*1000 if ack and ack['seq'] in self.sent_times else None,'update_ms':ack.get('update_ms') if ack else None}
+        return {'seq':body['seq'],'queued':True,'ack_stale':stale,'ack_seq':ack['seq'] if ack else 0,'velocity_limited':ack.get('velocity_limited',False) if ack else False,'joint_limit_names':ack.get('joint_limit_names',[]) if ack else [],'receive_hz':ack.get('received_count',0)/max(.001,now-self.first_sent) if ack else 0.,'ack_rtt_ms':(ack['received_at']-self.sent_times[ack['seq']])*1000 if ack and ack['seq'] in self.sent_times else None,'update_ms':ack.get('update_ms') if ack else None,
+            'feedback_snapshot_ms':ack.get('feedback_snapshot_ms') if ack else None}
     def stop(self,sid,fault=None):
         try:self.ros.publish(self.did,sid,{'seq':self.last_seq+1,'stop':True,**({'fault':fault} if fault else {})})
         except ValueError:pass
@@ -152,6 +154,19 @@ class RosPeerTarget(PeerTarget):
     def close(self):
         if self.session_id:self.ros.unregister(self.session_id)
         super().close()
+
+
+def capture_target(p,did,mode='hardware',transport=None):
+    from .wired_teleop import WiredTarget, direct_enabled
+    wired=direct_enabled(p)
+    if transport is None:transport='wired' if wired else 'http'
+    if wired and mode!='hardware':
+        return LocalTarget(p)
+    if transport=='wired' and wired and mode=='hardware':
+        return WiredTarget(p,did)
+    if transport=='wired' or wired:
+        raise ValueError('跟随任务与当前配置的通信方式不匹配')
+    return (RosPeerTarget if transport=='ros2' else PeerTarget)(p,did,mode)
 
 
 class LocalTarget:
@@ -355,10 +370,13 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
     frame_size=None;policy_dim=14;gripper_saturation_reported=[False];work_trajectory=None
     trajectory_test=spec.get('handheld_capture') and spec.get('purpose')=='debug'
     try:
-        target=target_factory() if target_factory else ((RosPeerTarget if spec.get('transport')=='ros2' else PeerTarget)(p,spec['target_device_id'],spec['mode']) if spec.get('target_device_id') else LocalTarget(p))
+        target=target_factory() if target_factory else (capture_target(p,spec['target_device_id'],spec['mode'],spec.get('transport','http')) if spec.get('target_device_id') else LocalTarget(p))
         if isinstance(target,RosPeerTarget):target.ack_timeout=spec.get('ttl_ms',500)/1000+.3
+        from .wired_teleop import WiredTarget
+        wired=isinstance(target,WiredTarget)
         body={**spec,'record':spec.get('record',False),'leader_profile_version':'synthetic-v1','mapping_version':'identity-v1'}
         model_contract=None
+        native_source=False
         if spec['source']=='leader':
             leader=p.leader
             with leader.lock:
@@ -375,8 +393,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     if getattr(leader,'following',None):raise ValueError("跟随中请先停止，再修改设备/标定/映射")
                     if getattr(leader,'recording',None):raise ValueError("录制中请先保存或废弃片段，再修改设备/标定/映射")
                 leader.following=jid
-                state=leader.state();mapped=preview(state,leader.mapping)
-            body.update(leader_profile_version=mapped['leader_profile_version'],mapping_version=mapped['mapping_version'],held_joint_names=mapped['held_joint_names'])
+
         elif spec['source']=='policy':
             mid=safe_id(spec['model_id']);model=p.var/'models'/mid
             m=json.loads((model/'manifest.json').read_text())
@@ -470,6 +487,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             return actions,started,fetched,finished,obs.get('position_rad'),obs_id,max(ages)
         first_prediction=None
         if policy:
+            if wired and hasattr(target,'prepare_cameras'):target.prepare_cameras(spec['cameras'])
             p.update_job(jid,phase='preflight')
             first_prediction=predict_latest()
         if spec.get('observe_only'):
@@ -514,7 +532,12 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         if spec['source']=='policy' and spec['mode']=='hardware':
             if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未恢复姿态')
             nearest_entry=spec.get('work_entry','home')=='nearest'
-            if nearest_entry:
+            direct_angles=wired and nearest_entry and work_trajectory is None
+            if direct_angles:
+                nearest_entry=False
+                p.update_job(jid,phase='following',work_entry='current',home_verified=False)
+                log(p,jid,'有线策略没有作业轨迹，从当前姿态开始把推理角度发到整机')
+            elif nearest_entry:
                 if work_trajectory is None:raise ValueError('就近接入缺少整机作业轨迹')
                 p.update_job(jid,phase='preparing_work',work_entry='nearest',home_verified=False)
                 log(p,jid,'按显式选择从实测当前位置就近接入已录作业轨迹，沿原路径向作业位前进')
@@ -534,7 +557,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     raise ValueError('HOME未确认到位，未进入作业轨迹或策略执行')
                 p.update_job(jid,home_verified=True,home_position_rad=home['position_rad'][:],home_offset_rad=max(abs(q) for q in home['position_rad']))
                 log(p,jid,'HOME到位已确认')
-            p.update_job(jid,phase='restoring')
+            if not direct_angles:p.update_job(jid,phase='restoring')
             environment=m.get('environment') or {};restore={}
             if isinstance(environment.get('lift_position_m'),(int,float)) and math.isfinite(environment['lift_position_m']):
                 restore['lift']={'position_m':float(environment['lift_position_m'])}
@@ -543,7 +566,12 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             if restore:
                 if stop.is_set() or p.closing.is_set():raise ValueError('策略任务已取消，未恢复升降/头部')
                 log(p,jid,'正在恢复模型记录的采集环境（先升降后头部，到位后重新观测）：'+ '、'.join([n for n,b in (('升降','lift' in restore),('头部','head' in restore)) if b]))
-                target.body_restore(restore)
+                if wired:
+                    try:target.body_restore(restore)
+                    except ValueError as exc:
+                        if '尚未验证' not in str(exc):raise
+                        log(p,jid,'有线不自动调整升降和头部，请保持采集时的位置：'+str(exc)[:180])
+                else:target.body_restore(restore)
             # Only validated robot logical waypoints may prepare the work pose.
             # Raw teaching trajectories are rejected before HOME, never skipped.
             trajectory=work_trajectory
@@ -569,7 +597,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 p.update_job(jid,work_pose_verified=error<=.1,work_pose_error_rad=error)
                 if error>.1:raise ValueError('整机尚未到达模型作业姿态（最大偏差%.3frad），尚未进入策略执行'%error)
                 log(p,jid,'作业姿态14关节到位已确认，重新采集当前图像/关节后执行策略')
-            elif not restore:
+            elif not restore and not direct_angles:
                 log(p,jid,'此模型未记录采集环境（升降/头部），请人工确认已调回采集时位置后再继续')
         # Hardware contract fetched before session creation; no motion occurs on observation read.
         if spec['mode']=='hardware' and not policy:
@@ -592,6 +620,14 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     time.sleep(1.)
             if spec['source']=='policy' and obs['contract']!=model_contract:raise ValueError('模型/H1动作合同不匹配')
             body['action_contract']=obs['contract']
+        if spec['source']=='leader':
+            with leader.lock:
+                state=leader.state()
+                native_source=native_handheld(body.get('action_contract'),state.get('source_layout'))
+                state, execution_mapping=execution_input(state,leader.mapping,native_source)
+                mapped=preview(state,execution_mapping)
+            body.update(leader_profile_version=mapped['leader_profile_version'],
+                        mapping_version=mapped['mapping_version'],held_joint_names=mapped['held_joint_names'])
         # Session creation can take seconds. Discard the preflight output and
         # sample AFTER begin, while refreshing the driver's lease at the held pose.
         if policy and spec['mode']=='hardware':
@@ -625,7 +661,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         offsets=[0.]*14
         gripper_mapping=None
         if spec['source']=='leader':
-            mapped=preview(state,leader.mapping,hold_positions)
+            mapped=preview(state,execution_mapping,hold_positions)
             # 爪子映射随关节映射同版本;两侧都未标定时整帧不带爪子字段。
             if not trajectory_test:
                 gripper_mapping=preview_gripper(state,leader.mapping)
@@ -654,9 +690,9 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 if stop.is_set() or p.closing.is_set():break
                 if time.monotonic()>align_deadline:raise ValueError('起始对齐超时，请缩小姿态差后重试')
                 if spec['source']=='leader':
-                    latest=leader.state()
+                    latest, _=execution_input(leader.state(),leader.mapping,native_source)
                     if not latest.get('valid') or latest['leader_profile_version']!=body['leader_profile_version'] or latest['mapping_version']!=body['mapping_version']:raise ValueError('；'.join(latest.get('readiness_errors') or ['起始对齐时示教状态或版本失效']))
-                    if spec.get('speed_mode')=='source':initial_goal=bounded_goal(preview(latest,leader.mapping,hold_positions)['position_rad'])
+                    if spec.get('speed_mode')=='source':initial_goal=bounded_goal(preview(latest,execution_mapping,hold_positions)['position_rad'])
                 if isinstance(target,RosPeerTarget):
                     latest_ack=target.ros.latest_ack(sid)
                     state={'valid':latest_ack.get('accepted',False),'active_id':sid,'position_rad':latest_ack['position_rad']} if latest_ack else {'valid':True,'active_id':sid,'position_rad':current}
@@ -671,7 +707,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 if time.monotonic()-reported_at>=.2:
                     p.update_job(jid,phase='aligning',sent=seq,transport=spec.get('transport','http'),alignment_error_deg=math.degrees(max(abs(a-b) for a,b in zip(initial_goal,current))))
                     log(p,jid,f'seq={seq} 正在对齐示教逻辑角；对齐帧不作为示教标签');reported_at=time.monotonic()
-                stop.wait(.02 if spec.get('transport')=='ros2' else .1)
+                stop.wait(.02 if spec.get('transport') in ('ros2','wired') else .1)
         current=goal if seq else current
         held_updates=0;last_keepalive=time.monotonic();last_policy_gripper=timing_initial_grippers
         velocity_wait_started=None
@@ -741,9 +777,11 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             log(p,jid,'并行闭环：运动中持续取实测角度/图像并推理，单槽保留最新结果；短前缀交接，旧结果丢弃')
         if policy:
             log(p,jid,'策略动作按所选限速匹配播放时长，执行短块后重新观测；等待期间保持目标，可随时停止')
+        arm_filter=OfficialArmFilter() if native_source and spec.get('source')=='leader' and spec.get('speed_mode')=='source' and not trajectory_test else None
         while not stop.is_set() and not p.closing.is_set() and time.monotonic()-began<duration:
+            cycle_started=time.monotonic()
             if spec['source']=='leader':
-                state=leader.state()
+                state, _=execution_input(leader.state(),leader.mapping,native_source)
                 if state['leader_profile_version']!=body['leader_profile_version'] or state['mapping_version']!=body['mapping_version']:
                     raise ValueError('示教版本变化，结束本集')
                 now=time.monotonic()
@@ -758,15 +796,15 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     # an older capture generation or be overridden by return.
                     stop.wait(.02)
                     continue
-                mapped=preview(state,leader.mapping,hold_positions)
+                mapped=preview(state,execution_mapping,hold_positions)
                 if frame_skew_deadline is not None:
                     log(p,jid,'示教采样已重新对齐，继续跟随')
                     frame_skew_deadline=None
-                goals=[[q+offset for q,offset in zip(mapped['position_rad'],offsets)]];interval=.02 if spec.get('transport')=='ros2' else .05
+                goals=[[q+offset for q,offset in zip(mapped['position_rad'],offsets)]];interval=.02 if spec.get('transport') in ('ros2','wired') else .05
                 capture_channel=p.handheld_capture.channel() if spec.get('handheld_capture') else None
                 if spec.get('velocity_mode')=='adaptive':
                     frozen=[s for s in ('left','right') if capture_channel and (capture_channel.get('holding') or capture_channel.get('sides_held',{}).get(s))]
-                    try:leader_velocity=preview_velocity(state,leader.mapping,held_sides=frozen)
+                    try:leader_velocity=preview_velocity(state,execution_mapping,held_sides=frozen)
                     except VelocityNotReady as exc:
                         now=time.monotonic()
                         if velocity_wait_started is None:
@@ -908,6 +946,21 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 payload['position_rad'],scoped_grippers,scoped_velocities=apply_scope(scope_spec,payload['position_rad'],payload.get('gripper_position'),payload.get('velocity_rad_s'))
                 if scoped_grippers is not None:payload['gripper_position']=scoped_grippers
                 if scoped_velocities is not None:payload['velocity_rad_s']=scoped_velocities
+                if arm_filter is not None:
+                    if payload.get('phase')=='aligning':
+                        arm_filter.reset()
+                    else:
+                        pinned={i for i,n in enumerate(JOINT_NAMES) if n in held}
+                        if spec.get('handheld_capture') and capture_channel and capture_channel.get('single_side'):
+                            sh=capture_channel.get('sides_held',{})
+                            if sh.get('left'):pinned.update(range(0,7))
+                            if sh.get('right'):pinned.update(range(7,14))
+                        active_scope=scope_spec.get('active_side','both')
+                        if active_scope=='left' and scope_spec.get('scope_ready'):pinned.update(range(7,14))
+                        elif active_scope=='right' and scope_spec.get('scope_ready'):pinned.update(range(0,7))
+                        payload['position_rad'],filtered_vel=arm_filter.step(
+                            payload['position_rad'],payload.get('velocity_rad_s'),now=cycle_started,pinned_indices=pinned)
+                        if filtered_vel is not None:payload['velocity_rad_s']=filtered_vel
                 close_sides=closing_sides(last_policy_gripper,payload.get('gripper_position'),body.get('active_side','both')) if timing_profile else []
                 if close_sides:
                     # Move to this exact predicted pose with the previous opening.
@@ -948,18 +1001,21 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     sending_at=time.monotonic()
                 ack=target.update(sid,payload)
                 if ack.get('seq')!=seq:raise ValueError('目标确认序号错误')
+                if wired:
+                    if ack.get('ignored'):continue
+                    if ack.get('driver',{}).get('delivery')!='published':raise ValueError('原厂位置目标未确认本地发布')
                 current=goal;sent+=1;last_keepalive=time.monotonic()
                 if recorder is not None:
                     recorder.put('events',t_monotonic_s=last_keepalive,action_send=1,obs_id=prediction_obs_id,
                         point_index=goal_index,session_seq=seq,gripper_position=payload.get('gripper_position'),target_rad=payload['position_rad'])
                 if payload.get('gripper_position') is not None:last_policy_gripper=payload['gripper_position'][:]
-                if not ack.get('queued') or time.monotonic()-reported_at>=.2:
-                    p.update_job(jid,session_id=sid,sent=sent,published_seq=seq,receive_hz=ack.get('receive_hz'),ack_rtt_ms=ack.get('ack_rtt_ms'),native_update_ms=ack.get('update_ms'),ack_seq=ack.get('ack_seq',seq),ack_stale=ack.get('ack_stale',False),transport=spec.get('transport','http'),velocity_mode=spec.get('velocity_mode','constant'),phase='holding' if spec.get('handheld_capture') and capture_channel['holding'] else 'following',elapsed_s=time.monotonic()-began,joint_limit_names=ack.get('joint_limit_names',[]),velocity_limited=ack.get('velocity_limited',False),send_hz=sent/max(.001,time.monotonic()-began),dataset_id=s.get('dataset_id'),progress=0 if spec.get('continuous') or spec.get('open_ended') else min(99,int(100*(time.monotonic()-began)/spec['duration_s'])))
+                if (not wired and not ack.get('queued')) or time.monotonic()-reported_at>=.5:
+                    p.update_job(jid,session_id=sid,sent=sent,published_seq=seq,receive_hz=ack.get('receive_hz'),ack_rtt_ms=ack.get('ack_rtt_ms'),native_update_ms=ack.get('update_ms'),feedback_snapshot_ms=ack.get('feedback_snapshot_ms'),ack_seq=ack.get('ack_seq',seq),delivery='published' if wired else 'acknowledged',ack_stale=ack.get('ack_stale',False),transport=spec.get('transport','http'),velocity_mode=spec.get('velocity_mode','constant'),phase='holding' if spec.get('handheld_capture') and capture_channel['holding'] else 'following',elapsed_s=time.monotonic()-began,joint_limit_names=ack.get('joint_limit_names',[]),velocity_limited=ack.get('velocity_limited',False),send_hz=sent/max(.001,time.monotonic()-began),dataset_id=s.get('dataset_id'),progress=0 if spec.get('continuous') or spec.get('open_ended') else min(99,int(100*(time.monotonic()-began)/spec['duration_s'])))
                     message=f'seq={seq} ROS2已发布，整机确认到{ack.get("ack_seq",0)}'
                     if ack.get('ack_stale'):message+='；确认超时，整机保持中，链路恢复后自动继续'
-                    log(p,jid,message if ack.get('queued') else f'seq={seq} 双臂目标已确认')
+                    log(p,jid,f'seq={seq} 原厂 ROS 位置目标已发布' if wired else message if ack.get('queued') else f'seq={seq} 双臂目标已确认')
                     reported_at=time.monotonic()
-                wait_until=min(sending_at+interval,began+duration)
+                wait_until=min((sending_at if policy else cycle_started)+interval,began+duration)
                 if policy:
                     while not stop.is_set() and not p.closing.is_set() and time.monotonic()<wait_until:
                         # Replanning may replace a slow target while Driver1 is still

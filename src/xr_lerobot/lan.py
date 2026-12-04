@@ -61,7 +61,9 @@ def current_lan(interface=None, preferred_host=None, last_interface=None):
 
     if interface:
         addresses = candidates.get(interface, [])
-        return Lan(interface, addresses[0]) if addresses else None
+        if not addresses:return None
+        address=next((addr for addr in addresses if str(addr.ip)==preferred_host),addresses[0])
+        return Lan(interface,address)
     for name, addresses in candidates.items():
         for address in addresses:
             if str(address.ip) == preferred_host:

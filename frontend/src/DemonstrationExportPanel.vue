@@ -4,7 +4,7 @@ import {api,type Item} from './platform-api'
 import RecordGroup from './RecordGroup.vue'
 import {datasetDateTime,filterDatasets,type TimedDataset} from './dataset-time'
 import {toggleDatasetGroup} from './dataset-batch'
-const props=defineProps<{records:Item[]}>()
+const props=defineProps<{records:Item[];localOnly?:boolean}>()
 const emit=defineEmits<{train:[id:string],launched:[job:Item],busy:[value:boolean],refresh:[]}>()
 const datasets=computed(()=>props.records.filter(d=>d.source_kind==='h1-follow'))
 const selected=ref<string[]>([]),error=ref(''),busy=ref(false),downsample=ref('640x480')
@@ -35,11 +35,11 @@ async function convert(){busy.value=true;emit('busy',true);error.value='';try{co
       <RecordGroup v-for="g in groups" :key="g.task" :title="g.task" :count="g.items.length" :selected="g.items.filter(d=>selectedIds.has(d.episode_id)).length" :expanded="expandedTasks.has(g.task)" :disabled="busy" select-label="全选本类" clear-label="取消选择本类" @expand="open=>expandTask(g.task,open)" @select="toggleGroup(g)">
         <div class="export-records"><label v-for="d in g.items" :key="d.episode_id" class="export-record"><input v-model="selected" type="checkbox" :value="d.episode_id" :disabled="busy" /><span><strong>{{datasetDateTime(d)}}</strong><small>{{(d.samples||0).toLocaleString()}} 帧<span aria-hidden="true"> · </span>{{d.episode_id.slice(0,12)}}</small></span></label></div>
       </RecordGroup>
-      <p v-if="!groups.length" class="export-empty">{{search?'没有符合搜索条件的录制。':'还没有可用的本机示教录制，请先从整机取回。'}}</p>
+      <p v-if="!groups.length" class="export-empty">{{search?'没有符合搜索条件的录制。':localOnly?'还没有可用的本机示教录制。':'还没有可用的本机示教录制，请先从整机取回。'}}</p>
     </div>
     <div class="export-options"><label>图像尺寸<select v-model="downsample" :disabled="busy"><option value="640x480">640 × 480（推荐）</option><option value="none">保留原始尺寸</option></select></label><p>较小的图像可减少训练和推理开销。</p></div>
     <p v-if="error" class="banner error" role="alert">{{error}}</p>
-    <div class="export-submit"><div><strong>已选 {{selected.length}} 条录制</strong><small>{{selected.length<2?'至少选择2条录制':'生成后可在传输任务中跟踪，无需留在此页'}}</small><small v-if="selected.length>visible.filter(d=>selectedIds.has(d.episode_id)).length">含其他搜索结果中已选择的录制</small></div><div class="export-submit-actions"><button class="secondary" :disabled="busy||!selected.length" @click="selected=[]">清空选择</button><button :disabled="busy||selected.length<2" @click="convert">{{busy?'正在提交…':'生成训练集 →'}}</button></div></div>
+    <div class="export-submit"><div><strong>已选 {{selected.length}} 条录制</strong><small>{{selected.length<2?'至少选择2条录制':localOnly?'可在导出任务中查看进度':'生成后可在传输任务中跟踪，无需留在此页'}}</small><small v-if="selected.length>visible.filter(d=>selectedIds.has(d.episode_id)).length">含其他搜索结果中已选择的录制</small></div><div class="export-submit-actions"><button class="secondary" :disabled="busy||!selected.length" @click="selected=[]">清空选择</button><button :disabled="busy||selected.length<2" @click="convert">{{busy?'正在提交…':'生成训练集 →'}}</button></div></div>
 
   </section>
 </template>

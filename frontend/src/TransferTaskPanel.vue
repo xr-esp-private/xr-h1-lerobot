@@ -5,11 +5,11 @@ import DemonstrationExportPanel from './DemonstrationExportPanel.vue'
 import type { Item } from './platform-api'
 import { transferKinds, transferKindOf, taskGroup, taskStatus, canRetry, canRemove, transferPercent, transferredBytes, taskTime, taskDuration, byteLabel, receivedItems, receiveSummary, sortTasks, isTransferJob } from './transfer-tasks'
 
-const props = defineProps<{ jobs: Item[], datasets: Item[], models: Item[], devices: Item[], busy: boolean, loading: boolean, now: number, focusJobId?: string }>()
+const props = defineProps<{ jobs: Item[], datasets: Item[], models: Item[], devices: Item[], busy: boolean, loading: boolean, now: number, focusJobId?: string, localOnly?: boolean }>()
 const emit = defineEmits<{ log: [job: Item], retry: [job: Item], cancel: [job: Item], remove: [job: Item], train: [id: string], data: [id?: string], pull: [], created: [job: Item], refresh: [] }>()
 const kind = ref('all'), status = ref('all'), search = ref(''), expanded = ref(''), showExport = ref(false), exportBusy = ref(false)
 const page = ref(1), pageSize = 12
-const all = computed(() => sortTasks(props.jobs.filter(isTransferJob)))
+const all = computed(() => sortTasks(props.jobs.filter(j => props.localOnly ? j.kind === 'dataset-export' : isTransferJob(j))))
 const counts = computed(() => ({ active: all.value.filter(j => taskGroup(j) === 'active').length, attention: all.value.filter(j => taskGroup(j) === 'attention').length, done: all.value.filter(j => taskGroup(j) === 'done').length }))
 const kinds = computed(() => [{ id: 'all', label: '全部任务', count: all.value.length }, ...Object.entries(transferKinds).map(([id, label]) => ({ id, label, count: all.value.filter(j => transferKindOf(j) === id).length }))])
 function outputId(j: Item) { return j.dataset_id || (j.kind === 'dataset-export' && j.state === 'SUCCEEDED' ? j.id : '') }
@@ -70,8 +70,8 @@ function selectStatus(value: string) { status.value = status.value === value ? '
 <template>
   <div class="transfer-workspace">
     <section class="transfer-intro">
-      <div><p class="transfer-lead">从整机录制，到可以训练的数据。</p><p class="transfer-subtitle">取回、导出和模型传输，在这里查看进展与处理结果。</p></div>
-      <div class="transfer-create"><button class="secondary" :disabled="loading" @click="emit('pull')"><span aria-hidden="true">↓</span> 从整机取回</button><button :disabled="loading" @click="showExport = true"><span aria-hidden="true">＋</span> 生成训练集</button></div>
+      <div v-if="!localOnly"><p class="transfer-lead">从整机录制，到可以训练的数据。</p><p class="transfer-subtitle">取回、导出和模型传输，在这里查看进展与处理结果。</p></div>
+      <div class="transfer-create"><button v-if="!localOnly" class="secondary" :disabled="loading" @click="emit('pull')"><span aria-hidden="true">↓</span> 从整机取回</button><button :disabled="loading" @click="showExport = true"><span aria-hidden="true">＋</span> 生成训练集</button></div>
     </section>
     <div class="transfer-overview" aria-label="任务状态概览">
       <button :class="{ selected: status === 'active' }" @click="selectStatus('active')"><i class="status-dot active"></i>进行中<strong>{{loading ? '—' : counts.active}}</strong></button>
@@ -79,9 +79,9 @@ function selectStatus(value: string) { status.value = status.value === value ? '
       <button :class="{ selected: status === 'done' }" @click="selectStatus('done')"><i class="status-dot done"></i>已完成<strong>{{loading ? '—' : counts.done}}</strong></button>
       <span>页面关闭后，任务仍会继续</span>
     </div>
-    <section class="transfer-list" aria-label="传输任务列表">
-      <div class="transfer-type-tabs" aria-label="任务类型"><button v-for="k in kinds" :key="k.id" :class="{ selected: kind === k.id }" :aria-pressed="kind === k.id" @click="kind = k.id">{{k.label}}<span>{{loading ? '—' : k.count}}</span></button></div>
-      <div class="transfer-filters"><label class="transfer-search"><span class="sr-only">搜索传输任务</span><input v-model="search" type="search" placeholder="搜索任务名称、日期或 ID" /></label><label><span class="sr-only">筛选任务状态</span><select v-model="status" aria-label="筛选任务状态"><option value="all">全部状态</option><option value="active">进行中</option><option value="attention">需处理</option><option value="done">已完成</option><option value="stopped">已取消 / 已中断</option></select></label><span>{{filtered.length}} 项 · 进行中优先</span></div>
+    <section class="transfer-list" :aria-label="localOnly?'导出任务列表':'传输任务列表'">
+      <div v-if="!localOnly" class="transfer-type-tabs" aria-label="任务类型"><button v-for="k in kinds" :key="k.id" :class="{ selected: kind === k.id }" :aria-pressed="kind === k.id" @click="kind = k.id">{{k.label}}<span>{{loading ? '—' : k.count}}</span></button></div>
+      <div class="transfer-filters"><label class="transfer-search"><span class="sr-only">搜索任务</span><input v-model="search" type="search" placeholder="搜索任务名称、日期或 ID" /></label><label><span class="sr-only">筛选任务状态</span><select v-model="status" aria-label="筛选任务状态"><option value="all">全部状态</option><option value="active">进行中</option><option value="attention">需处理</option><option value="done">已完成</option><option value="stopped">已取消 / 已中断</option></select></label><span>{{filtered.length}} 项 · 进行中优先</span></div>
       <article v-for="j in visible" :key="j.id" class="transfer-card" :class="{ focused: focusJobId === j.id, 'needs-attention': taskGroup(j) === 'attention' }">
         <div class="transfer-card-main">
           <div class="transfer-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><template v-if="transferKindOf(j) === 'export'"><path d="M4 5h7l2 2h7v13H4z"/><path d="M8 11h8M8 15h5"/></template><template v-else-if="transferKindOf(j) === 'model'"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></template><template v-else><path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"/></template></svg></div>
@@ -107,10 +107,10 @@ function selectStatus(value: string) { status.value = status.value === value ? '
         </div>
       </article>
       <div v-if="loading" class="transfer-empty" role="status"><h3>正在读取任务…</h3><p>正在获取本机任务与数据记录。</p></div>
-      <div v-else-if="!filtered.length" class="transfer-empty"><div class="transfer-empty-symbol" aria-hidden="true">✓</div><h3>{{search || status !== 'all' || kind !== 'all' ? '没有符合条件的任务' : '还没有传输任务'}}</h3><p>{{search || status !== 'all' || kind !== 'all' ? '可以调整筛选条件，或查看全部任务。' : '从整机取回录制，或用已有录制生成训练集。'}}</p><button v-if="search || status !== 'all' || kind !== 'all'" class="secondary" @click="search = ''; status = 'all'; kind = 'all'">查看全部任务</button></div>
+      <div v-else-if="!filtered.length" class="transfer-empty"><div class="transfer-empty-symbol" aria-hidden="true">✓</div><h3>{{search || status !== 'all' || kind !== 'all' ? '没有符合条件的任务' : localOnly ? '还没有导出任务' : '还没有传输任务'}}</h3><p>{{search || status !== 'all' || kind !== 'all' ? '可以调整筛选条件，或查看全部任务。' : localOnly ? '在本机生成训练集后，可在这里查看处理进度。' : '从整机取回录制，或用已有录制生成训练集。'}}</p><button v-if="search || status !== 'all' || kind !== 'all'" class="secondary" @click="search = ''; status = 'all'; kind = 'all'">查看全部任务</button></div>
       <div v-if="pages > 1" class="transfer-pagination"><span>第 {{page}} / {{pages}} 页</span><button class="secondary" :disabled="page === 1" @click="page--">上一页</button><button class="secondary" :disabled="page === pages" @click="page++">下一页</button></div>
     </section>
-    <Modal v-if="showExport" title="生成训练集" :busy="exportBusy" @close="showExport = false"><DemonstrationExportPanel :records="datasets" @refresh="emit('refresh')" @busy="value => exportBusy = value" @launched="onCreated" @train="id => { showExport = false; emit('train', id) }" /></Modal>
+    <Modal v-if="showExport" title="生成训练集" :busy="exportBusy" @close="showExport = false"><DemonstrationExportPanel :records="datasets" :local-only="localOnly" @refresh="emit('refresh')" @busy="value => exportBusy = value" @launched="onCreated" @train="id => { showExport = false; emit('train', id) }" /></Modal>
   </div>
 </template>
 

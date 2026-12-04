@@ -28,12 +28,20 @@ int leader_home_payload(int joint,int enable,double position,double kp,double kd
  if(!p)return 0;
  for(int i=0;i<8;i++)bytes[i]=(*p)[i];return joint;
 }
+// The official handheld motors quantize MIT torque over +/-30 N m.
+static void handheld_effort(unsigned char* bytes, double torque_ff) {
+ const auto bits = static_cast<unsigned int>(((static_cast<float>(torque_ff) + 30.f) / 60.f) * 4095.f);
+ bytes[6] = static_cast<unsigned char>((bytes[6] & 0xf0U) | (bits >> 8U));
+ bytes[7] = static_cast<unsigned char>(bits & 0xffU);
+}
+int leader_compensated_hold_payload(int joint,double position,double kp,double kd,double torque_ff,unsigned char* bytes) {
+ if(!std::isfinite(torque_ff)||std::fabs(torque_ff)>(joint<=4?8.0:2.5)) return 0;
+ const int id = leader_home_payload(joint,0,position,kp,kd,bytes);
+ if(id) handheld_effort(bytes,torque_ff);
+ return id;
+}
 int leader_gravity_payload(int joint,double kd,double torque_ff,unsigned char* bytes) {
- if(joint<1||joint>6||!std::isfinite(kd)||!std::isfinite(torque_ff)) return 0;
- double max_tau=joint<=4?8.0:2.5;
- if(kd<0||kd>(joint<=4?0.5:0.2)||std::fabs(torque_ff)>max_tau) return 0;
- auto p=xr_arm_core::EncodeMitCommand(xr_arm_core::DefaultA1MotorSpecs()[joint-1],xr_arm_core::MitCommand{0.0,0.0,0.0,kd,torque_ff});
- if(!p)return 0;
- for(int i=0;i<8;i++)bytes[i]=(*p)[i];return joint;
+ if(joint<1||joint>6||!std::isfinite(kd)||kd<0||kd>(joint<=4?0.5:0.2)) return 0;
+ return leader_compensated_hold_payload(joint,0.0,0.0,kd,torque_ff,bytes);
 }
 }

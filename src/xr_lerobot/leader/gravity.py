@@ -20,7 +20,6 @@ OFFICIAL_GRAVITY = {
 # Safety torque ceilings for gravity-compensation MIT feedforward (N·m).
 # J1-J4 are larger DM4340/DM4310 actuators; J5-J6 are smaller wrist actuators.
 TORQUE_LIMITS_NM = (8.0, 8.0, 8.0, 8.0, 2.5, 2.5)
-DEFAULT_DAMPING_KD = (0.05, 0.05, 0.05, 0.05, 0.02, 0.02)
 
 
 def _vec3(text: str | None) -> tuple[float, float, float]:

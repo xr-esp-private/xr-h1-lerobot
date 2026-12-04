@@ -53,6 +53,28 @@ def test_signed_archive_validation(tmp_path, release, signing):
         release.verify_archive(bundle, others)
 
 
+@pytest.mark.parametrize('wired_only', [True, False])
+def test_release_verifies_only_the_web_listener_for_wired_mode(tmp_path, release, monkeypatch, wired_only):
+    app = tmp_path/'app'
+    app.mkdir()
+    state = tmp_path/'state'
+    (state/'identity').mkdir(parents=True)
+    (state/'identity/identity.json').write_text('{"device_id":"device"}')
+    (app/release.MANIFEST).write_text(json.dumps({'version':'0.1.0','build_id':'build','files':{}}))
+    health = {'ok':True,'device_id':'device','service_instance':'new','role':'trainer',
+              'release_version':'0.1.0','build_id':'build'}
+    endpoints = []
+
+    def read_api(config, path, certificate=None):
+        endpoints.append((path, certificate))
+        return health if path=='health' else {'paths':{'root':str(app)}}
+
+    monkeypatch.setattr(release, 'read_api', read_api)
+    active = release.verify_live(app, {'role':'trainer','ros_direct_wired':wired_only}, state, 'old')
+    assert active['service_instance']=='new'
+    assert any(certificate is not None for _,certificate in endpoints) is (not wired_only)
+
+
 def test_wrong_architecture_is_rejected(release, monkeypatch):
     monkeypatch.setattr(release.platform, 'machine', lambda:'x86_64')
     with pytest.raises(release.ReleaseError,match='架构'):

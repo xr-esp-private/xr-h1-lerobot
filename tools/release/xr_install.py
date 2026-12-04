@@ -191,7 +191,8 @@ def install_wheels(app, wheel_dir, name):
 def verify_live(app, config, state, old_instance=None):
     meta = document(app / MANIFEST)
     health = read_api(config, 'health')
-    pinned = read_api(config, 'health', state / 'identity/cert.pem')
+    wired_only = config['role'] == 'trainer' and config.get('ros_direct_wired') is True
+    pinned = health if wired_only else read_api(config, 'health', state / 'identity/cert.pem')
     identity = document(state / 'identity/identity.json')['device_id']
     if Path(read_api(config, 'settings')['paths']['root']).resolve() != app.resolve():
         raise ReleaseError('运行进程仍指向其他版本目录')

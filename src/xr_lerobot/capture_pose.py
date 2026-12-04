@@ -5,7 +5,7 @@ import uuid
 from .core import utc
 from .action_adapter import JOINT_NAMES
 from .follow_driver import vector
-from .leader.mapping import preview,held_names
+from .leader.mapping import preview,held_names,execution_input,native_handheld,NATIVE_ANGLE_SOURCE
 
 LIFT_TOLERANCE_M = 0.05  # 升降与记录差 5cm 内视为一致
 
@@ -28,19 +28,21 @@ def validate_robot_pose(positions,state):
 def motors_aligned(leader,state):
     if not state.get('valid'):raise ValueError('整机反馈未就绪，无法记录起始姿态')
     actual=vector(state.get('position_rad'))
-    mapped=preview(leader.state(),leader.mapping,{n:actual[i] for i,n in enumerate(JOINT_NAMES) if n in held_names(leader.mapping)})
+    source=leader.state()
+    source,mapping=execution_input(source,leader.mapping,native_handheld(state.get('contract'),source.get('source_layout')))
+    mapped=preview(source,mapping,{n:actual[i] for i,n in enumerate(JOINT_NAMES) if n in held_names(mapping)})
     # J7 is a passive roller: it never blocks setup or recording.
     return all(abs(a-b)<.035 for i,(a,b) in enumerate(zip(mapped['position_rad'],actual)) if i not in (6,13))
 
 
-def pose_sample_usable(sample):
+def pose_sample_usable(sample,*,native=False):
     """2026-10-28 用户批准：保存起点时双臂受力保持/静止，两侧采样时间差
     （control_span>0.1s 的瞬时抖动）不影响记录的姿态——各轴反馈新鲜有效、
     标定就绪且静止（逻辑速度≈0）即放行。录制开始仍严格要求时间对齐。"""
     if sample.get('valid'):return True
     names=sample.get('controlled_joint_names') or []
     joints=[j for j in sample.get('joints',[]) if j['name'] in names]
-    if not names or len(joints)!=len(names) or not sample.get('calibration_ready'):return False
+    if not names or len(joints)!=len(names) or (not native and not sample.get('calibration_ready')):return False
     return all(j.get('valid') and (j.get('logical_velocity_rad_s') or 0.)==0. for j in joints)
 
 
@@ -52,7 +54,9 @@ def record(p,leader,target,state,*,following_job=None,persist=True):
             raise ValueError('只能在本轮跟随已保持后记录起始姿态')
         if not state.get('valid'):raise ValueError('整机反馈未就绪，无法确认起始姿态')
         sample=leader.state()
-        if not pose_sample_usable(sample):raise ValueError('示教反馈或标定未就绪，不能记录起始姿态')
+        native=native_handheld(state.get('contract'),sample.get('source_layout'))
+        sample,mapping=execution_input(sample,leader.mapping,native)
+        if not pose_sample_usable(sample,native=native):raise ValueError('示教反馈或标定未就绪，不能记录起始姿态')
         if not sample.get('valid'):
             # 静止且各轴新鲜有效、仅两侧时间差抖动:本次静态快照按有效处理(只影响记录)。
             sample={**sample,'valid':True}
@@ -65,13 +69,13 @@ def record(p,leader,target,state,*,following_job=None,persist=True):
                 raise ValueError(side+'：示教控制状态或反馈异常，请稍候重按记录键')
             raw[side]=[j['raw_rad'] for j in joints]
             if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>12.5 for v in raw[side]):raise ValueError('示教编码器姿态无效')
-        held=held_names(leader.mapping)
-        mapped=preview(sample,leader.mapping,{n:state['position_rad'][i] for i,n in enumerate(JOINT_NAMES) if n in held})
+        held=held_names(mapping)
         if following_job:
             # 2026-10-27 用户要求：直接记录整机当前实际角度作为起点，
             # 不再要求整机先跟到示教姿态——两侧各存各的实际值。
             q=validate_robot_pose(state['position_rad'],state)
         else:
+            mapped=preview(sample,mapping,{n:state['position_rad'][i] for i,n in enumerate(JOINT_NAMES) if n in held})
             q=validate_robot_pose(mapped['position_rad'],state)
         lift=state.get('lift_position_m')
         pose={'id':uuid.uuid4().hex,'saved_at':utc(),'target_device_id':target,
@@ -79,6 +83,7 @@ def record(p,leader,target,state,*,following_job=None,persist=True):
             'device_ids':{s:sample['arms'][s]['device_id'] for s in ('left','right')},
             'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract'],
             'robot_joint_limits':copy.deepcopy(state['joint_limits'])}
+        if native:pose['leader_angle_source']=NATIVE_ANGLE_SOURCE
         if isinstance(lift,(int,float)) and math.isfinite(lift):
             pose['lift_position_m']=float(lift)  # 升降高度影响抓取几何，随起点一起绑定
         # 2026-10-29 用户要求:头部角度是采集初始环境(固定环境,不入训练数据),
@@ -98,9 +103,14 @@ HEAD_TOLERANCE_DEG = 15.0  # 头部俯仰/偏航与记录差 15° 内视为一�
 
 def validate(pose,leader,target,robot=None,*,require_connected=True):
     if not pose:raise ValueError('请先摆好示教臂并记录自定义起始姿态')
+    if (pose.get('action_contract') or {}).get('coordinate_space')=='vendor_joint' and pose.get('leader_angle_source')!=NATIVE_ANGLE_SOURCE:
+        raise ValueError('已存作业姿态来自旧方向换算，请重新跟随调姿并记录后再联动')
+    native=pose.get('leader_angle_source')==NATIVE_ANGLE_SOURCE
     with leader.lock:
         profile=leader.calibration.active
-        if not profile or pose['leader_profile_version']!=profile['id'] or pose['mapping_version']!=leader.mapping['id']:
+        # Native poses retain the saved J7/handheld mapping contract. Direction
+        # evidence is only consumed when generating a missing mirrored lane.
+        if pose['mapping_version']!=leader.mapping['id'] or (not native and (not profile or pose['leader_profile_version']!=profile['id'])):
             raise ValueError('标定或映射已变化，请重新记录起始姿态')
         if pose['target_device_id']!=target:
             raise ValueError('绑定整机已变化，请重新记录起始姿态')

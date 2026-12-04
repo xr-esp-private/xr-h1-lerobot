@@ -47,7 +47,8 @@ export async function readMjpeg(body: ReadableStream<Uint8Array>, onFrame: (jpeg
   }
 }
 
-export function cameraStreamUrl(name: string, target?: string) {
+export function cameraStreamUrl(name: string, target?: string, wired=false) {
+  if (wired) return '/api/v1/leader/wired-h1/cameras/' + encodeURIComponent(name) + '/stream.mjpeg'
   const prefix = target ? '/api/v1/devices/' + encodeURIComponent(target) + '/proxy' : '/api/v1'
   return prefix + '/cameras/' + encodeURIComponent(name) + '/stream.mjpeg'
 }

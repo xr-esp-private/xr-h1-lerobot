@@ -159,3 +159,28 @@ def test_readonly_ros_probe_with_no_teach_arm_data(monkeypatch, tmp_path):
         result = client.get('/api/v1/leader/robot-link?target_device_id=robot').json()
     assert calls == [('robot', 3)]
     assert result['ros_ready'] and result['ros_error'] is None and result['motion_sent'] is False
+
+
+def test_wired_diagnostic_reads_native_feedback_without_paired_service(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    monkeypatch.setattr('xr_lerobot.discovery.Discovery', lambda *a: pytest.fail('wired mode must not start LAN discovery'))
+    with TestClient(create_app(p), base_url='http://test:8092') as client:
+        monkeypatch.setattr(p.leader, 'state', lambda: {
+            'raw_ready': False, 'seq': 3, 'source_layout': 'vendor-handheld-v1',
+        })
+        monkeypatch.setattr(p, 'ros_transport', SimpleNamespace(
+            ready=True, close=lambda: None,
+            wired_snapshot=lambda: {'position_rad': [0.] * 14, 'feedback_age_s': .01},
+            wired_status=lambda: {'commands_ready': False, 'health_ready': True,
+                                  'competing_publishers': ['/xr_body_gateway']},
+            wired_aux_snapshot=lambda: {},
+            ensure_peer=lambda *a, **k: pytest.fail('must not use legacy DDS probe')))
+        monkeypatch.setattr(p, 'peer_client', lambda *a, **k: pytest.fail('must not use robot HTTP'))
+        catalog = client.get('/api/v1/leader/wired-h1').json()
+        assert catalog['feedback_ready'] and catalog['health_ready'] and not catalog['commands_ready']
+        assert catalog['competing_publishers'] == ['/xr_body_gateway']
+        assert client.get('/api/v1/leader/robot-link').status_code == 404
+        assert not p.db.all('job')

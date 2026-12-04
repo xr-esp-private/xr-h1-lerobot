@@ -124,3 +124,103 @@ def gripper_opening(side,state,mapping):
 def preview_gripper(state,mapping):
     """跟随帧携带的爪子目标[左,右];None槽位发送端替换为-1(保持该侧不动)。"""
     return [gripper_opening(side,state,mapping) for side in ('left','right')]
+
+
+NATIVE_ANGLE_SOURCE = 'vendor-handheld-raw-v1'
+OFFICIAL_POSITION_ALPHA_100HZ = 0.35
+OFFICIAL_POSITION_TAU_S = -0.01 / math.log(1.0 - OFFICIAL_POSITION_ALPHA_100HZ)
+OFFICIAL_FILTER_RESET_S = 0.25
+OFFICIAL_VELOCITY_ALPHA = 0.25
+OFFICIAL_MAX_VELOCITY_RAD_S = 6.0
+
+
+def native_handheld(contract, source_layout):
+    from .handheld import HANDHELD_LAYOUT
+    return (contract or {}).get('coordinate_space') == 'vendor_joint' and source_layout == HANDHELD_LAYOUT
+
+
+def execution_input(state, mapping, native):
+    """Select the input basis once per execution contract.
+
+    The official leader publishes encoder positions 1:1 by side and joint number,
+    and derives J7 from the handheld roller ADC (±2.87 rad, same +1 sign on both
+    arms). Keep optional J7 holds while ignoring legacy manual calibration.
+    """
+    if not native:
+        return state, mapping
+    held = held_names(mapping)
+    by_name = {j['name']: j for j in state['joints']}
+    joints = []
+    for name in NAMES:
+        j = by_name[name]
+        ready = bool(j.get('raw_valid'))
+        is_j7_adc = name in J7 and 'official_j7_rad' in j
+        pos = j['official_j7_rad'] if is_j7_adc else j.get('raw_rad')
+        vel = (j.get('official_j7_velocity_rad_s', j.get('velocity_rad_s'))
+               if is_j7_adc else (j.get('motor_velocity_rad_s') if j.get('motor_velocity_rad_s') is not None else j.get('velocity_rad_s')))
+        if isinstance(vel, (int, float)) and not isinstance(vel, bool) and math.isfinite(vel):
+            vel = max(-OFFICIAL_MAX_VELOCITY_RAD_S, min(OFFICIAL_MAX_VELOCITY_RAD_S, float(vel)))
+        else:
+            vel = None
+        joints.append({**j, 'valid': ready,
+                      'position_rad': pos if ready else None,
+                      'logical_velocity_rad_s': vel if ready else None})
+    return ({**state, 'joints': joints, 'joint_names': NAMES, 'position_rad': [j['position_rad'] for j in joints],
+             'valid': bool(state.get('control_raw_ready')),
+             'calibration_ready': True,
+             'leader_profile_version': state.get('leader_profile_version') or NATIVE_ANGLE_SOURCE,
+             'readiness_errors': []},
+            {**mapping, 'joints': [
+                {'source': n, 'target': n, 'mode': 'hold' if n in held else 'mapped'}
+                for n in NAMES
+            ]})
+
+
+class OfficialArmFilter:
+    """Matches onero_h1_lerobot OneroH1RosJointTeleop + OneroH1Robot /record_data smoothing.
+
+    - First frame or gap > 0.25s seeds directly from raw input (zero startup lag).
+    - Continuous frames apply dt-normalized EMA matching alpha=0.35 @ 100Hz (tau≈23.2ms).
+    - Velocities are clamped to ±6.0 rad/s and smoothed with EMA alpha=0.25 on J7 ADC.
+    """
+
+    def __init__(self):
+        self.positions = None
+        self.velocities = None
+        self.last_at = None
+
+    def reset(self):
+        self.positions = None
+        self.velocities = None
+        self.last_at = None
+
+    def step(self, positions, velocities=None, *, now=None, pinned_indices=()):
+        q = [float(v) for v in positions]
+        v_in = [max(-OFFICIAL_MAX_VELOCITY_RAD_S, min(OFFICIAL_MAX_VELOCITY_RAD_S, float(v)))
+                for v in (velocities if velocities is not None else [0.] * len(q))]
+        if self.positions is None or now is None or self.last_at is None or now - self.last_at > OFFICIAL_FILTER_RESET_S or now < self.last_at:
+            self.positions = q[:]
+            self.velocities = v_in[:]
+            self.last_at = now
+            return self.positions[:], (self.velocities[:] if velocities is not None else None)
+        dt = max(1e-4, now - self.last_at)
+        alpha = 1.0 - math.exp(-dt / OFFICIAL_POSITION_TAU_S)
+        pinned = set(pinned_indices)
+        out_q = []
+        out_v = []
+        for i, (raw_q, prev_q, raw_v, prev_v) in enumerate(zip(q, self.positions, v_in, self.velocities)):
+            if i in pinned:
+                out_q.append(raw_q)
+                out_v.append(0.)
+                continue
+            filt_q = prev_q + alpha * (raw_q - prev_q)
+            # J7 roller velocity comes from 12-bit ADC finite differences; smooth like robot.py.
+            filt_v = (prev_v + OFFICIAL_VELOCITY_ALPHA * (raw_v - prev_v)) if i in (6, 13) else raw_v
+            if abs(filt_v) < 0.01:
+                filt_v = 0.
+            out_q.append(filt_q)
+            out_v.append(max(-OFFICIAL_MAX_VELOCITY_RAD_S, min(OFFICIAL_MAX_VELOCITY_RAD_S, filt_v)))
+        self.positions = out_q
+        self.velocities = out_v
+        self.last_at = now
+        return out_q[:], (out_v[:] if velocities is not None else None)

@@ -6,7 +6,7 @@ import {cameraStreamUrl} from './mjpeg'
 import {policyRunSummary} from './policy-run-params'
 import {api,type Item} from './platform-api'
 // 2026-11-03 用户定稿:监控页双栏——左侧实时日志(SSE),右侧相机画面。
-const props=defineProps<{job:Item,target?:string,busy?:boolean,error?:string}>()
+const props=defineProps<{job:Item,target?:string,wired?:boolean,busy?:boolean,error?:string}>()
 const emit=defineEmits<{(e:'close'):void;(e:'retry'):void;(e:'fresh'):void;(e:'updated',job:Item):void}>()
 const feeds=(props.job.spec?.cameras||['left','right','head']).map((name:string)=>({name,label:({left:'左相机',right:'右相机',head:'头部相机'})[name as 'left'|'right'|'head']!}))
 const cameraEnabled=ref(true)
@@ -94,7 +94,7 @@ onUnmounted(()=>{
       <section class="cam-pane">
         <button v-if="active" type="button" class="secondary camera-toggle" @click="cameraEnabled=!cameraEnabled">{{cameraEnabled?'暂停预览':'恢复预览'}}</button>
         <figure v-for="f in feeds" :key="f.name">
-          <div class="camera-picture"><CameraMjpeg :src="cameraStreamUrl(f.name,target)" :label="f.label" :enabled="active&&cameraEnabled&&live.spec?.mode==='hardware'" /></div>
+          <div class="camera-picture"><CameraMjpeg :src="cameraStreamUrl(f.name,props.target,props.wired)" :label="f.label" :enabled="active&&cameraEnabled&&live.spec?.mode==='hardware'" /></div>
           <figcaption>{{f.label}}</figcaption>
         </figure>
       </section>

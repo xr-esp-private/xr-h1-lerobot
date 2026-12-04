@@ -2,7 +2,7 @@
 import {computed,ref} from 'vue'
 import CameraMjpeg from './CameraMjpeg.vue'
 import {cameraStreamUrl} from './mjpeg'
-const props=defineProps<{target:string,cameras?:string[]}>()
+const props=defineProps<{target:string,cameras?:string[],wired?:boolean}>()
 const enabled=ref(true)
 const labels={head:'头部相机',left:'左相机',right:'右相机'}
 const feeds=computed(()=>(Object.keys(labels) as (keyof typeof labels)[])
@@ -15,7 +15,7 @@ const feeds=computed(()=>(Object.keys(labels) as (keyof typeof labels)[])
   <div class="camera-grid">
    <figure v-for="name in feeds" :key="name" :class="{wide:name==='head'||feeds.length===1}">
     <div class="frame">
-      <CameraMjpeg v-if="target" :src="cameraStreamUrl(name,target)" :label="labels[name]" :enabled="enabled" />
+      <CameraMjpeg v-if="target" :src="wired?`/api/v1/leader/wired-h1/cameras/${name}/stream.mjpeg`:cameraStreamUrl(name,target)" :label="labels[name]" :enabled="enabled" />
       <span v-else class="placeholder">请选择整机</span>
     </div>
     <figcaption>{{labels[name]}}</figcaption>

@@ -17,6 +17,8 @@ from .leader.mapping import source_vector
 from .capture_scope import active_side, apply_scope
 
 ACTIVE={'STARTING','ACTIVE','STOPPING'}
+INITIAL_ALIGNMENT_SPEED = math.radians(10)
+INITIAL_ALIGNMENT_TOLERANCE = .035
 
 class Execution:
     def __init__(self,p,factory=None,clock=time.monotonic,recorder_factory=ActionRecorder):
@@ -54,14 +56,21 @@ class Execution:
         if spec['purpose'] not in ('debug','record'):raise ValueError('会话用途错误')
         if spec['start_mode'] not in ('absolute','relative') or spec['start_mode']=='relative' and source!='leader':raise ValueError('跟随起始模式错误')
         spec['transport']=body.get('transport','http')
+        if spec['transport']=='wired':
+            leader_capture=spec['handheld_capture'] and mode=='hardware' and source=='leader'
+            policy_run=source=='policy' and mode=='hardware' and not spec['handheld_capture'] and spec['record'] is not True
+            if (not self.factory or body.get('wired_h1') is not True or not (leader_capture or policy_run)
+                or self.p.config.get('role')!='trainer'):
+                raise ValueError('有线直连仅用于本机硬件示教或本机策略')
+            spec['wired_h1']=True
         spec['velocity_mode']=body.get('velocity_mode','constant')
         spec['speed_mode']=body.get('speed_mode','limited');spec['continuous']=body.get('continuous',False)
         spec['open_ended']=body.get('open_ended',False) is True
         spec['local']=body.get('local',False) is True
         if spec['speed_mode'] not in ('limited','source') or type(spec['continuous']) is not bool:raise ValueError('持续跟随配置错误')
         if spec['continuous'] and spec['speed_mode']!='source':raise ValueError('持续模式需原速随动接口')
-        if (spec['speed_mode']=='source' or spec['continuous']) and (source!='leader' or spec['transport'] not in ('ros2','http') or spec['velocity_mode']!='adaptive'):raise ValueError('持续原速模式需ROS2示教动态跟随')
-        if spec['transport'] not in ('http','ros2') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
+        if (spec['speed_mode']=='source' or spec['continuous']) and (source!='leader' or spec['transport'] not in ('ros2','http','wired') or spec['velocity_mode']!='adaptive'):raise ValueError('持续原速模式需ROS2示教动态跟随')
+        if spec['transport'] not in ('http','ros2','wired') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
         if spec['transport']=='ros2':
             ros=getattr(self.p,'ros_transport',None)
             if not ros or not ros.ready:raise ValueError('整机ROS2通信尚未就绪')
@@ -160,10 +169,14 @@ class Execution:
             if self.driver is None:raise ValueError('无活动驱动')
             now=self.clock()
             if self.last_snapshot is None or now-self.snapshot_at>=max_age:
-                self.last_snapshot=self.driver.snapshot();self.snapshot_at=now
+                read=self.driver.snapshot
+                if max_age>0:
+                    read=getattr(self.driver,'streaming_snapshot',read)
+                self.last_snapshot=read();self.snapshot_at=now
             state=dict(self.last_snapshot)
-            age=state.get('feedback_age_s',0.)+max(0,self.clock()-self.snapshot_at)
-            state['feedback_age_s']=age;state['valid']=bool(state.get('valid') and age<=.2)
+            age=state.get('feedback_age_s',0.)
+            if age is not None:age+=max(0,self.clock()-self.snapshot_at)
+            state['feedback_age_s']=age;state['valid']=bool(state.get('valid') and age is not None and age<=.2)
             if state.get('gripper_feedback_age_s') is not None:
                 state['gripper_feedback_age_s']=[v+max(0,self.clock()-self.snapshot_at) if isinstance(v,(int,float)) else None for v in state['gripper_feedback_age_s']]
             return state
@@ -194,10 +207,14 @@ class Execution:
             if s['state']!='ACTIVE' or self.live_id!=sid:raise ValueError('会话已结束')
             if s['spec'].get('transport','http')!=origin:raise ValueError('此会话目标必须使用已选通信通道')
             if self.clock()>=self.deadline:
+                if s['spec'].get('wired_h1'):
+                    self._finish_locked(s,'EXPIRED','wired_target_expired')
+                    raise ValueError('有线会话过期，请人工重新接管')
                 self._resume_stream_locked(s)
             if s['spec'].get('handheld_capture') and body.get('capture_generation')!=s.get('capture_generation',0):
                 # Old ROS packets cannot resume motion after a capture pause.
-                return {**s.get('last_ack',{}),'seq':body.get('seq'),'accepted':True,'ignored':True,'position_rad':s['last_target_rad']}
+                return {**s.get('last_ack',{}),'seq':body.get('seq'),'accepted':not s['spec'].get('wired_h1'),
+                        'ignored':True,'position_rad':s['last_target_rad']}
             if body.get('unit')!='rad' or body.get('leader_profile_version')!=s['spec']['leader_profile_version'] or body.get('mapping_version')!=s['spec']['mapping_version']:raise ValueError('单位/标定/映射版本变化')
             seq=body.get('seq');names=body.get('joint_names')
             if type(seq) is not int or not 1<=seq<=2**53-1 or not isinstance(names,list) or len(names)!=14 or any(not isinstance(n,str) for n in names) or set(names)!=set(JOINT_NAMES):raise ValueError('序号/关节名称错误')
@@ -250,7 +267,8 @@ class Execution:
             # 首块动作大幅跳变——驱动流按velocity限速平滑跟进,物理安全不受影响。
             if s['spec'].get('speed_mode')!='source' and s['spec'].get('source')!='policy' and any(abs(a-b)>.35 for a,b in zip(q,s['last_target_rad'])):raise ValueError('目标跳变超过0.35rad，请先进行起始对齐')
             try:
-                folder=self.p.var/'jobs'/sid;folder.mkdir(exist_ok=True)
+                folder=self.p.var/'jobs'/sid
+                if not folder.is_dir():folder.mkdir(parents=True,exist_ok=True)
                 lease_started=self.clock()
                 if s.get('capture_return'):
                     q=self._return_step(s);velocities=[0.]*14;phase='aligning';gripper=s['capture_hold']['gripper_position']
@@ -262,6 +280,15 @@ class Execution:
                     elif s['spec'].get('speed_mode')=='source':
                         bound=s['joint_limits'][i]
                         q[i]=max(bound['minimum_rad'],min(bound['maximum_rad'],q[i]))
+                if s.get('capture_initial_alignment'):
+                    q,phase=self._initial_alignment_step(s,q)
+                    velocities=[0.]*14
+                    gripper=None
+                if s.get('capture_replay_wrists'):
+                    self._replay_wrists(s,q)
+                    velocities=[0.]*14
+                    gripper=None
+                    phase='aligning'
                 if gripper is not None and velocities is None:
                     if self.snapshot(.1).get('stream_gripper_protocol')!=1:raise ValueError('整机夹爪流接口未就绪')
                     velocities=[0.]*14
@@ -272,12 +299,22 @@ class Execution:
                 try:
                     result=dispatch_update()
                 except ValueError as exc:
-                    if not any(code in str(exc) for code in ('stream_not_active','stream_expired','command_timeout','stream_ended','no_active_goal')):
+                    if s['spec'].get('wired_h1') or not any(code in str(exc) for code in ('stream_not_active','stream_expired','command_timeout','stream_ended','no_active_goal')):
                         raise
                     self._resume_stream_locked(s)
                     lease_started=self.clock()
                     result=dispatch_update()
                 if not result.get('accepted') or result.get('seq')!=seq:raise ValueError('驱动未确认目标')
+                wrists=s.get('capture_replay_wrists')
+                if wrists:
+                    published=vector(result['published_position_rad'])
+                    wrists['position_rad']=[published[i] for i in (6,13)]
+                alignment=s.get('capture_initial_alignment')
+                if alignment:
+                    if phase=='following':
+                        s.pop('capture_initial_alignment')
+                    else:
+                        alignment['position_rad']=vector(result['published_position_rad'])
                 ack={'capture_state':body.get('capture_state'),'capture_generation':body.get('capture_generation'),'active_side':s['spec'].get('active_side','both'),'session_id':sid,'seq':seq,'position_rad':q,'joint_names':JOINT_NAMES,'unit':'rad','accepted_at':utc(),
                     'accepted_monotonic_s':self.clock(),'received_count':s['received_count']+1,'update_ms':(self.clock()-lease_started)*1000,'phase':phase,'driver':result,'execution':s['execution'],'leader_observation':trace}
                 if velocities is not None:ack['velocity_rad_s']=velocities
@@ -291,6 +328,8 @@ class Execution:
                 s.update(seq=seq,last_target_rad=q,target_hash=h,last_ack=ack,received_count=s['received_count']+1)
                 if self.audit:self.live_record=copy.deepcopy(s)
                 else:self.save(s)
+                self.last_accepted_at=ack['accepted_monotonic_s']
+                self.stale_polls=0
                 self.deadline=lease_started+s['spec']['ttl_ms']/1000
                 if self.recorder:self.recorder.accepted(ack)
                 return ack
@@ -369,9 +408,18 @@ class Execution:
                 state=self.snapshot()
                 if not state.get('valid'):raise ValueError('无法确认整机保持位置')
                 grips=s.get('last_ack',{}).get('gripper_position')
-                s['capture_hold']={'position_rad':vector(state['position_rad']),'gripper_position':grips}
+                # Freeze the pose already commanded. Snapping to sagged feedback
+                # collapses the position error that was holding the arm up.
+                commanded=s.get('last_target_rad')
+                if not isinstance(commanded,list) or len(commanded)!=14:
+                    commanded=state['position_rad']
+                s['capture_hold']={'position_rad':vector(commanded),'gripper_position':grips}
                 s.pop('capture_return',None)
+                s.pop('capture_initial_alignment',None)
+                s.pop('capture_replay_wrists',None)
             elif action=='return':
+                if s['spec'].get('wired_h1'):
+                    raise ValueError('有线直连必须沿已录轨迹回作业位')
                 if self.recorder or not s.get('capture_hold'):raise ValueError('请先结束片段并保持，再返回起始姿态')
                 if not (s['spec']['source']=='leader' and s['spec']['continuous'] and s['spec']['speed_mode']=='source'):raise ValueError('返回起始姿态仅用于连续手柄采集')
                 pose_id=safe_id(body.get('pose_id'));q=vector(body.get('position_rad'))
@@ -387,11 +435,38 @@ class Execution:
                 if s.get('capture_return'):raise ValueError('正在返回起始姿态，请等待到位')
                 q=vector(body.get('position_rad'));state=self.snapshot()
                 if not state.get('valid'):raise ValueError('整机反馈未就绪，不能恢复跟随')
-                # Operator adjustment happens in live following before recording.
-                # Pose differences do not gate this source-speed capture session;
-                # normal target validation, limits and Driver1 guards still apply.
                 live_source=s['spec']['source']=='leader' and s['spec']['continuous'] and s['spec']['speed_mode']=='source'
-                if not live_source and max(abs(a-b) for a,b in zip(q,state['position_rad']))>.1:raise ValueError('双方姿态差过大，请检查后重新准备')
+                initial_alignment=body.get('align_initial') is True
+                replay=body.get('replay')
+                wired=s['spec'].get('wired_h1')
+                current=vector(state['position_rad'])
+                if replay is not None:
+                    if (replay not in ('work','home','test') or not wired or not live_source or initial_alignment
+                        or not s.get('capture_hold') or self.recorder is not None or state.get('contract')!=s['contract']):
+                        raise ValueError('原厂有线回放需要先结束录制并保持')
+                    if max(abs(q[i]-current[i]) for i in range(14) if i not in (6,13))>.1:
+                        raise ValueError('前六轴的轨迹接入位置差过大，请先回到同一轨迹附近')
+                    goal=vector((body.get('work_pose') or {}).get('position_rad')) if replay=='work' else None
+                    if goal is not None:
+                        for i in (6,13):
+                            limit=s['joint_limits'][i]
+                            if not limit['minimum_rad']<=goal[i]<=limit['maximum_rad']:
+                                raise ValueError('已存作业姿态的J7超出整机软限位')
+                    s['capture_replay_wrists']={'position_rad':[current[i] for i in (6,13)],
+                                                'goal':goal,'last_step':self.clock()}
+                elif initial_alignment:
+                    if not (wired and live_source and s.get('capture_hold') and s.get('capture_generation')==0
+                            and self.recorder is None and state.get('contract')==s['contract']):
+                        raise ValueError('初次对齐仅可在有线跟随调姿开始时使用')
+                    bounds=s['joint_limits']
+                    goal=[max(b['minimum_rad'],min(b['maximum_rad'],v)) for v,b in zip(q,bounds)]
+                    gap=max(abs(a-b) for a,b in zip(goal,current))
+                    duration=gap/INITIAL_ALIGNMENT_SPEED+8.
+                    now=self.clock()
+                    s['capture_initial_alignment']={'position_rad':current,'began':now,'last_step':now,
+                                                    'deadline':now+duration,'timeout_s':duration}
+                elif (wired or not live_source) and max(abs(a-b) for a,b in zip(q,current))>.1:
+                    raise ValueError('双方姿态差过大，请检查后重新准备')
                 s.pop('capture_hold',None)
             if isinstance(body.get('work_pose'),dict):
                 # 2026-11-04 旧姿态复用:work_pose按字段增量合并——示教端
@@ -409,6 +484,50 @@ class Execution:
             s['capture_generation']=s.get('capture_generation',0)+1
             s.setdefault('capture_events',{})[event]=action
             self.save(s);return s
+
+    def _replay_wrists(self,s,q):
+        wrists=s['capture_replay_wrists']
+        now=self.clock()
+        step=INITIAL_ALIGNMENT_SPEED*max(0.,min(.04,now-wrists['last_step']))
+        wrists['last_step']=now
+        state=self.snapshot()
+        if not state.get('valid') or state.get('contract')!=s['contract']:
+            raise ValueError('轨迹回放时整机反馈或标定失效')
+        goal=wrists['goal']
+        actual=vector(state['position_rad'])
+        selected=active_side(s['spec'].get('active_side'))
+        movable=[index for index,side in enumerate(('left','right')) if selected in ('both',side)]
+        arm_axes=[side*7+axis for side in movable for axis in range(6)]
+        arms_arrived=goal is not None and all(abs(actual[i]-goal[i])<=.08 for i in arm_axes)
+        for index,i in enumerate((6,13)):
+            current=wrists['position_rad'][index]
+            name=JOINT_NAMES[i]
+            if name in s['held_positions']:
+                q[i]=s['held_positions'][name]
+            elif arms_arrived and index in movable:
+                q[i]=current+max(-step,min(step,goal[i]-current))
+            else:
+                q[i]=current
+
+    def _initial_alignment_step(self,s,goal):
+        alignment=s['capture_initial_alignment']
+        now=self.clock()
+        if now>=alignment['deadline']:
+            raise ValueError('整机限速追齐超时，已停止调姿')
+        state=self.snapshot()
+        if not state.get('valid') or state.get('contract')!=s['contract']:
+            raise ValueError('限速追齐时整机反馈或标定失效')
+        command=alignment['position_rad']
+        gap=max(abs(a-b) for a,b in zip(command,goal))
+        step=INITIAL_ALIGNMENT_SPEED*max(0.,min(.04,now-alignment['last_step']))
+        step*=max(0.,min(1.,(now-alignment['began'])/.4))
+        alignment['last_step']=now
+        actual=vector(state['position_rad'])
+        at_goal=max(abs(a-b) for a,b in zip(actual,goal))<=INITIAL_ALIGNMENT_TOLERANCE
+        if gap<=step and at_goal:
+            return goal,'following'
+        scale=min(1.,step/max(1e-12,gap))
+        return [a+(b-a)*scale for a,b in zip(command,goal)],'aligning'
 
     def _return_step(self,s):
         r=s['capture_return'];now=self.clock();state=self.snapshot(.05)
@@ -446,14 +565,18 @@ class Execution:
     def poll(self):
         with self.lock:
             if not self.live_id:return
+            now=self.clock()
             s=self.get(self.live_id,'admin');reason=None
-            if self.clock()>=self.session_deadline:reason='session_duration_limit'
+            if now>=self.session_deadline:reason='session_duration_limit'
+            elif s['spec'].get('wired_h1') and now>=self.deadline:reason='wired_target_expired'
             elif self.audit and self.audit.failed.is_set():reason='diagnostic_audit_failed'
             elif self.recorder and self.recorder.failed.is_set():reason='recording_failed'
-            elif self.clock()<self.deadline:
+            elif now<self.deadline and now-getattr(self,'last_accepted_at',0.)>=.2 and now-getattr(self,'last_polled_at',0.)>=.25:
                 # 2026-10-27 用户要求：目标流暂时中断时保持等待恢复，不因断流判死会话。
                 # 2026-10-30 现场定稿：CAN/驱动瞬断毛刺(百毫秒级)不判死——连续3次
-                # 检查(约3秒)都异常才结束会话,单次毛刺清零重计,录制不中断。
+                # 检查都异常才结束会话,单次毛刺清零重计,录制不中断。实时目标高频到达期间
+                # 已逐帧确认驱动与快照，不再20Hz重复争抢engine.lock和driver_bridge管道。
+                self.last_polled_at=now
                 try:
                     state=self.snapshot(max_age=.05)
                     if state.get('active_id')!=s['id'] or not state.get('valid'):

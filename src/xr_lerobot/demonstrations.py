@@ -12,7 +12,9 @@ def inspect(folder,verify_files=True):
     if m.get('category')!='trainable' or m.get('source_kind')!='h1-follow' or m.get('source')!='leader' or m.get('synthetic') is not False:
         raise ValueError('仅真实H1专家动作片段可导出训练数据；观察/模拟/策略回放不可用')
     c=m.get('action_contract',{})
-    if c.get('joint_names')!=JOINT_NAMES or c.get('coordinate_space') not in ('logical_joint','vendor_joint') or c.get('unit')!='rad' or c.get('representation')!='absolute' or c.get('robot_model')!='xr-aih1' or not c.get('calibration_sha256') or c.get('calibration_sha256')=='synthetic':raise ValueError('动作合同未绑定真实H1标定')
+    sha=c.get('calibration_sha256')
+    valid_sha=(sha!='synthetic' and (bool(sha) or c.get('coordinate_space')=='vendor_joint'))
+    if c.get('joint_names')!=JOINT_NAMES or c.get('coordinate_space') not in ('logical_joint','vendor_joint') or c.get('unit')!='rad' or c.get('representation')!='absolute' or c.get('robot_model')!='xr-aih1' or not valid_sha:raise ValueError('动作合同未绑定真实H1标定')
     paths=set()
     for f in m['files']:
         # quality.json为统计信息文件,封存后可能被重写(清单哈希不随之更新),不参与门禁
@@ -65,8 +67,10 @@ def inspect(folder,verify_files=True):
 def bundle(folders,verify_files=True):
     if not 2<=len(folders)<=100:raise ValueError('至少两集，才能按episode分离训练/评估')
     values=[inspect(f,verify_files) for f in folders];first=values[0][0]
+    first_native=(first.get('action_contract') or {}).get('coordinate_space')=='vendor_joint'
+    keys=('action_contract','fps','cameras','mapping_version','policy_features') if first_native else ('action_contract','fps','cameras','leader_profile_version','mapping_version','policy_features')
     for m,_ in values[1:]:
         if m.get('active_side','both')!=first.get('active_side','both'):raise ValueError('采集范围不同，请将左臂、右臂和双臂片段分开导出')
-        for key in ('action_contract','fps','cameras','leader_profile_version','mapping_version','policy_features'):
+        for key in keys:
             if m.get(key)!=first.get(key):raise ValueError('片段合同/频率/标定/映射版本不一致: '+key)
     return values

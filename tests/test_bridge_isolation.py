@@ -55,3 +55,55 @@ def test_system_driver_waits_for_worker_before_command_timeout(tmp_path,monkeypa
         assert driver.call('snapshot',timeout_s=.2)=={'snapshot':True}
         assert '--ready-handshake' in commands[0][-1]
     finally:driver.close()
+
+
+def test_follow_bridge_uses_paired_ack_and_reuses_timestamped_feedback():
+    import json
+    import runpy
+    import time
+    import pytest
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    operate=runpy.run_path(str(Path(__file__).resolve().parents[1]/'tools/driver_bridge.py'))['stream_operation']
+
+    class Backend:
+        def __init__(self,paired):
+            self.calls=[]
+            self.wait_ms=0
+            self.state={
+                'backend':'vendor_ros','coordinate_space':'vendor_joint',
+                'calibration':{'command_ready':True},'stream_pair_protocol':paired,
+                'stream_velocity_protocol':1,'stream_gripper_protocol':1,
+                'monotonic_us':int((time.monotonic()-.08)*1e6),
+                'joints':[{'side':name.split('_')[0],'index':int(name[-1]),
+                           'joint_position_rad':0.,'valid':True,'feedback_age_us':20000}
+                          for name in JOINT_NAMES],
+            }
+
+        def cached_state(self):
+            return self.state
+
+        def call(self,method,signature=None,values=()):
+            self.calls.append((method,values))
+            self.wait_ms+=40
+            if method=='GetState':return (json.dumps(self.state),)
+            return True,'updated',''
+
+    goal=[.1]*14
+    goal[2]=1.37922484
+    request={'operation':'stream_update','id':'fixture','positions':goal,
+             'velocities':[.3]*14,'gripper':[-1.,.7],'seq':5}
+    for paired in (False,True):
+        backend=Backend(paired)
+        operate(backend,{'operation':'snapshot'})
+        backend.calls.clear()
+        backend.wait_ms=0
+        ack=operate(backend,request)
+        feedback=operate(backend,{'operation':'snapshot','prefer_cached':paired})
+        assert ack['accepted'] and ack['seq']==5
+        assert feedback['feedback_age_s']==pytest.approx(.1,abs=.04)
+        if paired:
+            assert backend.calls==[('UpdateJointStreamPair',('fixture',5,goal,[.3]*14,[-1.,.7]))]
+            assert backend.wait_ms==40
+        else:
+            assert [method for method,_ in backend.calls]==['UpdateJointStreamWithVelocityAndGripper']*2+['GetState']
+            assert backend.wait_ms==120

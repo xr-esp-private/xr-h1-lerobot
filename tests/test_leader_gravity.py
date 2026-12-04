@@ -1,5 +1,7 @@
-"""Non-motion tests for official URDF leader zero-gravity compensation and HandheldCapture."""
+"""Offline parity and mode lifecycle tests for leader zero gravity."""
+import json
 import math
+from pathlib import Path
 import threading
 import pytest
 
@@ -7,6 +9,7 @@ from xr_lerobot.leader.gravity import LeaderGravityCompensation, TORQUE_LIMITS_N
 from xr_lerobot.leader.native import Core
 from xr_lerobot.leader.capture_hold import CaptureHold
 from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+from xr_lerobot.leader.official_gravity import OfficialGravity
 
 
 # Ground-truth RBDL InverseDynamics(model, q, 0, 0, tau) verified on 192.168.3.204
@@ -51,12 +54,25 @@ def test_gravity_solver_clamps_and_rejects_nonfinite():
         solver.torques("left", [math.nan, 0, 0, 0, 0, 0])
 
 
+@pytest.mark.parametrize("side", ("left", "right"))
+def test_official_binary_torque_parity(side):
+    ref = json.loads(Path(__file__).with_name("fixtures").joinpath("arm_record_gravity.json").read_text())
+    solver = OfficialGravity(side)
+    assert ref["period_s"] == .01
+    for row in ref["samples"]:
+        assert solver.step(row["q"]) == pytest.approx(row[side], abs=1e-10)
+
+
 def test_native_core_gravity_payload_encoding_and_bounds():
     core = Core()
     for joint in range(1, 7):
         cid, payload = core.gravity_payload(joint, 0.05, 1.2 if joint <= 4 else -0.5)
         assert cid == joint
         assert len(payload) == 8
+    # Torque fields from the official control_mit quantizer, keeping zero gains.
+    for joint, torque_nm, bits in [(1, 1.2, 2129), (2, 2.774707734076809, 2236), (5, -.5, 2013)]:
+        _, payload = core.gravity_payload(joint, 0.0, torque_nm)
+        assert payload == bytes.fromhex("7f ff 7f f0 00 00") + bits.to_bytes(2, "big")
     with pytest.raises(ValueError):
         core.gravity_payload(7, 0.05, 0.0)
     with pytest.raises(ValueError):
@@ -67,20 +83,38 @@ def test_native_core_gravity_payload_encoding_and_bounds():
         core.gravity_payload(1, 1.0, 0.0)   # exceeds kd ceiling
 
 
+def test_compensated_hold_preserves_position_and_official_effort_encoding():
+    core = Core()
+    for joint in (2, 5):
+        address, mixed = core.compensated_hold_payload(joint, .8, 11., .2, 1.2)
+        _, position = core.home_payload(joint, .8, 11., .2)
+        _, gravity = core.gravity_payload(joint, 0., 1.2)
+        assert address == joint
+        assert mixed[:6] == position[:6] and mixed[6] >> 4 == position[6] >> 4
+        assert mixed[6] & 0xf == gravity[6] & 0xf and mixed[7] == gravity[7]
+    with pytest.raises(ValueError):
+        core.compensated_hold_payload(5, .8, 11., .2, 2.6)
+    with pytest.raises(ValueError):
+        core.compensated_hold_payload(5, .8, 13., .2, 1.2)
+
+
 class FakeTransport:
     def __init__(self):
         self.token = None
         self.home_cmds = []
         self.gravity_cmds = []
+        self.compensated_cmds = []
         self.disabled = []
 
     def begin_home(self, token):
         assert self.token is None
         self.token = token
 
-    def home_command(self, joint, token, position=None, kp=0.0, kd=0.0):
+    def home_command(self, joint, token, position=None, kp=0.0, kd=0.0, *, torque_ff=None):
         assert token is self.token
         self.home_cmds.append((joint, position, kp, kd))
+        if torque_ff is not None:
+            self.compensated_cmds.append((joint, position, kp, kd, torque_ff))
 
     def gravity_command(self, joint, token, kd=0.0, torque_ff=0.0):
         assert token is self.token
@@ -142,28 +176,38 @@ def test_capture_hold_gravity_compensation_lifecycle():
 
     # 2. Switch seamlessly HELD -> GRAVITY_COMPENSATION (no disable drop!)
     hold.gravity_comp()
-    assert hold.public()["state"] == "GRAVITY_COMPENSATION"
+    assert hold.public()["sides"]["left"] == "GRAVITY_ENTERING"
     assert hold.owns("left") is True
-    assert hold.is_holding("left") is False
-    assert hold.is_free("left") is True
+    assert not hold.is_free("left")
     assert leader.arms["left"]["transport"].disabled == []
 
     # Tick in zero-gravity mode and verify real URDF torques are sent
-    for _ in range(15):
-        now[0] += 0.02
+    for _ in range(30):
+        now[0] += 0.01
         leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
         leader.set_pose("right", [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4], status=1)
         hold.tick("left")
         hold.tick("right")
     left_cmds = leader.arms["left"]["transport"].gravity_cmds[-6:]
     assert len(left_cmds) == 6
-    # J2 gravity torque at left pose 1 is ~2.68936 N·m
-    assert abs(left_cmds[1][2] - 2.68935985) < 1e-4
+    assert all(kd == 0.0 for _, kd, _ in left_cmds)
+    # Stable J2 from model 11 in the pinned official binary.
+    assert left_cmds[1][2] == pytest.approx(2.774707734076809, abs=1e-8)
+    assert len(leader.arms["left"]["transport"].gravity_cmds) >= 15 * 6
+    assert hold.public()["state"] == "GRAVITY_COMPENSATION"
+    assert hold.is_free("left")
+    left = leader.arms["left"]["transport"]
+    assert left.compensated_cmds[1][2] > 0.
 
     # 3. Switch seamlessly GRAVITY_COMPENSATION -> HELD without releasing USB token
     token_before = leader.arms["left"]["transport"].token
     hold.hold()
-    assert leader.arms["left"]["transport"].token is token_before
+    assert left.token is token_before
+    hold.tick("left")
+    first_hold = left.compensated_cmds[-6:]
+    assert [q for _, q, _, _, _ in first_hold] == [0.3, 0.8, -0.5, -1.1, 0.4, 0.6]
+    assert [tau for _, _, _, _, tau in first_hold] == pytest.approx([tau for _, _, tau in left_cmds])
+    assert all(kp == kd == 0. for _, _, kp, kd, _ in first_hold)
     for _ in range(45):
         now[0] += 0.02
         leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
@@ -172,9 +216,17 @@ def test_capture_hold_gravity_compensation_lifecycle():
         hold.tick("right")
     assert hold.public()["state"] == "HELD"
     assert hold.is_holding("left") is True
+    assert left.compensated_cmds[-5][2] == 40.
+    assert left.compensated_cmds[-5][4] == pytest.approx(
+        OfficialGravity("left").static_effort([0.3, 0.8, -0.5, -1.1, 0.4, 0.6])[1])
+    assert not left.disabled
 
     # 4. Explicit release from GRAVITY_COMPENSATION cleanly disables motors
     hold.gravity_comp_side("left")
+    for _ in range(16):
+        now[0] += 0.01
+        leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
+        hold.tick("left")
     hold.release_side("left")
     for _ in range(35):
         now[0] += 0.02
@@ -183,3 +235,85 @@ def test_capture_hold_gravity_compensation_lifecycle():
         hold.tick("left")
     assert len(leader.arms["left"]["transport"].disabled) == 6
     assert hold.owns("left") is False
+
+def test_cannot_partially_enter_dual_gravity():
+    leader = FakeLeader(lambda: 10.)
+    leader.arms["right"]["connected"] = False
+    hold = CaptureHold(leader, clock=leader.clock)
+    with pytest.raises(ValueError, match="right"):
+        hold.gravity_comp()
+    assert hold.public()["state"] == "RELEASED"
+    assert leader.arms["left"]["transport"].token is None
+
+
+def test_direct_gravity_start_and_feedback_timeout():
+    now = [10.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=leader.clock)
+    hold.gravity_comp_side("left")
+    transport = leader.arms["left"]["transport"]
+    assert transport.token is None
+    hold.tick("left")
+    assert [j for j, q, _, _ in transport.home_cmds if q is None] == list(range(1, 7))
+    assert all(kp == kd == 0 for _, _, kp, kd in transport.home_cmds)
+    assert [j for j, _, _ in transport.gravity_cmds] == list(range(1, 7))
+    now[0] += .21
+    hold.tick("left")
+    assert hold.public()["state"] == "FAULT"
+    assert len(transport.gravity_cmds) == 6
+
+
+def test_gravity_recovers_from_a_scheduler_gap_without_replaying_samples():
+    now = [10.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=leader.clock)
+    hold.gravity_comp_side("left")
+    hold.tick("left")
+    transport = leader.arms["left"]["transport"]
+    # A fresh pose arrives after a gap beyond the normal control interval.
+    now[0] += .15
+    q = [-.7, 1.4, .9, .5, -.8, -.4]
+    leader.set_pose("left", q)
+    hold.tick("left")
+    assert len(transport.gravity_cmds) == 12
+    assert [tau for _, _, tau in transport.gravity_cmds[-6:]] == pytest.approx(
+        OfficialGravity("left").step(q), abs=1e-10
+    )
+    hold.tick("left")
+    assert len(transport.gravity_cmds) == 12
+
+
+def test_cancel_slow_release_reanchors_enabled_motor_and_finishes_committed_disable():
+    now = [10.]
+    leader = FakeLeader(lambda:now[0])
+    hold = CaptureHold(leader, clock=lambda:now[0])
+    left = [0.3, 0.8, -0.5, -1.1, 0.4, 0.6]
+    right = [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4]
+    hold.hold()
+    for _ in range(45):
+        now[0] += .02
+        leader.set_pose('left', left)
+        leader.set_pose('right', right)
+        hold.tick('left')
+        hold.tick('right')
+    assert hold.public()['state']=='HELD'
+
+    hold.release_slow('left')
+    hold.release_slow('right')
+    now[0] += 2.01
+    leader.set_pose('left', left)
+    hold.tick('left')
+    assert 'disabled_at' in hold.arms['left']
+    right[1] -= .03
+    leader.set_pose('right', right)
+    hold.cancel_release()
+    assert hold.arms['left']['phase']=='RELEASING'
+    assert hold.arms['right']['phase']=='ENABLING'
+    assert hold.arms['right']['target']==right
+    now[0] += .03
+    leader.set_pose('left', left, status=0)
+    leader.set_pose('right', right)
+    hold.tick('left')
+    hold.tick('right')
+    assert not hold.owns('left')
+    assert not leader.arms['right']['transport'].disabled

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .core import Platform, atomic_json
+from .wired_teleop import direct_enabled
 
 
 def diagnose(p):
@@ -56,11 +57,15 @@ def main():
     elif args.command == "wait":
         import httpx
         p = Platform(root)
-        context = ssl.create_default_context(cafile=str(p.cert))
+        wired_only = direct_enabled(p)
+        context = True if wired_only else ssl.create_default_context(cafile=str(p.cert))
+        urls = [f"http://localhost:{p.config['port']}/api/v1/health"]
+        if not wired_only:
+            urls.append(f"https://localhost:{p.config.get('peer_port',8094)}/api/v1/health")
         with httpx.Client(verify=context, trust_env=False, timeout=2) as client:
             for _ in range(30):
                 try:
-                    responses = [client.get(f"http://localhost:{p.config['port']}/api/v1/health"), client.get(f"https://localhost:{p.config.get('peer_port',8094)}/api/v1/health")]
+                    responses = [client.get(url) for url in urls]
                     for response in responses:
                         response.raise_for_status()
                     if all(response.json()["device_id"] == p.device_id for response in responses):
@@ -86,8 +91,10 @@ def main():
         async def serve():
             app = create_app(p)
             common = dict(app=app, host=p.config.get("bind_host", "0.0.0.0"), lifespan="off", access_log=False, timeout_graceful_shutdown=5)
-            servers = [Server(uvicorn.Config(**common, port=p.config["port"])),
-                Server(uvicorn.Config(**common, port=p.config.get("peer_port", 8094), ssl_certfile=str(p.cert), ssl_keyfile=str(p.key)))]
+            servers = [Server(uvicorn.Config(**common, port=p.config["port"]))]
+            if not direct_enabled(p):
+                servers.append(Server(uvicorn.Config(**common, port=p.config.get("peer_port", 8094),
+                    ssl_certfile=str(p.cert), ssl_keyfile=str(p.key))))
             def stop():
                 p.closing.set()  # Finish SSE and passive teaching workers before waiting for HTTP shutdown.
                 for server in servers:

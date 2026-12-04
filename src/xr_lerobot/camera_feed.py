@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 
 CAMERAS = ("left", "right", "head")
+ROS_SETUP = Path("/opt/ros/jazzy/setup.bash")
+WIRED_RETRY_S = 1.
 # stamp==0(厂商未盖戳)时的保守管线预算:30Hz采集+JPEG编码+本机传输。
 NO_STAMP_PIPELINE_S = 0.06
 
@@ -50,8 +52,9 @@ def _recv_framed(sock, deadline):
 
 
 class CameraFeed:
-    def __init__(self, p):
+    def __init__(self, p, *, wired=False):
         self.p = p
+        self.wired = wired
         self.worker = Path(p.root) / "tools/ros/camera_worker.py"
         self.proc = None
         self.ipc = None
@@ -59,6 +62,7 @@ class CameraFeed:
         # (2026-10-17:预热线程自锁导致首个录制会话begin永久挂起)。
         self.lock = threading.RLock()
         self.failed = False
+        self.retry_at = 0.
         self.last_observation_at = None
 
     def expire_observation(self):
@@ -76,30 +80,42 @@ class CameraFeed:
             return bool(self.proc and self.proc.poll() is None and self.ipc)
 
     def start(self):
-        setup = Path("/opt/ros/jazzy/setup.bash")
-        if not setup.exists() or not self.worker.exists():
-            self.failed = True
-            return False
         with self.lock:
-            if self.ready or self.failed:
-                return self.ready
-            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-            parent.setblocking(False)
-            parent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
-            parent.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
-            parent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-            parent.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+            if self.ready:
+                return True
+            if self.failed and (not self.wired or time.monotonic() < self.retry_at):
+                return False
+            if not ROS_SETUP.exists() or not self.worker.exists():
+                self.failed = True
+                self.retry_at = time.monotonic() + WIRED_RETRY_S
+                return False
+            self.close()
             env = {**os.environ, "ROS_DOMAIN_ID": "0", "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
                    "PYTHONUNBUFFERED": "1"}
             env.pop("CYCLONEDDS_URI", None)
             env.pop("ROS_LOCALHOST_ONLY", None)
-            log = (self.p.var / "logs/camera-feed.log").open("a")
-            command = "source %s && exec /usr/bin/python3 %s --fd %d" % (
-                shlex.quote(str(setup)), shlex.quote(str(self.worker)), child.fileno())
-            self.proc = subprocess.Popen(["/bin/bash", "-c", command], env=env,
-                                         pass_fds=(child.fileno(),), stdout=log, stderr=log)
-            child.close()
+            if self.wired:
+                from .ros_transport import wired_ros_environment
+                env = wired_ros_environment(self.p.config, env)
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             self.ipc = parent
+            try:
+                parent.setblocking(False)
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+                command = "source %s && exec /usr/bin/python3 %s --fd %d" % (
+                    shlex.quote(str(ROS_SETUP)), shlex.quote(str(self.worker)), child.fileno())
+                with (self.p.var / "logs/camera-feed.log").open("a") as log:
+                    self.proc = subprocess.Popen(["/bin/bash", "-c", command], env=env,
+                                                 pass_fds=(child.fileno(),), stdout=log, stderr=log)
+            except OSError:
+                self.close()
+                self.failed = True
+                self.retry_at = time.monotonic() + WIRED_RETRY_S
+                return False
+            finally:
+                child.close()
+
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
@@ -107,12 +123,14 @@ class CameraFeed:
                 if select.select([self.ipc], [], [], .3)[0]:
                     try:
                         packet = json.loads(_recv_framed(self.ipc, deadline))
-                        if packet.get("kind") == "ready":
-                            return True
                     except (OSError, ValueError):
-                        pass
+                        break
+                    if packet.get("kind") == "ready":
+                        self.failed = False
+                        return True
             self.close()
             self.failed = True
+            self.retry_at = time.monotonic() + WIRED_RETRY_S
             return False
 
     def set_subscription(self, on, timeout=3.0, cameras=None):
@@ -121,7 +139,7 @@ class CameraFeed:
         cameras=None订阅全部(录制语义);策略观测传所需相机列表,
         省去无关30Hz流反序列化(P1热点:三路全订在RK3576上挤占编码/发布)。
         """
-        if not self.ready:
+        if not self.ready or (self.wired and not on):
             return
         payload = {"kind": "sub", "on": bool(on)}
         if cameras:

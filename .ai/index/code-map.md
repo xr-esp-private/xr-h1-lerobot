@@ -60,6 +60,7 @@
 - responsibility: 列表摘要、引用阻塞、软删除、恢复和永久清除；本地/远端列表按北京时间日期分组/筛选，RecordGroup统一日期/示教任务分类的折叠/标题全选，dataset-batch切组保留其他组选择；当前筛选批量删除/回收站清空与部分结果
 - data: dataset/trash/tombstone、manifest与目录容量
 - depends: core数据库、制品合同
+- 有线历史数据：`tools/import_dataset_archive.py` 离线校验归档清单和文件哈希，原子入库，由现有数据中心读取。
 - notes: 活动/传输/模型引用校验不能省略，永久删除不让同ID静默复活；metadata管理URL以目录ID为准，缺files旧恢复清单用lstat inventory统计storage_bytes及删除版本，保留原manifest，PURGING冻结inventory支持断点清理
 
 ## module: 数据和模型传输/主动接收
@@ -104,7 +105,13 @@
 - responsibility: Reader线程独占USB、反馈历史/新鲜度与固定查询白名单
 - data: 每臂独立USB、6电机+手持ADC J7；解析src/xr_lerobot/leader/handheld.py
 - depends: tools/native/leader_core.cpp编译固定hash vendor引用；leader_api注册接口
-- notes: 默认query_only；按键只记录，JOY经已保存映射用于Driver1夹爪随动；禁止旧节点自动使能
+- notes: 官方 ttyMasterCANL/R 存在时按侧预选、保持原设备 ID；手动 query_only，连接前检查 arm_record_node，打开后 TIOCEXCL。JOY 仍经已保存映射随动。
+
+## module: 示教臂零重力
+- entry: `src/xr_lerobot/leader/official_gravity.py`、`src/xr_lerobot/leader/capture_hold.py`、`tools/native/leader_core.cpp`
+- responsibility: 按 3.204 官方 arm_record_node model 11/21 计算 100Hz 双侧 J1–J6 力矩，经现有 USB 租约、缓入与上限输出。
+- handoff: 开录按采集范围自动进入零重力。CaptureHold 按阶段混合原厂重力前馈与位置增益，保存就地锁定，保持中以静态重力前馈支撑。位置增益和前馈在同帧 MIT 指令里，沿用 J1–J6 租约。
+- validation: `tests/test_leader_gravity.py` 的逐周期官方输出样本和虚拟 USB；`gravity.py` 保留旧 RBDL 静态对照。
 
 ## module: 示教零位、方向与映射
 - entry: `src/xr_lerobot/leader/calibration.py`；`src/xr_lerobot/leader/alignment.py`；`src/xr_lerobot/leader/mapping.py`
@@ -127,9 +134,17 @@
 - depends: 已配对地址与会话HMAC、Jazzy/Cyclone
 - notes: 使用当前发现网卡和已验证的 peer_url；换址自动重建独立 DDS worker，拒绝旧代次会话；只读探针可独立于示教臂输入核对目标和 ACK 端点
 
+## module: H1 原厂有线直连
+- entry: `src/xr_lerobot/wired_teleop.py`，`src/xr_lerobot/wired_teleop_api.py`，`tools/ros/wired_position.py`
+- data: Zenoh 域 0，原厂双臂位置及健康反馈，已发布角与观测角分开记录
+- network: `wired_ros_environment` 给关节和相机 worker 绑定 Zenoh 客户端有线端点。有线 App 与 CLI 只挂本机 HTTP，跳过配对、发现、旧 DDS、远端模型和传输。
+- control: `tools/ros/wired_samples.{py,c}` 在 Jazzy 读取发布者 GID；已知旧网关和 MoveIt 空闲时可共存，外部控制活动终止本地会话且不广播全局停止。工作流与实机验收见 `docs/h1-wired-teleop-plan.md`。
+- policy: 有线策略在本机取 `WiredTarget.observation`（Zenoh JPEG + 关节反馈），预测角经同一有线位置话题下发。保存片段时整机保持上一已发角度，不用下垂后的实测角。
+
 ## module: 跟随任务发起与发送
 - entry: `src/xr_lerobot/follow_sender.py`；`src/xr_lerobot/follow_execution_api.py`；`src/xr_lerobot/follow_simulation.py`
 - capture: handheld_capture.py后台按键/片段编排，capture_voice.py播放assets/capture-voice离线提示；capture_pose.py保存固定作业姿态及爪初值；capture_scope.py共用单臂活动范围/固定侧关节夹爪约束；handheld_capture.py负责work_pose_ready/保持缓存刷新与scope_ready/generation接管；leader/capture_hold.py固定保持与受限回位，首次可跟随调姿后记录并保持，已存起点启用及每段后返回再按键开录；docs/handheld-capture-guide.md。
+- capture-mirror: handheld_capture.py 的 _with_native_mirror 使用实测 HOME 和 calibration.native_mirror_gains 核对的两侧方向/比例。原始轨迹与 J7 保留，USB/标定档案版本变化时阻止镜像，日常界面保留按键标定。
 - home: work_trajectory.py负责软限换算与近轨倒带；follow_execution_api.py调度离轨HOME，guarded_home.py和tools/ros/guard_home_worker.py使用H1 ArmPlan/ArmPlanRun及停止确认。
 - diagnostic: FollowJob.policy_chunk_points显式完整块原序执行对照，仅非async策略；默认调度不变，tests/test_follow_execution.py覆盖慢首点与完整爪序列。
 - wrist: live_policy_worker.fixed_wrist_targets只从checkpoint恒定action统计读取J7；work_trajectory.align_constant_wrists对齐准备轨迹，修复旧环境腕角与新数据不符，不改源模型。
@@ -160,6 +175,7 @@
 - capture-ui: frontend/src/HandheldCapturePanel.vue设置按键、试听、显式准备、本轮状态、手柄操作卡(状态提示+呼吸高亮)与轨迹测试按钮(仅示教臂/联动整机+方向)；CaptureCameraPreview.vue只预览所选相机、隐藏暂停；工作台支持活动侧/同手柄开始结束、固定姿态到位与重试、本轮片段。
 - grip-ui: frontend/src/GripDiagram.vue手柄示意(梅花五键+J7拨轮,bit由标定bitOf解析,按下点亮/呼吸高亮)；HandheldButtonCalibration.vue按键方向标定向导(打开即标定,入口在LeaderSetupWizard"首次对接与完整标定"卡)。
 - traj-api: /api/v1/leader/handheld-capture/{button-calibration,trajectory-test,trajectory-test-linked}；trajectory-test 仅示教臂，trajectory-test-linked 读取显式 direction，通过非录制 ROS2 跟随按方向单次回放，/end-session 中止。采集 action traj_forward(HOLDING→GOING_SAFE) 独立。回放共用 _replay_paths 与 CaptureHold.return_to_waypoints，HOME=轨迹首点（倒序），作业姿态=末点（原序）；回HOME仅用已录轨迹，缺失/离轨拒绝。单条双臂模式由源侧换算对侧路径及保存目标，未实际到位继续保持待回放。
+- linked-home-release: /api/v1/leader/handheld-capture/linked-home-release 复用联动轨迹工作线程，以示教角驱动整机向 HOME 倒放；两个设备实际到位且整机保持后，示教臂才顺序慢卸力。/end-session 可停止回程或尚未发出失能帧的卸力，原独立入口保留用于恢复。
 - entry: `frontend/src/main.ts`；`frontend/src/App.vue`；`frontend/src/platform-api.ts`；`TransferTaskPanel.vue`与`transfer-tasks.ts`管理传输任务；`DemonstrationExportPanel.vue`选择本机录制生成训练集（后三者均在frontend/src）；training-metrics.ts排除验证日志，避免混入训练曲线。
 - responsibility: SPA入口、/api/v1调用、幂等键、任务弹窗与各功能页面
 - data: 角色/设备/数据集/任务/模型状态、SSE日志、示教/跟随指标

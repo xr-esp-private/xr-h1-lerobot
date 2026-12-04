@@ -139,10 +139,15 @@ def test_source_speed_continuous_has_no_deadline_and_recovers_from_limits(tmp_pa
     assert e.stop(s['id'],'admin')['state']=='STOPPED'
 
 
-def test_absolute_sender_never_adds_initial_offset_and_runs_until_manual_stop(tmp_path):
+@pytest.mark.parametrize("native",[False,True])
+def test_absolute_sender_never_adds_initial_offset_and_runs_until_manual_stop(tmp_path,native):
     import threading
     from xr_lerobot.follow_sender import run
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
     p=platform(tmp_path,'trainer');targets=[]
+    raw=[.2]*14;raw[2]=1.37922484
+    initial=raw if native else [.08]*14
+    expected=raw if native else [.1]*14
     class Leader:
         lock=threading.RLock();following=None
         mapping={'id':'map-v1','joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
@@ -151,17 +156,21 @@ def test_absolute_sender_never_adds_initial_offset_and_runs_until_manual_stop(tm
         def state(self):
             self.seq+=1
             return {'joint_names':JOINT_NAMES,'position_rad':[.1]*14,'valid':True,'seq':self.seq,'leader_profile_version':'leader-v1','mapping_version':'map-v1',
-                'joints':[{'name':n,'logical_velocity_rad_s':.8,'position_rad':.1,'raw_rad':.2,'raw_valid':True,'feedback_age_s':.01} for n in JOINT_NAMES],'frame_span_s':.01}
+                'source_layout':HANDHELD_LAYOUT,'control_raw_ready':True,
+                'joints':[{'name':n,'logical_velocity_rad_s':.8,'position_rad':.1,'raw_rad':v,
+                           'velocity_rad_s':.4,'raw_valid':True,'feedback_age_s':.01} for n,v in zip(JOINT_NAMES,raw)],
+                'frame_span_s':.01}
     class Target:
+        def driver_state(self):return {'contract':{'coordinate_space':'vendor_joint'}}
         def begin(self,b,k):
-            return {'id':'sim','last_target_rad':[.08]*14,'spec':{'held_joint_names':[]},'joint_limits':[{'minimum_rad':-1.,'maximum_rad':1.} for _ in range(14)]}
+            return {'id':'sim','last_target_rad':initial[:],'spec':{'held_joint_names':[]},'joint_limits':[{'minimum_rad':-2.,'maximum_rad':2.} for _ in range(14)]}
         def update(self,sid,body):
             targets.append(body);p.stops[j['id']].set();return {'seq':body['seq']}
         def stop(self,sid):return {'state':'STOPPED'}
         def close(self):pass
-    p.leader=Leader();spec={'mode':'rehearsal','source':'leader','transport':'ros2','velocity_mode':'adaptive','speed_mode':'source','continuous':True,'start_mode':'absolute','record':False,'duration_s':1,'fps':5,'cameras':['left']}
+    p.leader=Leader();spec={'mode':'hardware' if native else 'rehearsal','source':'leader','transport':'ros2','velocity_mode':'adaptive','speed_mode':'source','continuous':True,'start_mode':'absolute','record':False,'duration_s':1,'fps':5,'cameras':['left']}
     j,_=p.new_job('follow-control',spec);run(p,j,target_factory=Target)
-    assert targets and targets[0]['position_rad']==[.1]*14 and targets[0]['velocity_rad_s']==[.8]*14
+    assert targets and targets[0]['position_rad']==expected and targets[0]['velocity_rad_s']==[.4 if native else .8]*14
     job=p.db.get('job',j['id']);assert job['state']=='CANCELLED' and job['result']['leader_offsets_rad']==[0.]*14
 
 

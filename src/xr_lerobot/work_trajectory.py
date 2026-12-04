@@ -3,6 +3,7 @@ import copy
 from bisect import bisect_right
 from .action_adapter import JOINT_NAMES, finite
 from .follow_driver import vector
+from .leader.mapping import NATIVE_ANGLE_SOURCE
 
 # Same bounded trajectory speed already used by teaching's robot return path.
 PREPARATION_VELOCITY = .1745
@@ -18,24 +19,29 @@ def robot_trajectory_limits(bounds):
 
 
 def portable_trajectory(pose, profile, mapping):
-    """Use the exact teaching calibration and mapping bound to the saved pose."""
-    if pose.get('leader_profile_version') != profile.get('id') or pose.get('mapping_version') != mapping.get('id'):
+    """Convert a recorded path to the angle basis bound to the saved pose."""
+    profile=profile or {}
+    space=(pose.get('action_contract') or {}).get('coordinate_space','logical_joint')
+    native=pose.get('leader_angle_source')==NATIVE_ANGLE_SOURCE
+    if space=='vendor_joint' and not native:
+        raise ValueError('已存作业轨迹来自旧方向换算，请重新跟随调姿并记录')
+    if pose.get('mapping_version') != mapping.get('id') or (not native and pose.get('leader_profile_version') != profile.get('id')):
         raise ValueError('作业轨迹标定/映射版本不一致，不能换算示教原始角度')
     anchor=vector(pose.get('position_rad'))
     out=mapped_trajectory(pose.get('return_trajectory') or {}, profile, mapping,
-                          anchor, pose.get('robot_joint_limits'))
+                          anchor, pose.get('robot_joint_limits'),native=native)
     for side,base in (('left',0),('right',7)):
         lane=out[side];goal=anchor[base:base+7]
         delta=max(abs(a-b) for a,b in zip(lane['positions'][-1],goal))
         lane['positions'].append(goal)
         lane['times'].append(lane['times'][-1]+max(.08,delta/.1745))
-    space=(pose.get('action_contract') or {}).get('coordinate_space','logical_joint')
+    profile_version=profile.get('id') or pose.get('leader_profile_version') or NATIVE_ANGLE_SOURCE
     return {'coordinate_space':space if space in ('logical_joint','vendor_joint') else 'logical_joint','unit':'rad','joint_names':JOINT_NAMES,
-            'leader_profile_version':profile['id'],'mapping_version':mapping['id'],**out}
+            'leader_profile_version':profile_version,'mapping_version':mapping['id'],**out}
 
 
-def mapped_trajectory(raw, profile, mapping, anchor, bounds=None):
-    """Convert every recorded lane on a shared clock using its calibration."""
+def mapped_trajectory(raw, profile, mapping, anchor, bounds=None, *, native=False):
+    """Convert every recorded lane on a shared clock, preserving the measured HOME entry."""
     anchor=vector(anchor)
     limits=robot_trajectory_limits(bounds)
     lanes={}
@@ -57,14 +63,19 @@ def mapped_trajectory(raw, profile, mapping, anchor, bounds=None):
             location=progress*(len(lane)-1);lo=int(location);hi=min(lo+1,len(lane)-1);blend=location-lo
             for axis in range(1,7):
                 name=f'{side}_joint_{axis}';cal=profile.get('joints',{}).get(name)
-                if not cal:raise ValueError('作业轨迹换算缺少示教标定：'+name)
                 value=lane[lo][axis-1]*(1-blend)+lane[hi][axis-1]*blend
+                if native:
+                    logical[name]=value
+                    continue
+                if not cal:raise ValueError('作业轨迹换算缺少示教标定：'+name)
                 logical[name]=finite(cal.get('joint_reference_rad',0))+finite(cal['direction'])*(value-finite(cal['motor_reference_rad']))*finite(cal.get('joint_rad_per_motor_rad',1))
         target={}
         for row in rows:
             name=row['target']
             if name.endswith('_joint_7'):
                 target[name]=anchor[JOINT_NAMES.index(name)]  # Roller trajectory was never sampled.
+            elif native:
+                target[name]=logical[name]
             else:
                 if row['source'] not in logical:raise ValueError('未录制的J7不能作为作业轨迹活动轴的映射来源')
                 target[name]=finite(logical[row['source']]*finite(row.get('ratio',1))+finite(row.get('offset_rad',0)))
@@ -75,6 +86,20 @@ def mapped_trajectory(raw, profile, mapping, anchor, bounds=None):
         for side in lanes:
             out[side]['positions'].append([target[f'{side}_joint_{axis}'] for axis in range(1,8)])
             out[side]['times'].append(duration*progress)
+    if native and raw.get('robot_home_rad') is not None:
+        home=vector(raw['robot_home_rad'])
+        for i in range(14):
+            if i in (6,13):
+                home[i]=out[('left','right')[i//7]]['positions'][0][6]
+                continue
+            if abs(home[i])>.08 or (limits and not limits[i][0]<=home[i]<=limits[i][1]):
+                raise ValueError('整机作业轨迹实测HOME起点无效')
+        first=out['left']['positions'][0]+out['right']['positions'][0]
+        entry_time=max(.08,max(abs(a-b) for a,b in zip(home,first))/PREPARATION_VELOCITY)
+        for side,base in (('left',0),('right',7)):
+            lane=out[side]
+            lane['positions'].insert(0,home[base:base+7])
+            lane['times']=[0.]+[t+entry_time for t in lane['times']]
     return out
 
 
@@ -104,14 +129,20 @@ def deployment_trajectory(environment):
     return copy.deepcopy(out)
 
 
+def _sample_lane(lane,t):
+    times=lane['times'];positions=lane['positions']
+    index=max(0,min(len(times)-2,bisect_right(times,t)-1))
+    blend=max(0.,min(1.,(t-times[index])/(times[index+1]-times[index])))
+    return [a+(b-a)*blend for a,b in zip(positions[index],positions[index+1])]
+
+
+def trajectory_target(trajectory,t):
+    return _sample_lane(trajectory['left'],t)+_sample_lane(trajectory['right'],t)
+
+
 def _trajectory_rows(trajectory):
     timeline=sorted({round(t,9) for lane in trajectory.values() for t in lane['times']})
-    def sample(lane,t):
-        times=lane['times'];positions=lane['positions']
-        index=max(0,min(len(times)-2,bisect_right(times,t)-1))
-        blend=max(0.,min(1.,(t-times[index])/(times[index+1]-times[index])))
-        return [a+(b-a)*blend for a,b in zip(positions[index],positions[index+1])]
-    return [(t,sample(trajectory['left'],t)+sample(trajectory['right'],t)) for t in timeline]
+    return [(t,trajectory_target(trajectory,t)) for t in timeline]
 
 
 def synchronized_preparation(trajectory,current,velocity=.10):

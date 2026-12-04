@@ -3,7 +3,7 @@ import math
 import threading
 import time
 import httpx
-from fastapi import Depends,Header,Body
+from fastapi import APIRouter,Depends,Header,Body
 from pydantic import BaseModel,Field
 from typing import Literal
 from .core import safe_id
@@ -219,9 +219,12 @@ def stop_preparation(p,body,owner='admin',engine=None):
 
 
 def register(app,p,collector,trainer):
+    from .wired_teleop import direct_enabled, validate_target
+    wired = direct_enabled(p)
+    legacy = APIRouter()
     engine=Execution(p) if p.config['role']=='collector' else None
     p.follow_execution=engine
-    @app.get('/api/v1/follow-status')
+    @legacy.get('/api/v1/follow-status')
     def follow_status(who=Depends(collector)):
         with engine.lock:
             s=engine.live_record
@@ -232,34 +235,36 @@ def register(app,p,collector,trainer):
             return {'session':{k:s.get(k) for k in ('id','owner','state','created_at','seq','received_count','recording','sealing','reason')},
                     'source':s['spec']['source'],'purpose':s['spec'].get('purpose'),'task':s['spec']['task'],
                     'segment_state':job.get('state') if job else None,'segment_error':job.get('error') if job else None}
-    @app.post('/api/v1/follow-sessions')
+    @legacy.post('/api/v1/follow-sessions')
     def begin(body:dict,who=Depends(collector),x_idempotency_key:str|None=Header(None)):
         return engine.begin(body,who['id'],x_idempotency_key)
-    @app.get('/api/v1/follow-sessions/{sid}')
+    @legacy.get('/api/v1/follow-sessions/{sid}')
     def get(sid:str,who=Depends(collector)):return engine.get(sid,who['id'])
-    @app.get('/api/v1/follow-sessions/{sid}/state')
+    @legacy.get('/api/v1/follow-sessions/{sid}/state')
     def state(sid:str,who=Depends(collector)):
         with engine.lock:
             s=engine.get(sid,who['id'])
             if engine.live_id!=sid or s['state']!='ACTIVE':raise ValueError('会话已结束')
             return engine.snapshot()
-    @app.post('/api/v1/follow-sessions/{sid}/targets')
+    @legacy.post('/api/v1/follow-sessions/{sid}/targets')
     def targets(sid:str,body:dict,who=Depends(collector)):return engine.update(sid,body,who['id'])
-    @app.post('/api/v1/follow-sessions/{sid}/recording')
+    @legacy.post('/api/v1/follow-sessions/{sid}/recording')
     def recording(sid:str,body:dict,who=Depends(collector)):return engine.recording(sid,body,who['id'])
-    @app.post('/api/v1/follow-sessions/{sid}/capture-control')
+    @legacy.post('/api/v1/follow-sessions/{sid}/capture-control')
     def capture_control(sid:str,body:dict,who=Depends(collector)):return engine.capture_control(sid,body,who['id'])
-    @app.post('/api/v1/follow-sessions/{sid}/stop')
+    @legacy.post('/api/v1/follow-sessions/{sid}/stop')
     def stop(sid:str,body:dict=Body(default={}),who=Depends(collector)):
         fault=body.get('fault')
         if fault is not None and (not isinstance(fault,str) or len(fault)>1000):raise ValueError('停止原因错误')
         return engine.stop(sid,who['id'],'capture_fault:'+fault if fault else 'user_stop')
-    @app.get('/api/v1/follow-driver-state')
+    @legacy.get('/api/v1/follow-driver-state')
     def driver_state(motion_only:bool=False,who=Depends(collector)):
+        active_state=None
         with engine.lock:
             if engine.driver is not None:
-                state=engine.snapshot() if motion_only else engine.snapshot(max_age=.05)
-                return state if motion_only else {**state,**lift_state(p),**head_state(p)}
+                active_state=engine.snapshot() if motion_only else engine.snapshot(max_age=.05)
+        if active_state is not None:
+            return active_state if motion_only else {**active_state,**lift_state(p),**head_state(p)}
         with p.lock:
             driver=getattr(p,'observation_driver',None)
             if driver is None or getattr(driver,'closed',False) or (getattr(driver,'proc',None) is not None and driver.proc.poll() is not None):
@@ -275,12 +280,12 @@ def register(app,p,collector,trainer):
             driver.close()
             raise
         return state if motion_only else {**state,**lift_state(p),**head_state(p)}
-    @app.post('/api/v1/body-restore')
+    @legacy.post('/api/v1/body-restore')
     def body_restore_route(body:dict,who=Depends(collector)):return body_restore(p,body)
 
-    @app.post('/api/v1/robot-return-safe')
+    @legacy.post('/api/v1/robot-return-safe')
     def robot_return_safe_route(body:dict,who=Depends(collector)):return robot_return_safe(p,engine,body,who['id'])
-    @app.post('/api/v1/robot-home')
+    @legacy.post('/api/v1/robot-home')
     def robot_home(body:dict,who=Depends(collector)):
         """Return HOME using the saved model trajectory and verified feedback."""
         if body.get('confirm') is not True:raise ValueError('请确认整机回HOME')
@@ -310,13 +315,13 @@ def register(app,p,collector,trainer):
         result=robot_return_safe(p,engine,{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,'request_id':body.get('request_id')},who['id'])
         result['mode']='trajectory';result['note']='沿已录作业轨迹反向安全回HOME'
         return result
-    @app.post('/api/v1/robot-park')
+    @legacy.post('/api/v1/robot-park')
     def robot_park(body:dict,who=Depends(collector)):
         return park_robot(p,engine,body,who['id'])
-    @app.post('/api/v1/robot-park-stop')
+    @legacy.post('/api/v1/robot-park-stop')
     def robot_park_stop(body:dict,who=Depends(collector)):
         return stop_preparation(p,body,who['id'],engine)
-    @app.get('/api/v1/follow-observation')
+    @legacy.get('/api/v1/follow-observation')
     def observation(cameras:str='left',mode:str='hardware',sid:str|None=None,size:str|None=None,who=Depends(collector)):
         names=cameras.split(',')
         if not 1<=len(names)<=3 or any(n not in ('left','right','head') for n in names) or len(set(names))!=len(names):raise ValueError('相机选择错误')
@@ -337,7 +342,7 @@ def register(app,p,collector,trainer):
             return rehearsal_observation(q,names)
         if mode!='hardware':raise ValueError('观测模式错误')
         return hardware_observation(p,names,frame_size)
-    @app.post('/api/v1/follow-jobs',dependencies=[Depends(trainer)])
+    @legacy.post('/api/v1/follow-jobs',dependencies=[Depends(trainer)])
     def start(body:FollowJob,x_idempotency_key:str|None=Header(None)):
         spec=body.model_dump()
         # 2026-11-03 用户定稿:策略试跑与整机本地运行一致——开放时长,由用户停止
@@ -355,11 +360,19 @@ def register(app,p,collector,trainer):
         if spec['async_replan'] and (spec['source']!='policy' or spec['record']):raise ValueError('并行重规划仅支持非录制策略任务')
         if spec['observe_only'] and (spec['source']!='policy' or spec['mode']!='hardware' or spec['record']):raise ValueError('真实观测只推理仅支持不录制的策略任务')
         if spec['mode']=='hardware' and (not body.target_device_id or body.source=='synthetic' or not spec['observe_only'] and body.confirm is not True):raise ValueError('真机需显式目标、真实来源和确认')
-        if spec['transport'] not in ('http','ros2') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
-        if spec['transport']=='ros2' and (spec['source']!='leader' or spec['mode']!='hardware'):raise ValueError('ROS2随动目前使用示教真机')
+        if spec['transport'] not in ('http','ros2','wired') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
+        wired_policy=(wired and spec['transport']=='wired' and spec['source']=='policy' and spec['mode']=='hardware'
+                      and not spec['record'] and not spec['handheld_capture'])
+        local_rehearsal=wired and spec['source']=='policy' and spec['mode']=='rehearsal' and not body.target_device_id
+        if spec['transport'] in ('ros2','wired') and (spec['source']!='leader' or spec['mode']!='hardware') and not wired_policy:
+            raise ValueError('ROS2随动目前使用示教真机')
+        if spec['transport']=='wired' and not (wired and (spec['handheld_capture'] or wired_policy)):
+            raise ValueError('请从网页的手柄跟随采集入口启动原厂有线会话')
+        if wired and spec['transport']!='wired' and not local_rehearsal:
+            raise ValueError('原厂有线模式仅接受手柄跟随或本机策略')
         if spec['speed_mode'] not in ('limited','source'):raise ValueError('速度模式错误')
         if spec['continuous'] and spec['speed_mode']!='source':raise ValueError('持续模式需原速随动接口')
-        if (spec['continuous'] or spec['speed_mode']=='source') and (spec['source']!='leader' or spec['transport'] not in ('ros2','http') or spec['velocity_mode']!='adaptive'):raise ValueError('持续原速模式需ROS2示教动态跟随')
+        if (spec['continuous'] or spec['speed_mode']=='source') and (spec['source']!='leader' or spec['velocity_mode']!='adaptive'):raise ValueError('持续原速模式需ROS2示教动态跟随')
         if spec['velocity_mode']=='adaptive' and spec['source']!='leader':raise ValueError('自动跟速仅用于示教')
         if spec['start_mode'] not in ('absolute','relative') or spec['start_mode']=='relative' and spec['source']!='leader':raise ValueError('当前位置起步仅支持示教来源')
         if spec['source']=='policy':
@@ -367,7 +380,7 @@ def register(app,p,collector,trainer):
             if spec['ttl_ms']<=1000/spec['fps']+100:raise ValueError('策略发送间隔需小于TTL并留出网络余量，请提高频率或TTL')
         if len(set(spec['cameras']))!=len(spec['cameras']) or any(c not in ('left','right','head') for c in spec['cameras']):raise ValueError('相机错误')
         if body.target_device_id:
-            if p.paired(safe_id(body.target_device_id))['role']!='collector':raise ValueError('目标角色需collector')
+            validate_target(p,body.target_device_id)
         elif spec['record']:raise ValueError('本机演练不录制真实数据，请选择采集端')
         with p.lock:
             from .official_workflow import reject_official_owner
@@ -385,7 +398,7 @@ def register(app,p,collector,trainer):
                 p.launch(job,lambda j:run(p,j))
             return job
     p.start_follow_job=lambda spec,key:start(FollowJob(**spec),key)
-    @app.post('/api/v1/local-policy-jobs')
+    @legacy.post('/api/v1/local-policy-jobs')
     def local_policy(body:dict,who=Depends(collector),x_idempotency_key:str|None=Header(None)):
         """2026-11-03 用户要求:整机端自主运行已部署模型——推理与执行都在本机,
         不依赖训练端在线。环境恢复/合同校验/起始对齐/任务互斥与训练端试跑一致。"""
@@ -452,3 +465,6 @@ def register(app,p,collector,trainer):
                 hardware=mode=='hardware'
                 p.launch(job,lambda j:run(p,j,target_factory=lambda:LocalTarget(p,allow_hardware=hardware)))
             return job
+
+    if not wired:
+        app.include_router(legacy)

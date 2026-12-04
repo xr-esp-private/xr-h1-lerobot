@@ -22,6 +22,49 @@ class Calibration:
 
     def save(self): self.p.db.put("leader","draft",self.draft)
 
+    def native_mirror_gains(self, profile_version, pose_devices, connected_devices):
+        """Read the verified six-axis directions and scales from the archived profile."""
+        active = self.active or {}
+        if not profile_version or profile_version != active.get('id'):
+            raise ValueError('镜像回放需要作业姿态对应的已核验示教配置')
+        from ..artifacts import safe_id
+
+        path = self.p.var / 'leader' / 'calibration' / (safe_id(profile_version) + '.json')
+        try:
+            profile = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError('镜像回放缺少已核验示教配置存档') from exc
+        if (profile != active or profile.get('schema') != 'xr.leader-calibration/v1'
+                or profile.get('source_layout') != HANDHELD_LAYOUT
+                or profile.get('scale_operator_confirmed') is not True):
+            raise ValueError('镜像回放的示教配置版本或传动比例未核验')
+
+        devices = profile.get('devices') or {}
+        pose_devices = pose_devices or {}
+        gains = {}
+        for side, label in (('left', '左'), ('right', '右')):
+            device = devices.get(side)
+            if (not device or pose_devices.get(side) != device
+                    or side in connected_devices and connected_devices[side] != device):
+                raise ValueError(f'{label}臂 USB 绑定已变化，请核对镜像配置')
+            gains[side] = []
+            for axis in range(1, 7):
+                name = f'{side}_joint_{axis}'
+                joint = profile.get('joints', {}).get(name, {})
+                evidence = joint.get('direction_evidence') or {}
+                direction = joint.get('direction')
+                scale = joint.get('joint_rad_per_motor_rad')
+                if (type(direction) is not int or direction not in (-1, 1)
+                        or isinstance(scale, bool) or not isinstance(scale, (float, int))
+                        or not math.isfinite(scale) or scale <= 0
+                        or evidence.get('physical_motion_confirmed') is not True
+                        or evidence.get('name') != name or evidence.get('direction') != direction
+                        or evidence.get('source_layout') != HANDHELD_LAYOUT
+                        or evidence.get('device_ids', {}).get(side) != device):
+                    raise ValueError(f'{label}臂 J{axis} 镜像方向或比例未核验')
+                gains[side].append(direction * scale)
+        return gains
+
     def required_names(self):
         from .mapping import required_names
         mapping=self.p.db.get("leader","mapping")

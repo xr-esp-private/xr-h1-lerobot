@@ -20,16 +20,14 @@ from urllib.parse import urlparse
 import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
-from .collector import record
 from .core import CHUNK, VERSION, Platform, atomic_json, safe_file, safe_id, utc, validate_manifest
-from .discovery import ADDRESS_TTL, DISCOVERY_TTL, Discovery
-from .transfers import commit_upload, create_upload, put_chunk, send
+from .wired_teleop import direct_enabled
 
 
 class Collection(BaseModel):
@@ -78,6 +76,7 @@ def create_app(p: Platform, discovery=True):
     from .upgrade import UpgradeAdmission, blockers as upgrade_blockers, release_info
     service_instance = secrets.token_hex(16)
     release = release_info(p.root)
+    wired_only = direct_enabled(p)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -98,16 +97,19 @@ def create_app(p: Platform, discovery=True):
                 while not p.closing.wait(.05):
                     p.follow_receiver.expire()
             threading.Thread(target=follow_watchdog,daemon=True,name="follow-simulation-watchdog").start()
-        if getattr(p,"follow_execution",None):
+        if getattr(p,"follow_execution",None) or wired_only:
             def execution_watchdog():
                 while not p.closing.wait(.05):
                     try:
-                        p.follow_execution.poll()
+                        for name in ('follow_execution','wired_execution'):
+                            engine=getattr(p,name,None)
+                            if engine:engine.poll()
                         feed=getattr(p,'camera_feed',None)
                         if feed:feed.expire_observation()
                     except Exception as exc:p.db.event({'type':'follow_watchdog_error','error':str(exc)[:200]})
             threading.Thread(target=execution_watchdog,daemon=True,name="follow-execution-watchdog").start()
-        if discovery:
+        if discovery and not wired_only:
+            from .discovery import Discovery
             p.discovery = Discovery(p)
             await asyncio.to_thread(p.discovery.start)
         p.ros_transport.start()
@@ -125,6 +127,12 @@ def create_app(p: Platform, discovery=True):
             await asyncio.to_thread(p.follow_execution.close)
         if getattr(p,'observation_driver',None):
             await asyncio.to_thread(p.observation_driver.close)
+        wired=getattr(p,'wired_execution',None)
+        if wired:
+            await asyncio.to_thread(wired.close)
+        wired_camera=getattr(p,'wired_camera_feed',None)
+        if wired_camera:
+            await asyncio.to_thread(wired_camera.close)
         await asyncio.to_thread(p.ros_transport.close)
         feed = getattr(p, "camera_feed", None)
         if feed:
@@ -136,6 +144,7 @@ def create_app(p: Platform, discovery=True):
 
     app = FastAPI(title="XR H1 具身智能", version=VERSION, lifespan=lifespan)
     app.state.platform = p
+    legacy = APIRouter()
     admission_lock = os.environ.get("XR_LEROBOT_MAINTENANCE_LOCK")
     if admission_lock:
         app.add_middleware(UpgradeAdmission, path=admission_lock)
@@ -156,6 +165,8 @@ def create_app(p: Platform, discovery=True):
         server = request.scope.get("server")
         if request.scope["scheme"] == "http" and server and server[1] == p.config["port"]:
             return {"role": "admin", "id": "admin"}
+        if wired_only:
+            raise HTTPException(401, "请通过示教端本机网页接口访问")
         token = request.headers.get("Authorization", "").removeprefix("Bearer ")
         for peer in p.db.all("peer"):
             if secrets.compare_digest(peer["incoming_token"], token):
@@ -186,19 +197,24 @@ def create_app(p: Platform, discovery=True):
             raise HTTPException(403, "此操作仅训练端管理员可用")
         return who
 
-    from .official_api import register as register_official
-    register_official(app, p, admin)
+    if not wired_only:
+        from .collector import record
+        from .transfers import commit_upload, create_upload, put_chunk, send
+        from .official_api import register as register_official
+        register_official(app, p, admin)
+        from .follow_api import register as register_follow
+        register_follow(app, p, collector, trainer)
+        from .teleop_link import register as register_teleop_link
+        register_teleop_link(app,p,collector,trainer)
 
     from .leader_api import register as register_leader
     register_leader(app, p, trainer)
-    from .follow_api import register as register_follow
-    register_follow(app, p, collector, trainer)
     from .follow_execution_api import register as register_execution
     register_execution(app,p,collector,trainer)
     from .handheld_capture import register as register_handheld_capture
     register_handheld_capture(app,p,trainer)
-    from .teleop_link import register as register_teleop_link
-    register_teleop_link(app,p,collector,trainer)
+    from .wired_teleop_api import register as register_wired
+    register_wired(app,p,trainer)
     from .exporting import register as register_exports
     register_exports(app,p,trainer)
 
@@ -206,7 +222,7 @@ def create_app(p: Platform, discovery=True):
     def identity():
         return p.identity()
 
-    @app.get("/api/v1/bootstrap")
+    @legacy.get("/api/v1/bootstrap")
     def bootstrap():
         return {**p.identity(), "cert": p.cert.read_text()}
 
@@ -247,17 +263,17 @@ def create_app(p: Platform, discovery=True):
         ml = json.loads(ready_file.read_text()) if ready_file.exists() else {"ready": False, "state": "installing"}
         disk = shutil.disk_usage(p.var)
         from .official_training import capabilities as official_ml_capabilities
-        return {**p.identity(), 'official_ml': official_ml_capabilities(p), "ros_teleop":p.ros_transport.status(), "collect": p.config["role"] == "collector", "train": p.config["role"] == "trainer" and ml.get("ready", False) and ml.get("training_ready",True),
-            "leader": p.config["role"] == "trainer", "leader_execution": False, "leader_homing": p.config["role"] == "trainer", "leader_motion_scope": "saved-zero-only", "follow_simulation": True, "follow_rehearsal": True, "follow_execution": p.config.get("allow_hardware_execution") is True, "motion": False, "motion_validation": "pending", "direct_driver_api": p.config["role"] == "collector", "inference_auto_execute": False, "ml": ml, "storage": {"free": disk.free, "total": disk.total},
+        return {**p.identity(), "wired_only":wired_only, 'official_ml': official_ml_capabilities(p), "ros_teleop":p.ros_transport.status(), "collect": p.config["role"] == "collector", "train": p.config["role"] == "trainer" and ml.get("ready", False) and ml.get("training_ready",True),
+            "leader": p.config["role"] == "trainer", "leader_execution": False, "leader_homing": p.config["role"] == "trainer", "leader_motion_scope": "saved-zero-only", "follow_simulation": not wired_only, "follow_rehearsal": not wired_only, "follow_execution": p.config.get("allow_hardware_execution") is True, "motion": False, "motion_validation": "pending", "direct_driver_api": p.config["role"] == "collector", "inference_auto_execute": False, "ml": ml, "storage": {"free": disk.free, "total": disk.total},
             "capture_fps_max": 5, "capture_limit": "现有相机缓存上限约 6.7Hz，录制限定 1–5Hz；缓存接收时间，非传感器采样时间"}
 
-    @app.post("/api/v1/pairing-code", dependencies=[Depends(admin)])
+    @legacy.post("/api/v1/pairing-code", dependencies=[Depends(admin)])
     def pairing_code():
         with p.lock:
             p.pair_code = {"code": p.fingerprint[:16] + "-" + secrets.token_hex(8), "expires": time.time() + 300}
             return p.pair_code
 
-    @app.post("/api/v1/pairings/accept")
+    @legacy.post("/api/v1/pairings/accept")
     def accept(body: dict):
         with p.lock:
             if not p.pair_code or p.pair_code["expires"] < time.time() or not secrets.compare_digest(str(body.get("code", "")), p.pair_code["code"]):
@@ -278,7 +294,7 @@ def create_app(p: Platform, discovery=True):
             p.pair_code = None
             return {**p.identity(), "cert": p.cert.read_text(), "incoming_token": token}
 
-    @app.post("/api/v1/pairings", dependencies=[Depends(admin)])
+    @legacy.post("/api/v1/pairings", dependencies=[Depends(admin)])
     def pair(body: dict):
         url = endpoint(body["url"])
         code = str(body["code"])
@@ -320,8 +336,9 @@ def create_app(p: Platform, discovery=True):
                      "last_seen": now, "address_verified_at": now, "verified": True})
         return {"device_id": remote["device_id"], "paired": True}
 
-    @app.get("/api/v1/devices", dependencies=[Depends(admin)])
+    @legacy.get("/api/v1/devices", dependencies=[Depends(admin)])
     def devices():
+        from .discovery import ADDRESS_TTL, DISCOVERY_TTL
         with p.lock:
             valid_after = p.discovery.address_valid_after if p.discovery else 0
             discovered = p.db.all("discovered")
@@ -342,7 +359,7 @@ def create_app(p: Platform, discovery=True):
             }
         return list(found.values())
 
-    @app.get("/api/v1/observations", dependencies=[Depends(collector)])
+    @legacy.get("/api/v1/observations", dependencies=[Depends(collector)])
     def observations():
         with httpx.Client(base_url=p.config["console_url"], timeout=5, trust_env=False) as client:
             state = client.get("/api/status")
@@ -351,7 +368,7 @@ def create_app(p: Platform, discovery=True):
             peripheral.raise_for_status()
             return {"state": state.json(), "peripherals": peripheral.json()}
 
-    @app.get("/api/v1/cameras/{name}", dependencies=[Depends(collector)])
+    @legacy.get("/api/v1/cameras/{name}", dependencies=[Depends(collector)])
     def camera(name: str,size: str='480x360'):
         if name not in ("left", "right", "head"):
             raise HTTPException(404)
@@ -362,7 +379,7 @@ def create_app(p: Platform, discovery=True):
         jpeg,headers=camera_preview(p,name,sizes[size])
         return Response(jpeg,media_type='image/jpeg',headers=headers)
 
-    @app.get("/api/v1/cameras/{name}/stream.mjpeg", dependencies=[Depends(collector)])
+    @legacy.get("/api/v1/cameras/{name}/stream.mjpeg", dependencies=[Depends(collector)])
     async def camera_stream(name: str):
         from .camera_stream import CAMERAS, relay
         if name not in CAMERAS:
@@ -374,7 +391,7 @@ def create_app(p: Platform, discovery=True):
         except httpx.HTTPError as exc:
             raise HTTPException(502, '整机相机控制台连接中断') from exc
 
-    @app.post("/api/v1/collections", dependencies=[Depends(collector)])
+    @legacy.post("/api/v1/collections", dependencies=[Depends(collector)])
     def start_collection(body: Collection, x_idempotency_key: str | None = Header(None)):
         if len(set(body.cameras)) != len(body.cameras) or any(c not in ("left", "right", "head") for c in body.cameras):
             raise ValueError("相机配置错误")
@@ -388,7 +405,7 @@ def create_app(p: Platform, discovery=True):
                 p.launch(job, lambda j: record(p, j))
             return job
 
-    @app.post("/api/v1/collections/{jid}/stop", dependencies=[Depends(collector)])
+    @legacy.post("/api/v1/collections/{jid}/stop", dependencies=[Depends(collector)])
     def stop_collection(jid: str):
         job = p.db.get("job", jid)
         if not job or job["kind"] != "collection" or jid not in p.stops:
@@ -396,7 +413,7 @@ def create_app(p: Platform, discovery=True):
         p.stops[jid].set()
         return {"stopping": True}
 
-    @app.post("/api/v1/collections/{jid}/discard", dependencies=[Depends(collector)])
+    @legacy.post("/api/v1/collections/{jid}/discard", dependencies=[Depends(collector)])
     def discard_collection(jid: str):
         job = p.db.get("job", jid)
         if not job or job["kind"] != "collection" or job["state"] not in ("QUEUED", "RECORDING"):
@@ -572,7 +589,7 @@ def create_app(p: Platform, discovery=True):
         from .dataset_management import delete_permanently
         return delete_permanently(p, did, body, who["id"])
 
-    @app.post("/api/v1/transfers")
+    @legacy.post("/api/v1/transfers")
     def transfer(body: Transfer, x_idempotency_key: str | None = Header(None), who=Depends(auth)):
         if who["role"] != "admin" and not (who["role"] == "trainer" and p.config["role"] == "collector" and body.kind == "dataset" and body.target_device_id == who["id"]):
             raise HTTPException(403, "仅管理员或接收训练端可发起传输")
@@ -588,7 +605,7 @@ def create_app(p: Platform, discovery=True):
                 p.launch(job, lambda j: send(p, j))
             return job
 
-    @app.post("/api/v1/uploads")
+    @legacy.post("/api/v1/uploads")
     def uploads(body: dict, who=Depends(auth)):
         if who["role"] not in ("admin", "collector", "trainer"):
             raise HTTPException(403)
@@ -601,19 +618,19 @@ def create_app(p: Platform, discovery=True):
             raise HTTPException(403, "需要已配对的接收训练端")
         return who
 
-    @app.get("/api/v1/pending-transfers")
+    @legacy.get("/api/v1/pending-transfers")
     def pending_transfers(who=Depends(receiver)):
         from .receiving import pending
         return pending(p, who["id"])
 
-    @app.get("/api/v1/rsync-status", dependencies=[Depends(auth)])
+    @legacy.get("/api/v1/rsync-status", dependencies=[Depends(auth)])
     def rsync_status():
         """训练端自检:本机密钥就绪状态(实际连通在每次取回时自动探测)。"""
         key = p.var / "identity" / "rsync_id_ed25519"
         return {"keypair_ready": key.exists() and Path(str(key)+".pub").exists(),
             "hint": "采集端设备管理页点【允许免密传输】后,批量取回自动走rsync通道;未授权自动回退HTTPS,不会失败"}
 
-    @app.get("/api/v1/rsync-public-key", dependencies=[Depends(auth)])
+    @legacy.get("/api/v1/rsync-public-key", dependencies=[Depends(auth)])
     def rsync_public_key():
         """训练端批量取传专用密钥(首次调用生成);授权给整机后rsync免密可用。"""
         import subprocess as _sp
@@ -623,7 +640,7 @@ def create_app(p: Platform, discovery=True):
             key.chmod(0o600)
         return {"public_key": Path(str(key) + ".pub").read_text().strip()}
 
-    @app.post("/api/v1/devices/{did}/allow-rsync", dependencies=[Depends(auth)])
+    @legacy.post("/api/v1/devices/{did}/allow-rsync", dependencies=[Depends(auth)])
     def allow_rsync(did: str, who=Depends(auth)):
         """采集端授权训练端rsync免密:经既有TLS取对方公钥追加authorized_keys
         (幂等)。两类调用者——采集端本机管理员(授权任意did),或已配对训练端
@@ -653,7 +670,7 @@ def create_app(p: Platform, discovery=True):
         auth_file.chmod(0o600)
         return {"installed": True, "already": False, "public_key": pub[:40] + "..."}
 
-    @app.post("/api/v1/batch-pull", dependencies=[Depends(auth)])
+    @legacy.post("/api/v1/batch-pull", dependencies=[Depends(auth)])
     def batch_pull(body: dict, who=Depends(auth)):
         """2026-10-31 用户定稿:批量取回单任务入口——整机一次打包全部选中,
         单流断点续传拉回+校验拆包。一条receive任务覆盖全部,传输页一个进度条。"""
@@ -688,7 +705,7 @@ def create_app(p: Platform, discovery=True):
             p.launch(job, lambda j: batch_receive(p, j))
         return {"job_id": job["id"], "count": len(ids), "transport": "rsync" if ssh_ok else "https"}
 
-    @app.post("/api/v1/transfers/batch")
+    @legacy.post("/api/v1/transfers/batch")
     def transfer_batch(body: dict, who=Depends(auth)):
         """2026-10-31 用户定稿:批量取回一次调用登记全部任务(逐个POST走代理
         时32个=半分钟起)。逐项复用既有transfer()的全部校验,失败项带原因返回。"""
@@ -709,17 +726,17 @@ def create_app(p: Platform, discovery=True):
                 results.append({"episode_id": did, "ok": False, "error": str(exc)[:120]})
         return {"created": sum(1 for r in results if r["ok"]), "failed": sum(1 for r in results if not r["ok"]), "results": results}
 
-    @app.post("/api/v1/transfers/{jid}/claim")
+    @legacy.post("/api/v1/transfers/{jid}/claim")
     def claim_transfer(jid: str, who=Depends(receiver)):
         from .receiving import claim
         return claim(p, safe_id(jid), who["id"])
 
-    @app.post("/api/v1/transfers/{jid}/ack")
+    @legacy.post("/api/v1/transfers/{jid}/ack")
     def acknowledge_transfer(jid: str, body: dict, who=Depends(receiver)):
         from .receiving import acknowledge
         return acknowledge(p, safe_id(jid), who["id"], body)
 
-    @app.put("/api/v1/uploads/{uid}/files/{fid}/chunks/{index}")
+    @legacy.put("/api/v1/uploads/{uid}/files/{fid}/chunks/{index}")
     async def chunk(uid: str, fid: int, index: int, request: Request, who=Depends(auth)):
         data = bytearray()
         async for block in request.stream():
@@ -728,7 +745,7 @@ def create_app(p: Platform, discovery=True):
                 raise HTTPException(413, "分块过大")
         return await asyncio.to_thread(put_chunk, p, uid, fid, index, bytes(data), request.headers.get("X-Chunk-SHA256", ""), who["id"])
 
-    @app.post("/api/v1/uploads/{uid}/commit")
+    @legacy.post("/api/v1/uploads/{uid}/commit")
     def commit(uid: str, who=Depends(auth)):
         return commit_upload(p, uid, who["id"])
 
@@ -763,6 +780,8 @@ def create_app(p: Platform, discovery=True):
             prior = p.db.get("job", jid)
             if not prior or prior.get("deleted_at") or prior["state"] not in ("FAILED", "RETRYABLE", "CANCELLED", "INTERRUPTED"):
                 raise ValueError("该任务不可重试")
+            if wired_only and prior["kind"] in ("receive","transfer"):
+                raise ValueError("有线直连的数据中心只使用本机数据和文件导入")
             if prior["kind"] == "receive":
                 # 训练端接收任务续传:按spec.mode分发对应worker,rsync/batch/经典
                 # 分块路径各自支持断点(临时文件/Range/分块偏移),进度不归零。
@@ -852,7 +871,7 @@ def create_app(p: Platform, discovery=True):
                 await asyncio.sleep(1)
         return StreamingResponse(stream(), media_type="text/event-stream")
 
-    @app.api_route("/api/v1/devices/{did}/proxy/{path:path}", methods=["GET", "POST"], dependencies=[Depends(admin)])
+    @legacy.api_route("/api/v1/devices/{did}/proxy/{path:path}", methods=["GET", "POST"], dependencies=[Depends(admin)])
     async def proxy(did: str, path: str, request: Request):
         parts = path.split("/")
         allowed_get = ("datasets", "dataset-trash", "jobs", "capabilities", "observations", "vla/contract", "model-installations", "pending-transfers")
@@ -995,11 +1014,11 @@ def create_app(p: Platform, discovery=True):
             raise ValueError("Driver1 读取失败: " + result.stderr[-600:])
         return json.loads(result.stdout)
 
-    @app.get("/api/v1/vla/contract", dependencies=[Depends(collector)])
+    @legacy.get("/api/v1/vla/contract", dependencies=[Depends(collector)])
     def action_contract():
         return driver_snapshot()["contract"]
 
-    @app.post("/api/v1/vla/actions", dependencies=[Depends(collector)])
+    @legacy.post("/api/v1/vla/actions", dependencies=[Depends(collector)])
     def direct_actions(body: dict):
         # Explicit per-request execution; training/inference never calls this.
         if body.get("confirm") is not True:
@@ -1037,7 +1056,7 @@ def create_app(p: Platform, discovery=True):
             raise ValueError("Driver1 拒绝或执行通道失败: " + result.stderr[-600:])
         return json.loads(result.stdout)
 
-    @app.post("/api/v1/vla/halt", dependencies=[Depends(collector)])
+    @legacy.post("/api/v1/vla/halt", dependencies=[Depends(collector)])
     def direct_halt(body: dict):
         result = subprocess.run(["/usr/bin/python3", str(p.root / "tools/driver_bridge.py"), "halt"],
             input=json.dumps({"request_id": safe_id(body["request_id"])}), capture_output=True, text=True, timeout=8)
@@ -1101,18 +1120,18 @@ def create_app(p: Platform, discovery=True):
             p.db.event({"type": "model_environment_registered", "model_id": mid, "actor": "admin"})
             return {"model_id": mid, "environment": environment}
 
-    @app.post("/api/v1/model-installations", dependencies=[Depends(collector)])
+    @legacy.post("/api/v1/model-installations", dependencies=[Depends(collector)])
     def installation(body: dict):
         if p.config["role"] != "collector":
             raise ValueError("仅机器人端可安装")
         with p.lock:
             return install_model(p, body)
 
-    @app.get("/api/v1/model-installations", dependencies=[Depends(installation_reader)])
+    @legacy.get("/api/v1/model-installations", dependencies=[Depends(installation_reader)])
     def installations():
         return {"current": p.db.get("installation", "current"), "history": p.db.all("installation-history")}
 
-    @app.post("/api/v1/model-installations/rollback", dependencies=[Depends(admin)])
+    @legacy.post("/api/v1/model-installations/rollback", dependencies=[Depends(admin)])
     def rollback():
         if p.config["role"] != "collector":
             raise ValueError("仅采集端可回滚")
@@ -1125,6 +1144,9 @@ def create_app(p: Platform, discovery=True):
     @app.get("/api/v1/settings", dependencies=[Depends(admin)])
     def settings():
         return {"config": p.config, "paths": {"root": str(p.root), "data": str(p.var)}, "motion": False}
+
+    if not wired_only:
+        app.include_router(legacy)
 
     static = p.root / "frontend/dist"
     if static.exists():

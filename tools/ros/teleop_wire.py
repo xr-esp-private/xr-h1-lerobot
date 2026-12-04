@@ -3,6 +3,20 @@ import hashlib,hmac,json,re,zlib
 
 WIRE_VERSION=2
 
+
+def split_wired_position(payload):
+    """Split the 14-axis logical target into official left/right 7-axis topics."""
+    if not isinstance(payload, dict):
+        raise ValueError('wired payload required')
+    positions = payload.get('position_rad')
+    if not isinstance(positions, list) or len(positions) != 14:
+        raise ValueError('wired 14-axis position required')
+    if any(isinstance(q, bool) or not isinstance(q, (int, float)) for q in positions):
+        raise ValueError('wired position must be numeric')
+    if not all(-100.0 < float(q) < 100.0 for q in positions):
+        raise ValueError('wired position out of protocol range')
+    return [float(q) for q in positions[:7]], [float(q) for q in positions[7:]]
+
 def topic(device_id):return '/xr/teleop/d_'+hashlib.sha256(device_id.encode()).hexdigest()[:16]
 def canonical(body):return json.dumps(body,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
 def sign(body,key):

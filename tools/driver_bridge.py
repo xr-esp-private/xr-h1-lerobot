@@ -15,6 +15,8 @@ class Backend:
         self.client=GatewayClient()
     def call(self,method,signature=None,values=()):
         return self.client.call(method,signature,values)
+    def cached_state(self):
+        return self.client.state(max_feedback_age=.15)
     def close(self): self.client.close()
 
 
@@ -83,7 +85,11 @@ def _stream_operation(backend, request):
     state=getattr(backend,'stream_state',None) if request.get('operation')=='stream_update' else None
     if state is None:
         backend.snapshot_monotonic_s=time.monotonic()
-        state=json.loads(backend.call("GetState")[0]);backend.stream_state=state
+        if request.get('operation')=='snapshot' and request.get('prefer_cached') and hasattr(backend,'cached_state'):
+            state=backend.cached_state()
+        else:
+            state=json.loads(backend.call("GetState")[0])
+        backend.stream_state=state
     current=gateway_contract(state)
     if request.get('operation') not in ('snapshot','halt_park') and not state.get('calibration',{}).get('command_ready'):
         raise ValueError(state.get('calibration',{}).get('blocker_code') or '官方执行合同未就绪')
@@ -95,18 +101,22 @@ def _stream_operation(backend, request):
     op=request['operation']
     if op=='snapshot':
         active=state.get('active_commands',{})
+        sampled=state.get('monotonic_us')
+        sample_age=0.
+        if isinstance(sampled,(int,float)) and sampled>0:
+            sample_age=max(0.,backend.snapshot_monotonic_s-sampled/1e6)
         ids=[active.get(side,{}).get('request_id') if active.get(side) else None for side in ('left','right')]
         bases=[v.rsplit('-',1)[0] if v else None for v in ids]
         grippers={g.get('side'):g for g in state.get('grippers',[]) if isinstance(g,dict)}
         return {'contract':current,'snapshot_monotonic_s':backend.snapshot_monotonic_s,'position_rad':[by_name[n].get('joint_position_rad') for n in JOINT_NAMES],
             'valid':current['coordinate_space'] in ('logical_joint','vendor_joint') and all(by_name[n].get('valid') and isinstance(by_name[n].get('joint_position_rad'),(int,float)) for n in JOINT_NAMES),
-            'feedback_age_s':max(by_name[n].get('feedback_age_us',-1) for n in JOINT_NAMES)/1e6,
+            'feedback_age_s':max(by_name[n].get('feedback_age_us',-1) for n in JOINT_NAMES)/1e6+sample_age,
             'stream_protocol':state.get('stream_protocol',0),'stream_velocity_protocol':state.get('stream_velocity_protocol',0),'active_id':bases[0] if bases[0] and bases[0]==bases[1] else None,
             'stream_dynamic_protocol':state.get('stream_dynamic_protocol',0),
             'stream_gripper_protocol':state.get('stream_gripper_protocol',0),
             'gripper_opening':[grippers.get(s,{}).get('opening') for s in ('left','right')],
             'gripper_valid':[grippers.get(s,{}).get('valid') is True for s in ('left','right')],
-            'gripper_feedback_age_s':[grippers.get(s,{}).get('feedback_age_us',-1)/1e6 for s in ('left','right')],
+            'gripper_feedback_age_s':[grippers.get(s,{}).get('feedback_age_us',-1)/1e6+sample_age for s in ('left','right')],
             'joint_limits':[{'minimum_rad':by_name[n].get('joint_minimum_rad'),'maximum_rad':by_name[n].get('joint_maximum_rad')} for n in JOINT_NAMES],
             'stream_sequence':min((active[side].get('stream_sequence',0) if active.get(side) else 0) for side in ('left','right')),
             'synthetic':False,'state':state}
@@ -197,6 +207,19 @@ def _stream_operation(backend, request):
     positions=vector(request['positions']) if op!='stream_finish' else None
     results=[]
     try:
+        if op=='stream_update' and state.get('stream_pair_protocol')==1:
+            velocities=request.get('velocities')
+            openings=request.get('gripper')
+            if openings is not None and (velocities is None or state.get('stream_gripper_protocol')!=1):
+                raise ValueError('官方网关尚未支持关节流爪子')
+            if openings is not None and (not isinstance(openings,list) or len(openings)!=2):
+                raise ValueError('爪子目标需左右各一项')
+            reply=backend.call('UpdateJointStreamPair',values=(
+                sid,request['seq'],positions,vector(velocities) if velocities is not None else [0.]*14,
+                [finite(v) for v in openings] if openings is not None else [-1.]*2))
+            if not reply or not reply[0]:raise ValueError('官方网关拒绝双臂目标: '+str(reply))
+            return {'accepted':True,'seq':request['seq'],'sides':[
+                {'side':side,'accepted':True,'code':reply[1]} for side in ('left','right')]}
         for si,side in enumerate(('left','right')):
             rid=sid+'-'+side
             if op=='stream_begin':

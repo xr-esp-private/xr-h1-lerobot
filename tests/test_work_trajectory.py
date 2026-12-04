@@ -232,3 +232,64 @@ def test_unequal_lanes_keep_both_original_corners_on_home_return():
     assert any(row[0]==pytest.approx(.2) for row in home['left']['positions'])
     assert not any(row[0]==pytest.approx(.4) for row in home['right']['positions'])
     assert home['left']['positions'][-1]==home['right']['positions'][-1]==[0.]*7
+
+
+def test_vendor_raw_pose_and_path_keep_joint_three_sign_and_wrist_anchor():
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE, execution_input, native_handheld, preview, preview_velocity
+    from xr_lerobot.work_trajectory import portable_trajectory
+
+    mapping={'id':'old-map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+    mapping['joints'][2].update(ratio=2.,offset_rad=.5)
+    mapping['joints'][6].update(mode='hold')
+    profile={'id':'old-profile','joints':{'left_joint_3':{'direction':-1,'motor_reference_rad':-.0860227359}}}
+    raw=1.37922484
+    old=-1.46524758
+    contract={'coordinate_space':'vendor_joint'}
+    raw_angles=[0.]*14
+    raw_angles[2]=raw
+    raw_angles[13]=-.42
+    state={'source_layout':HANDHELD_LAYOUT,'joint_names':JOINT_NAMES,'control_raw_ready':True,
+           'valid':True,'leader_profile_version':'old-profile','position_rad':[0.,0.,old]+[0.]*11,
+           'joints':[{'name':n,'raw_valid':True,'raw_rad':v,'velocity_rad_s':.3}
+                     for n,v in zip(JOINT_NAMES,raw_angles)]}
+    assert native_handheld(contract,state['source_layout'])
+    assert not native_handheld({'coordinate_space':'logical_joint'},state['source_layout'])
+    source,direct=execution_input(state,mapping,True)
+    target=preview(source,direct,{'left_joint_7':.2})
+    assert target['position_rad'][2]==raw
+    assert target['position_rad'][6]==.2 and target['position_rad'][13]==-.42
+    assert preview_velocity(source,direct)[2]==.3
+    assert preview(state,mapping,{'left_joint_7':.2})['position_rad'][2]==old*2+.5
+
+    pose={'action_contract':contract,'leader_profile_version':profile['id'],'mapping_version':mapping['id'],
+          'position_rad':target['position_rad'],
+          'return_trajectory':{'left':[[0.]*6,raw_angles[:6]],'right':[[0.]*6,[0.]*6]}}
+    import pytest
+    with pytest.raises(ValueError,match='旧方向换算'):
+        portable_trajectory(pose,profile,mapping)
+    pose['leader_angle_source']=NATIVE_ANGLE_SOURCE
+    path=portable_trajectory(pose,profile,mapping)
+    assert path['left']['positions'][-2][2]==raw
+    assert path['left']['positions'][-2][6]==.2
+    assert path['right']['positions'][-2][6]==-.42
+    assert path['left']['positions'][-1]==target['position_rad'][:7]
+
+
+def test_native_work_path_starts_at_measured_robot_home():
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+    from xr_lerobot.work_trajectory import deployment_trajectory, portable_trajectory
+
+    mapping={'id':'map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+    profile={'id':'profile'}
+    goal=[.4]*14
+    pose={'action_contract':{'coordinate_space':'vendor_joint'},'leader_angle_source':NATIVE_ANGLE_SOURCE,
+          'leader_profile_version':'profile','mapping_version':'map','position_rad':goal,
+          'return_trajectory':{'left':[[.12]*6,[.4]*6],'right':[[.1]*6,[.4]*6],
+                               'robot_home_rad':[.02]*14}}
+    path=portable_trajectory(pose,profile,mapping)
+    assert path['left']['positions'][:2]==[[.02]*6+[.4],[.12]*6+[.4]]
+    assert path['left']['times']==path['right']['times']
+    assert deployment_trajectory({'position_rad':goal,'robot_return_trajectory':path})
