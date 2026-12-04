@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build the web page
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      - name: Pack the trainer archive
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/xr-h1-lerobot-trainer.tar.gz" \
+            --transform 's,^\./,xr-h1-lerobot/,' \
+            --exclude=./.git \
+            --exclude=./var \
+            --exclude=./.venv-agent \
+            --exclude=./.venv-lerobot \
+            --exclude=./.venv-official \
+            --exclude=./.venv-npu-convert \
+            --exclude=./frontend/node_modules \
+            --exclude=./course \
+            --exclude=./.vitepress \
+            --exclude=./.pytest_cache \
+            --exclude=./config/local.json \
+            --exclude=__pycache__ \
+            --exclude='*.pyc' \
+            .
+          install -m 0644 "$RUNNER_TEMP/xr-h1-lerobot-trainer.tar.gz" xr-h1-lerobot-trainer.tar.gz
+          tar -tzf xr-h1-lerobot-trainer.tar.gz | grep -qx 'xr-h1-lerobot/install.sh'
+          tar -tzf xr-h1-lerobot-trainer.tar.gz | grep -qx 'xr-h1-lerobot/frontend/dist/index.html'
+          tar -tzf xr-h1-lerobot-trainer.tar.gz | grep -qx 'xr-h1-lerobot/tools/setup.py'
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="示教机安装包。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
+
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/HEAD/install.sh | bash -s -- --tag ${GITHUB_REF_NAME}
+
+          安装进 ~/.venvs/h1-lerobot，不升级 torch、torchvision、lerobot。"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber xr-h1-lerobot-trainer.tar.gz install.sh
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "$notes" \
+              xr-h1-lerobot-trainer.tar.gz install.sh
+          fi
