@@ -14,6 +14,11 @@ from xr_lerobot import training
 REVISION = '7e241bd630a3719a56157a497ce5d08f244784f1'
 
 
+@pytest.fixture(autouse=True)
+def official_interpreter(monkeypatch):
+    monkeypatch.setattr(native, 'official_python', lambda: Path(sys.executable))
+
+
 def setup(tmp_path):
     p = Platform(tmp_path, {'role': 'trainer', 'name': 'native test', 'host': '127.0.0.1', 'port': 8092, 'min_free_bytes': 0})
     p.config['official_ml'] = {'python': sys.executable, 'device': 'cpu'}
@@ -31,7 +36,7 @@ def setup(tmp_path):
 
 def fake_worker(p, job, argv):
     request = json.loads(Path(argv[-1]).read_text())
-    assert argv[0] == p.config['official_ml']['python']
+    assert argv[0] == sys.executable
     assert argv[1].endswith('/tools/official_ml_worker.py')
     if argv[2] == 'train':
         checkpoint = Path(request['output']) / 'checkpoints/000002'
@@ -92,13 +97,13 @@ def test_native_api_admission_is_role_and_engine_aware(tmp_path, monkeypatch):
     assert client.post('/api/v1/training-jobs', json=spec).status_code == 403
 
 
-def test_native_admission_rejects_wrong_layout_resume_and_missing_environment(tmp_path):
+def test_native_admission_rejects_wrong_layout_resume_and_missing_environment(tmp_path, monkeypatch):
     p, manifest, spec = setup(tmp_path)
     with pytest.raises(ValueError, match='原生训练状态'):
         native.admission(p, spec | {'resume_model_id': 'old-model'}, manifest)
     with pytest.raises(ValueError, match='contract_mismatch'):
         native.admission(p, spec, manifest | {'action_contract': {'shape': [16]}})
-    p.config.pop('official_ml')
+    monkeypatch.setattr(native, 'official_python', lambda: Path('/missing/h1-lerobot/bin/python'))
     with pytest.raises(ValueError, match='python_missing'): native.admission(p, spec, manifest)
 
 

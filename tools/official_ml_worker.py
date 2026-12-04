@@ -25,14 +25,21 @@ class NativeMetrics(logging.Handler):
         print(json.dumps(row, allow_nan=False), flush=True)
 
 
-def environment():
-    if metadata.version('lerobot') != '0.6.1':
+def lerobot_identity(version, direct):
+    """PyPI lerobot==0.6.1 has no git commit. A different git checkout is still refused."""
+    if version != '0.6.1':
         raise ValueError('official_lerobot_version_mismatch')
-    direct = json.loads(metadata.distribution('lerobot').read_text('direct_url.json') or '{}')
-    if direct.get('vcs_info', {}).get('commit_id') != LEROBOT_REVISION:
+    commit = ((direct or {}).get('vcs_info') or {}).get('commit_id') or None
+    if commit not in (None, LEROBOT_REVISION):
         raise ValueError('official_lerobot_revision_unverified')
-    return {'lerobot': '0.6.1', 'lerobot_revision': LEROBOT_REVISION,
-            'torch': metadata.version('torch'), 'python': sys.version, 'prefix': sys.prefix}
+    return {'lerobot': '0.6.1', 'lerobot_revision': commit or '0.6.1'}
+
+
+def environment():
+    direct_text = metadata.distribution('lerobot').read_text('direct_url.json')
+    info = lerobot_identity(metadata.version('lerobot'), json.loads(direct_text) if direct_text else {})
+    info.update(torch=metadata.version('torch'), python=sys.version, prefix=sys.prefix)
+    return info
 
 
 def load_policy(path, device):

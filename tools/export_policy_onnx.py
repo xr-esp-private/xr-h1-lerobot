@@ -2,7 +2,7 @@
 
 Traces the full chunk path (processor -> policy.predict_action_chunk -> post)
 so the runtime feeds raw tensors and gets final denormalized actions.
-Usage: .venv-lerobot/bin/python tools/export_policy_onnx.py <checkpoint_dir> [--verify]
+Usage: ~/.venvs/h1-lerobot/bin/python tools/export_policy_onnx.py <checkpoint_dir> [--verify]
 """
 import argparse, sys
 from pathlib import Path

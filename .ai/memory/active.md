@@ -1,5 +1,7 @@
 # Active Context
 
+- current(2026-12-04/official-h1-env): 示教机唯一解释器改为官方 ~/.venvs/h1-lerobot。install_ml 不再创建 .venv-lerobot，也不安装 vendor/lerobot 0.5.2。约束只允许 torch 2.8 与 torchvision 0.23 的已有本地版本，lerobot 保持 0.6.1。PyPI 的 0.6.1 不再因缺少 git 提交被拒绝。网页、训练和策略子进程都走这个 Python。3.204 已有 torch 2.8.0+cpu / torchvision 0.23.0+cpu / lerobot 0.6.1。status=awaiting-confirmation。
+
 - current(2026-12-04/wired-gripper-calibration): 有线示教页重新露出夹爪张合标定，按键标定保留。对照 arm_record_node：松开（JOY<1900）发 199/299，按住（JOY>2300）发 100/200；本系统 0 闭合发 100/200、1 张开发 199/299，标定页文案也是松开=张开。源码方向与官方一致，未改映射。标定入口改成按键、夹爪各一行。手柄标定卡片与上方示教臂卡片间隔 20px。已只替换 3.204 静态页 index-qUUsl4Rb.js，备份 /home/wlab/deploy-backups/h1-policy-ui-20261204.LX5aGjKg，未重启，双臂仍 query_only。status=awaiting-confirmation。
 
 - current(2026-12-03/h1-wired-saved-pose-replay): 用户已确认实机重新调姿可用，随后使用已存姿态从 GOING_SAFE 报“双方姿态差过大”。只读确认 J1–J6 已接近共同接入点；两侧 J7 当前与拨轮目标各相差约25°，六轴回放误把拨轮纳入接入判定。修复：启动示教轨迹前先检查双方前六轴接入；有线回放先保持整机实测腕角，前六轴实测到达保存姿态后，以最多10°/s 恢复活动侧已存的J7。返回 HOME 和联动测试保持J7；夹爪不参与回放。已存轨迹末帧与整机保存位的最大六轴差1.46°。138项回归通过并覆盖±25° J7 偏差、前六轴接入保护和腕角限速。用户确认示教臂已卸力或稳固承托后仅重启3.204；实例 2253e17a6c7126e595aba28378dd6ba8，备份 /home/wlab/deploy-backups/h1-wired-saved-pose-20261203.Q9Hr5u/backup。已存作业姿态和轨迹哈希一致，有线命令通道可接管，发送位置计数0，3.37未改。实机已存姿态回放待用户重试。status=awaiting-confirmation。

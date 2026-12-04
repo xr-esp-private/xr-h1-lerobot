@@ -36,7 +36,7 @@ PC 网页新增“示教”：左右 USB-CAN 独立绑定、失能反馈、同 H
 ## 环境与 CUDA
 
 - LeRobot 固定案例提交 `5e0d14b4244264187964f39540823d46d4014f72`，版本 0.5.2；`vendor/lerobot` 由安装流程按 `config/source.json` 获取，不提交上游源码目录。示教适配器所需的 `vendor/xr_arm_reference` 固定核心快照及哈希清单则需要随项目提交。
-- 平台 `.venv-agent` 不导入 Torch；ML 使用独立 `.venv-lerobot`。
+- 示教机只用官方环境 `~/.venvs/h1-lerobot`（`source ~/h1_env.sh`）。torch 2.8.0、torchvision 0.23.0、lerobot 0.6.1 由官方安装提供；本仓库只把网页依赖补进同一个环境。
 - PC：Python 3.12、torch 2.8.0+cu128、torchvision 0.23.0、torchcodec 0.7.0，RTX 4060 Laptop。已完成 CUDA ACT 训练、按 episode 分开的样例评估和 checkpoint 重载。
 - H1：Python 3.12、torch 2.8.0+cpu，PyAV；显式安装 dataset 依赖，避开 ARM64 torchcodec 对新版 torch 的要求。
 - `work/microduck/sources/microduck_rl/.venv` 的 torch 2.9.1+cu128 可用，原环境未修改。新项目复用现有 WSL GPU 驱动及包缓存，保持依赖隔离；没有重装系统 CUDA。

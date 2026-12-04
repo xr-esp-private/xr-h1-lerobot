@@ -14,6 +14,7 @@ from .policy_replanning import LatestPrediction
 from .policy_feedback import ApproachSettling,closing_sides
 from .action_adapter import JOINT_NAMES
 from .core import atomic_json,digest,safe_file,safe_id
+from .runtime_env import official_python
 import hashlib
 from .follow_driver import vector
 from .leader.calibration import preview
@@ -275,7 +276,7 @@ class LivePolicy:
         # rknnlite(整机系统python)+onnxruntime(var/onboard-npu/ort-libs注入PYTHONPATH)。
         backend=job['spec'].get('backend','auto')
         if backend not in ('auto','torch','onnx_cpu','rknn'):raise ValueError('未知策略后端: '+str(backend))
-        interpreter=str(p.root/'.venv-lerobot/bin/python')
+        interpreter=str(official_python())
         env={**os.environ,'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONUNBUFFERED':'1'}
         if backend=='rknn':
             interpreter=os.environ.get('XR_SPLIT_PYTHON','/usr/bin/python3')

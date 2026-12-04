@@ -7,7 +7,7 @@
 - 与用户用中文沟通。先读code-map和active，再按模块读代码；不要全量读取源码或环境。
 - 根AGENTS既有约定继续有效；初始化只追加路由，不覆盖历史规则。
 - 平台Python>=3.12、FastAPI/Uvicorn，前端Vue3+TypeScript+Vite；版本以pyproject.toml、frontend/package.json和config/locks为准。
-- 平台`.venv-agent`与ML`.venv-lerobot`分离；ML通过子进程，平台不导入Torch。
+- 示教机唯一解释器是官方 `~/.venvs/h1-lerobot`。网页进程不导入 Torch；训练和策略用同一个解释器以子进程运行。不要再创建 `.venv-lerobot`，也不要把 `vendor/lerobot` 0.5.2 装进运行路径。
 - 双端同源；collector/trainer来自配置，禁止根据IP、GPU是否存在推断设备角色。CPU/GPU是训练设备选择，与角色独立。
 - config/local.json覆盖角色模板，模板中的host是示例；实际IP以运行配置及最新验收为准。
 - var、vendor、虚拟环境、local.json、凭据、数据、日志与模型不入Git，不复制到.ai。

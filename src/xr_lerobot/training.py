@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from .core import SCHEMA, atomic_json, digest, safe_file, safe_id, utc, validate_manifest
+from .runtime_env import official_python
 
 
 def worker(p, job, argv):
@@ -110,7 +111,7 @@ def create_sample(p, job):
     folder.mkdir()
     vla = job["spec"].get("preset") == "smolvla"
     script = "smolvla_worker.py" if vla else "ml_worker.py"
-    if worker(p, job, [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools" / script), "sample", str(folder / "lerobot")]):
+    if worker(p, job, [str(official_python()), str(p.root / "tools" / script), "sample", str(folder / "lerobot")]):
         seal(folder, job["id"], {"kind": "dataset", "device_id": p.device_id, "provenance": "deterministic synthetic VLA acceptance sample, not H1 demonstration" if vla else "deterministic synthetic ACT acceptance sample, not H1 demonstration",
             "robot_model": "synthetic-vla-smoke" if vla else "synthetic-smoke", "task": "synthetic language conditioned joints" if vla else "synthetic reach", "fps": 5, "samples": 48})
         p.update_job(job["id"], state="SUCCEEDED", progress=100, dataset_id=job["id"])
@@ -156,7 +157,7 @@ def train(p, job):
         if digest(safe_file(dataset, file["path"])) != file["sha256"]:
             raise ValueError("训练前数据哈希校验失败")
     output = p.var / "jobs" / job["id"] / "checkpoints"
-    argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / "tools/ml_worker.py"), "train", str(dataset / "lerobot"), str(output), spec["preset"], str(spec["steps"]), str(spec["batch_size"])]
+    argv = [str(official_python()), str(p.root / "tools/ml_worker.py"), "train", str(dataset / "lerobot"), str(output), spec["preset"], str(spec["steps"]), str(spec["batch_size"])]
     source = continuation_source(p, spec, manifest, verify=True)
     source_steps = 0
     if source:
@@ -223,7 +224,7 @@ def infer(p, job):
     dataset = p.var / "datasets" / safe_id(manifest["dataset_id"]) / "lerobot"
     output = p.var / "jobs" / job["id"] / "inference.json"
     script='smolvla_worker.py' if manifest['policy']=='smolvla' else 'ml_worker.py'
-    argv = [str(p.root / ".venv-lerobot/bin/python"), str(p.root / 'tools' / script), "infer",
+    argv = [str(official_python()), str(p.root / 'tools' / script), "infer",
         str(model / "checkpoint/policy"), str(dataset), str(output), spec["task"]]
     if worker(p, job, argv):
         result = json.loads(output.read_text())

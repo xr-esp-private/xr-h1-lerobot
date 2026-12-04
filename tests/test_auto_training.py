@@ -15,18 +15,23 @@ def installer():
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 
 @pytest.mark.parametrize('device',['cpu','cuda'])
-def test_installer_uses_exact_device_lock(tmp_path,device):
+def test_installer_uses_official_env_without_replacing_lerobot(tmp_path,monkeypatch,device):
+    monkeypatch.setenv('H1_LEROBOT_VENV',str(tmp_path/'h1-lerobot'))
     steps=installer().commands('trainer',device,tmp_path)
-    assert steps[1][-1]=='config/locks/'+('trainer-cpu-ml.txt' if device=='cpu' else 'trainer-ml.txt')
-    assert '--no-deps' in steps[1] and steps[-1][-1]=='check'
-    if device=='cpu':
-        lock=(ROOT/steps[1][-1]).read_text()
-        assert 'torch==2.8.0+cpu' in lock and 'torchvision==0.23.0+cpu' in lock
-        assert 'nvidia-' not in lock and 'triton==' not in lock
+    flat=[part for step in steps for part in step]
+    assert 'venv' not in steps[0] and 'vendor/lerobot' not in ' '.join(flat)
+    assert 'config/official-ml-constraints.txt' in steps[0]
+    assert 'only-if-needed' in steps[0] and 'fastapi>=0.115.12' in steps[0]
+    assert '--no-deps' in steps[1] and '-e' in steps[1] and '.' in steps[1]
+    assert steps[-1][-1]=='check'
+    pins=(ROOT/'config/official-ml-constraints.txt').read_text()
+    assert 'torch>=2.8.0,<2.9' in pins and 'torchvision>=0.23.0,<0.24' in pins and 'lerobot==0.6.1' in pins
+    assert 'torch==' not in ' '.join(steps[0])
 
 
-def test_installer_cpu_when_existing_runtime_has_no_cuda(tmp_path):
-    m=installer();python=tmp_path/'.venv-lerobot/bin/python';python.parent.mkdir(parents=True);python.touch()
+def test_installer_cpu_when_existing_runtime_has_no_cuda(tmp_path,monkeypatch):
+    m=installer();venv=tmp_path/'h1-lerobot';python=venv/'bin/python';python.parent.mkdir(parents=True);python.touch()
+    monkeypatch.setenv('H1_LEROBOT_VENV',str(venv))
     calls=[]
     def run(argv,**kwargs):calls.append(argv);return SimpleNamespace(returncode=0,stdout='cpu\n')
     assert m.choose_backend('auto',tmp_path,run)=='cpu'

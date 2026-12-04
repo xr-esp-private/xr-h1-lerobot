@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+from pathlib import Path
 import time
 import uuid
 from acceptance import ROOT, ROS, call, clients
@@ -45,7 +46,7 @@ else:
 checkpoint = ROOT / "var/jobs" / job["id"] / "checkpoints/policy/model.safetensors"
 assert checkpoint.exists(), "cancel lost completed checkpoint"
 verify = "from safetensors import safe_open\nimport sys\nwith safe_open(sys.argv[1],framework='pt') as f:\n assert len(f.keys())>0\n"
-subprocess.run([str(ROOT / ".venv-lerobot/bin/python"), "-c", verify, str(checkpoint)], check=True)
+subprocess.run([str(Path.home() / ".venvs/h1-lerobot/bin/python"), "-c", verify, str(checkpoint)], check=True)
 cancelled = state
 key = str(uuid.uuid4())
 next_job = start()
@@ -61,7 +62,7 @@ subprocess.run([str(ROS / "tools/xrctl"), "lerobot", "restart", "local"], check=
 state = call(pc, f"jobs/{next_job['id']}")
 assert state["state"] == "INTERRUPTED"
 checkpoint = ROOT / "var/jobs" / next_job["id"] / "checkpoints/policy/model.safetensors"
-subprocess.run([str(ROOT / ".venv-lerobot/bin/python"), "-c", verify, str(checkpoint)], check=True)
+subprocess.run([str(Path.home() / ".venvs/h1-lerobot/bin/python"), "-c", verify, str(checkpoint)], check=True)
 try:
     os.killpg(state["pid"], 0)
 except ProcessLookupError:

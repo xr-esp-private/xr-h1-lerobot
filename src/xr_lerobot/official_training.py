@@ -8,17 +8,18 @@ import time
 from .artifacts import digest, safe_file, safe_id, validate_manifest
 from .core import atomic_json, utc
 from .official_contract import ENGINE, action_contract, validate_info
+from .runtime_env import official_python
 
 
 def ml_runtime(p):
     config = p.config.get('official_ml') or {}
-    python = config.get('python') or (p.config.get('official_runtime') or {}).get('python')
-    if not isinstance(python, str) or not Path(python).is_absolute() or not Path(python).is_file() or not os.access(python, os.X_OK):
+    python = official_python()
+    if not python.is_file() or not os.access(python, os.X_OK):
         raise ValueError('official_ml_python_missing')
     device = config.get('device', 'auto')
     if device not in ('auto', 'cpu', 'cuda'):
         raise ValueError('official_ml_device_invalid')
-    return {'python': python, 'device': device}
+    return {'python': str(python), 'device': device}
 
 
 def capabilities(p):

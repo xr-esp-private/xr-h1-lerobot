@@ -9,21 +9,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def commands(role, root=ROOT, python=sys.executable, source_url=None, device="auto"):
-    source = json.loads((ROOT / "config/source.json").read_text())
-    vendor = root / "vendor/lerobot"
-    result = []
-    repository = source_url or source["repository"]
-    if not (vendor / ".git").exists():
-        result += [["git", "init", str(vendor)], ["git", "-C", str(vendor), "remote", "add", "origin", repository],
-            ["git", "-C", str(vendor), "fetch", "--depth", "1", "origin", source["commit"]],
-            ["git", "-C", str(vendor), "checkout", "--detach", "FETCH_HEAD"]]
-    env=".venv-agent"
-    result.append([python,"-m","venv",str(root/env)])
-    result.append([str(root/env/"bin/python"),"-m","pip","install","--timeout","300","--no-deps",
-        "-r",f"config/locks/{role}-agent.txt"])
-    result.append([python,str(root/"tools/install_ml.py"),"--role",role,"--device",device])
-    return result
+def commands(role, root=ROOT, python=None, source_url=None, device="auto"):
+    del source_url
+    sys.path.insert(0, str(ROOT / "src"))
+    from xr_lerobot.runtime_env import official_python
+    py = str(python or official_python())
+    return [[py, str(root / "tools/install_ml.py"), "--role", role, "--device", device]]
 
 
 def verify_vendor(root=ROOT):
@@ -56,18 +47,15 @@ def main():
     if config.exists() and json.loads(config.read_text())["role"] != args.role:
         parser.error("已有设备角色不同；请使用独立目录，避免复用另一角色的身份")
     steps = commands(args.role, source_url=args.source_url, device=args.device)
+    py = steps[0][0]
     if args.role == "trainer":
-        steps += [[str(ROOT / ".venv-agent/bin/python"), "-c", "from xr_lerobot.leader.native import build; print(build())"]]
+        steps += [[py, "-c", "from xr_lerobot.leader.native import build; print(build())"]]
     if not args.skip_ui:
         steps += [["npm", "ci", "--prefix", str(ROOT / "frontend")], ["npm", "run", "build", "--prefix", str(ROOT / "frontend")]]
     if args.dry_run:
         print(json.dumps({"root": str(ROOT), "role": args.role, "commands": steps}, indent=2))
         return
-    verified = False
     for argv in steps:
-        if not verified and argv[0] != "git":
-            verify_vendor()
-            verified = True
         subprocess.run(argv, cwd=ROOT, check=True)
     config = ROOT / "config/local.json"
     if not config.exists():
@@ -79,7 +67,7 @@ def main():
             value["discovery_interface"] = args.interface
         value.update(console_url=args.console_url, ml_device=args.device if args.role=="trainer" else "cpu")
         config.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    subprocess.run([str(ROOT / ".venv-agent/bin/xr-lerobot"), "init", "--root", str(ROOT), "--role", args.role], check=True)
+    subprocess.run([py, "-m", "xr_lerobot.cli", "init", "--root", str(ROOT), "--role", args.role], check=True)
     print("安装完成；使用 tools/service.py 安装服务，或相邻 ROS tools/xrctl lerobot apply。")
 
 

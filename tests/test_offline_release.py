@@ -194,11 +194,15 @@ def test_distribution_launcher_propagates_errors(release, signing, tmp_path):
     assert signature.stat().st_size==64
 
 
-def test_systemd_parses_generated_unit(tmp_path, release):
+def test_systemd_parses_generated_unit(tmp_path, release, monkeypatch):
     import shutil
 
     if not shutil.which('systemd-analyze'):
         pytest.skip('systemd-analyze unavailable')
+    venv=tmp_path/'h1-lerobot'
+    (venv/'bin').mkdir(parents=True)
+    (venv/'bin'/'python').symlink_to('/usr/bin/true')
+    monkeypatch.setenv('H1_LEROBOT_VENV', str(venv))
     prefix=tmp_path/'install root'
     app=prefix/'current/app'
     (app/'systemd').mkdir(parents=True)

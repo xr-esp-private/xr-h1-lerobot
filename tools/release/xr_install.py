@@ -239,7 +239,8 @@ def unit_body(prefix, role, adopt):
         if os.geteuid() == 0:
             raise ReleaseError('请以整机的运行用户启动安装器，由 sudo 仅安装和重启 systemd 服务')
         user = 'User=' + pwd.getpwuid(os.geteuid()).pw_name + '\n'
-    paths = [app / '.venv-agent/bin/xr-lerobot', 'serve', '--root', app]
+    python = Path(os.environ.get('H1_LEROBOT_VENV', Path.home() / '.venvs' / 'h1-lerobot')) / 'bin' / 'python'
+    paths = [python, '-m', 'xr_lerobot.cli', 'serve', '--root', app]
     legacy = 'Environment=' + unit_value('XR_LEROBOT_ADOPT_ROOT=' + str(adopt)) + '\n' if adopt else ''
     return (app / 'systemd/xr-lerobot.service.in').read_text().format(
         user=user, working_directory=str(app).replace('%','%%'), command=' '.join(unit_value(path) for path in paths),
@@ -308,20 +309,15 @@ def choose_settings(args, prefix, role):
 
 def prepare_slot(prefix, files, meta, settings, addon, previous):
     base = meta['build_id']
-    old_ml = previous / 'app/.venv-lerobot' if previous else None
-    if old_ml is None and settings['adopt']:
-        old_ml = Path(settings['adopt']) / '.venv-lerobot'
-    if old_ml is not None and not (old_ml / 'bin/python').is_file():
-        old_ml = None
     addon_file, addon_meta = addon if addon else (None, None)
+    if addon_file:
+        raise ReleaseError('Torch 与 LeRobot 使用官方环境 ~/.venvs/h1-lerobot，不再安装第二套机器学习环境')
     if addon_meta:
         profiles = ('collector-ml',) if meta['profile'] == 'collector' else ('cpu', 'cuda')
         if (addon_meta['profile'] not in profiles or addon_meta['arch'] != meta['arch']
                 or addon_meta['version'] != meta['version'] or addon_meta['source_revision'] != meta['source_revision']):
             raise ReleaseError('选装依赖与基础包角色、架构或版本不匹配')
         base += '-' + addon_meta['build_id'][:20]
-    elif old_ml is not None:
-        base += '-carry-' + sha256(os.fsencode(old_ml.resolve())).hexdigest()[:16]
     slot = prefix / 'versions' / base
     if (slot / 'complete').is_file():
         check_slot(slot, meta)
@@ -340,16 +336,12 @@ def prepare_slot(prefix, files, meta, settings, addon, previous):
                 raise ReleaseError('安装包中的 FFmpeg 不完整')
             (env / 'bin/ffmpeg').symlink_to(media[0])
             command(env / 'bin/ffmpeg', '-version', output=True)
-        if addon_file:
-            install_wheels(app, addon_file / 'wheels', '.venv-lerobot')
-        elif old_ml is not None:
-            (app / '.venv-lerobot').symlink_to(old_ml.resolve(), target_is_directory=True)
-        if addon_file or old_ml is not None:
-            python = app / '.venv-lerobot/bin/python'
+        python = Path(os.environ.get('H1_LEROBOT_VENV', Path.home() / '.venvs' / 'h1-lerobot')) / 'bin' / 'python'
+        if python.is_file():
             try:
                 command(python, app / 'tools/probe_ml.py', output=True, timeout=180)
             except (subprocess.SubprocessError, OSError) as exc:
-                raise ReleaseError('已有机器学习能力与候选程序不兼容，请提供匹配的 --addon') from exc
+                raise ReleaseError('官方 LeRobot 环境与当前程序不兼容') from exc
         (app / 'var').symlink_to(settings['state'], target_is_directory=True)
         (app / 'config/local.json').symlink_to(settings['config'])
         (slot / 'complete').touch()

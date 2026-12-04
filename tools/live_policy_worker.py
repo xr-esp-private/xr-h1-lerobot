@@ -50,7 +50,7 @@ def fixed_wrist_targets(path):
 
 def load(path):
     if torch is None:
-        raise RuntimeError('当前解释器无torch：torch后端需.venv-lerobot运行')
+        raise RuntimeError('当前解释器无 torch：请使用官方 H1 环境 ~/.venvs/h1-lerobot')
     import active_state_processor  # Register serialized feature selection before deserialization.
     from ml_runtime import select_device,configure,place  # 惰性导入：split整机路径无torch也可运行
     kind=json.loads((path/'config.json').read_text()).get('type')

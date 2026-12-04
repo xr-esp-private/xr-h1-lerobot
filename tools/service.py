@@ -4,9 +4,12 @@ import json
 import os
 import pwd
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
+from xr_lerobot.runtime_env import official_python  # noqa: E402
 
 
 def main():
@@ -20,7 +23,7 @@ def main():
         user = pwd.getpwuid(os.getuid()).pw_name
         unit = "\n".join(["[Unit]", "Description=XR H1 Embodied Intelligence", "After=network-online.target", "[Service]",
             *([] if user_service else [f"User={user}"]), f"WorkingDirectory={ROOT}",
-            f"ExecStart={ROOT}/.venv-agent/bin/xr-lerobot serve --root {ROOT}", "Restart=on-failure", "RestartSec=3",
+            f"ExecStart={official_python()} -m xr_lerobot.cli serve --root {ROOT}", "Restart=on-failure", "RestartSec=3",
             "TimeoutStopSec=30", "KillMode=control-group", "UMask=0077", "NoNewPrivileges=true", "[Install]",
             "WantedBy=" + ("default.target" if user_service else "multi-user.target"), ""])
         if user_service:
@@ -38,7 +41,7 @@ def main():
     else:
         subprocess.run(prefix + [args.action, "xr-lerobot.service", "--no-pager"], check=True)
     if args.action in ("install", "start", "restart"):
-        subprocess.run([str(ROOT / ".venv-agent/bin/xr-lerobot"), "wait", "--root", str(ROOT)], check=True)
+        subprocess.run([str(official_python()), "-m", "xr_lerobot.cli", "wait", "--root", str(ROOT)], check=True)
 
 
 if __name__ == "__main__":

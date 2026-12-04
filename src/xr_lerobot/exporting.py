@@ -5,6 +5,7 @@ from fastapi import Depends,Header
 from pydantic import BaseModel,Field
 from .core import atomic_json,digest,safe_id
 from .demonstrations import bundle
+from .runtime_env import official_python
 from .training import worker,seal
 from .dataset_management import folder
 
@@ -50,7 +51,7 @@ def export(p,job):
     with TemporaryDirectory(prefix='export-', dir=request.parent) as staging:
         output=Path(staging)
         atomic_json(request,{'folders':[str(f) for f in roots],'output':str(output/'lerobot'),'downsample':ds_spec})
-        if not worker(p,job,[str(p.root/'.venv-lerobot/bin/python'),str(p.root/'tools/export_demonstrations.py'),str(request)]):
+        if not worker(p,job,[str(official_python()),str(p.root/'tools/export_demonstrations.py'),str(request)]):
             return
         info=json.loads((output/'lerobot/meta/info.json').read_text())
         seal(output,job['id'],{'kind':'dataset','device_id':p.device_id,'source_kind':'h1-demonstration-bundle',

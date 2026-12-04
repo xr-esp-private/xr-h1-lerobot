@@ -117,7 +117,7 @@ def test_files_changed_after_worker_validation_cannot_be_sealed(tmp_path, mutati
 def test_real_parquet_and_video_decoding_in_existing_isolated_ml_environment(tmp_path):
     # This exercises physical Parquet and MP4 validation, not a ROS/LeRobot
     # end-to-end acceptance. It doesn't import/train policies or construct robots.
-    python = SOURCE / '.venv-lerobot/bin/python'
+    python = Path.home() / '.venvs' / 'h1-lerobot' / 'bin' / 'python'
     if not python.is_file(): pytest.skip('local Arrow/AV fixture runtime unavailable')
     script = tmp_path / 'fixture.py'
     script.write_text('''import json,sys

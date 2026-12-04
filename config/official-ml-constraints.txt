@@ -1,0 +1,5 @@
+# Official setup_arm_env.sh owns these. The +cpu / +cu128 local versions must
+# stay in place, so the pin is the release series rather than a bare ==2.8.0.
+torch>=2.8.0,<2.9
+torchvision>=0.23.0,<0.24
+lerobot==0.6.1

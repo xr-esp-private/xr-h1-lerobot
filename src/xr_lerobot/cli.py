@@ -10,11 +10,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .core import Platform, atomic_json
+from .runtime_env import official_python
 from .wired_teleop import direct_enabled
 
 
 def diagnose(p):
-    python = p.root / ".venv-lerobot/bin/python"
+    python = official_python()
     requested=os.environ.get("XR_ML_DEVICE",p.config.get("ml_device","auto"))
     try:
         result=subprocess.run([str(python),str(p.root/"tools/probe_ml.py")],cwd=p.root,

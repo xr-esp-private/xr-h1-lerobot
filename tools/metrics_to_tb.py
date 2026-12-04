@@ -1,5 +1,5 @@
 """把历史训练任务的metrics.json补转成TensorBoard事件文件。
-用法: .venv-lerobot/bin/python tools/metrics_to_tb.py var/jobs/<任务ID>
+用法: ~/.venvs/h1-lerobot/bin/python tools/metrics_to_tb.py var/jobs/<任务ID>
 产出: var/jobs/<任务ID>/checkpoints/tb/  (与在线训练的事件目录结构一致)"""
 import json
 import sys

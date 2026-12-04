@@ -4,7 +4,7 @@
 - 分支1 full非INT8图：do_quantization=False，编译后报告实际精度/算子落点，
   不把"未量化"当作"全图FP32 NPU"；
 - 源SEALED模型绝不写入：先把checkpoint复制到独立build目录再操作；
-- 两段执行：导出段需torch+lerobot(.venv-lerobot)，转换段需rknn-toolkit2
+- 两段执行：导出段用官方 H1 环境里的 torch/lerobot，转换段需 rknn-toolkit2
   (.venv-npu-convert)；同一工具按可导入性自动完成已具备的段，未具备的段
   明确提示用哪个解释器重跑；
 - 每次输出目录必须不存在，拒绝覆盖；全部日志落盘；--help无硬件副作用。
@@ -20,6 +20,8 @@ import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
+from xr_lerobot.runtime_env import official_python  # noqa: E402
 
 
 def sha256_file(path: Path) -> str:
@@ -48,7 +50,7 @@ def stage_export(model_dir: Path, out: Path, log):
             shutil.copy2(source, src / name)
             log(f'copied {name} ({source.stat().st_size} bytes)')
     result = subprocess.run(
-        [str(ROOT / '.venv-lerobot/bin/python'), str(ROOT / 'tools/export_policy_onnx.py'), str(src), '--verify'],
+        [str(official_python()), str(ROOT / 'tools/export_policy_onnx.py'), str(src), '--verify'],
         capture_output=True, text=True, cwd=ROOT)
     log(result.stdout)
     log(result.stderr)
@@ -72,7 +74,7 @@ def stage_convert(out: Path, target: str, precision: str, variant: str, log_file
         onnx = out / 'policy-src' / 'policy.onnx'
         artifact = out / 'policy.rknn'
     if not onnx.is_file():
-        raise SystemExit(f'缺少{onnx.name}：请先用 .venv-lerobot 运行导出段(或安装torch后重跑)')
+        raise SystemExit(f'缺少{onnx.name}：请先用官方 H1 环境运行导出段')
     # RKNN是C扩展，verbose输出直接写fd1/2；Python级redirect无效，须OS级dup2落盘
     saved_out, saved_err = os.dup(1), os.dup(2)
     log_name = artifact.parent / (artifact.stem + '-conversion.log')
@@ -162,7 +164,7 @@ def main():
                 if args.variant == 'core':
                     core_dir = out / 'split-core'
                     result = subprocess.run(
-                        [str(ROOT / '.venv-lerobot/bin/python'), str(ROOT / 'tools/export_policy_split_core.py'),
+                        [str(official_python()), str(ROOT / 'tools/export_policy_split_core.py'),
                          str(out / 'policy-src'), '--dataset', str(args.dataset),
                          '--output-dir', str(core_dir)], capture_output=True, text=True, cwd=ROOT)
                     log(result.stdout); log(result.stderr)
@@ -172,7 +174,7 @@ def main():
                 else:
                     split_dir = out / 'split'
                     result = subprocess.run(
-                        [str(ROOT / '.venv-lerobot/bin/python'), str(ROOT / 'tools/export_policy_split.py'),
+                        [str(official_python()), str(ROOT / 'tools/export_policy_split.py'),
                          str(out / 'policy-src'), '--dataset', str(args.dataset),
                          '--output-dir', str(split_dir)], capture_output=True, text=True, cwd=ROOT)
                     log(result.stdout)
