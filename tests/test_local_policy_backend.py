@@ -45,7 +45,7 @@ class TestLocalPolicyParams:
     def test_backend_enum_rejected(self, tmp_path):
         p, _ = make_collector(tmp_path)
         with TestClient(create_app(p, False), base_url='http://testserver:8092') as c:
-            for bad in ('cuda', 'npu', 1, None, '', 'RKNn'):
+            for bad in ('cuda', 'npu', 'rknn', 1, None, '', 'RKNn'):
                 r = post(c, {**BASE, 'backend': bad, '_key': f'k{bad!r}'})
                 assert r.status_code == 409 and '策略后端' in r.json().get('detail', ''), bad
 
@@ -63,12 +63,12 @@ class TestLocalPolicyParams:
     def test_valid_params_pass_through(self, tmp_path):
         p, _ = make_collector(tmp_path)
         with TestClient(create_app(p, False), base_url='http://testserver:8092') as c:
-            r = post(c, {**BASE, 'backend': 'rknn', 'velocity': 0.05, 'mode': 'hardware',
+            r = post(c, {**BASE, 'backend': 'torch', 'velocity': 0.05, 'mode': 'hardware',
                          'observe_only': True, 'cameras': ['head', 'left'], 'async_replan':True,
                          'policy_chunk_points':16, 'work_entry':'nearest', '_key': 'ok1'})
             assert r.status_code == 200
             spec = r.json()['spec']
-            assert spec['backend'] == 'rknn' and spec['velocity'] == 0.05
+            assert spec['backend'] == 'torch' and spec['velocity'] == 0.05
             assert spec['async_replan'] is True and spec['policy_chunk_points']==16 and spec['work_entry']=='nearest'
 
     def test_defaults_backward_compatible(self, tmp_path):

@@ -21,14 +21,6 @@
 - responsibility: 原网页/HTTP与LeRobot业务接口保留；官方ROS适配融合网关；生产路径无机械臂D-Bus，保留原厂application/x1。
 - status: 软件迁移及统一回归完成，已部署3.51观察配置、待用户现场验收；未发实机动作。坐标、保持、流式停止、力矩等未经现场验证时明确拒绝执行；不恢复旧驱动。
 
-## task-doc: 整机RK3576 NPU开发交接
-- next-route: `docs/wsl-closed-loop-next-plan-20261109.md`推荐以WSL GPU、新鲜观测及实际停稳后取帧先完成静态抓取，RKNN暂停为独立支线；仅方案未实施。
-- board-audit: `docs/agent-tasks/onboard-rk3576-npu/board-audit-20261109.md`为H1实际同缓存CPU/RKNN对照及选择性FFN量化107帧结果，原INT8在ORT1.19.2缺ConvInteger内核。
-- audit: `docs/agent-tasks/onboard-rk3576-npu/result-audit-20261109.md`复核实现后FP16/INT8归因、代码回归及本机离线对照，硬件极限尚未证明。
-- entry: `docs/agent-tasks/onboard-rk3576-npu/handoff.md`；完整开发合同`plan.md`；事实记录`progress.md`（同目录）。
-- responsibility: T00–T12实施、AC-01–17验收、现有与待开发命令、无动作/实物测试、封存与回滚。
-- notes: 原2026-11-06指导文档是历史基线；11-09已实现部分RKNN并实测，当前精度/实时/抓取仍未完成验收；实际芯片RK3576。
-
 > 2026-10-15初始化。先读本表与memory/active.md，按职责定位后只读候选代码。每模块≤8行；目录审计不等于运行验收。
 > 本项目在ROS仓库上一级同级目录；原生H1执行代码不在本目录，见相邻xr-h1-ros2。历史文档不覆盖最新handoff/验收。
 
@@ -37,7 +29,7 @@
 - responsibility: CLI/Platform、配置叠加、SQLite对象/任务与幂等、任务清理
 - data: role/config、job、events、var/db；SSE日志由src/xr_lerobot/log_stream.py负责
 - depends: src/xr_lerobot/app.py组装FastAPI；安装/服务入口tools/setup.py与tools/service.py
-- release: tools/release/build_release.py 构建签名离线包；xr_install.py 管理版本/接管/切换；xr_ros_release.py 管理原厂 H1 ROS2 的签名包与 systemd 快照恢复；xr_fleet.py 使用可信台账分发；upgrade.py 提供运行版本和安装互锁。
+- release: tools/release/build_release.py 构建签名离线包；xr_install.py 管理版本/接管/切换；xr_ros_release.py 管理原厂 H1 ROS2 的签名包与 systemd 快照恢复；xr_fleet.py 使用可信台账分发；upgrade.py 提供运行版本和安装互锁。打标签后 .github/workflows/release.yml 发布示教机安装包；install.sh 在官方 ~/.venvs/h1-lerobot 上安装该包。
 - notes: config/local.json为设备本机配置，模板IP不是实际状态；平台环境不导入Torch
 
 ## module: 设备发现、配对与权限
@@ -70,27 +62,13 @@
 - depends: 已配对设备TLS、artifacts
 - notes: 上传成功保留源；传输中断与重复发送不等于删除/重新采集
 
-## module: Jetson 推理服务
-- entry: `src/xr_lerobot/jetson_inference.py`；`tools/jetson_inference_service.py`；`tools/jetson_policy_bridge.py`；`tools/jetson_install.py`
-- responsibility: 计算板只收命令并跑现有 live_policy_worker；整机桥接 stdin/stdout，把日志写回原监控窗
-- data: 内网 8096、token、模型目录；不打开 8092 网页
-- depends: 整机 config.jetson_inference；follow_sender.LivePolicy 在配置存在时改走桥
-- notes: 未配置时仍是本机推理。开机后 DHCP 地址变了，整机按 orin0 上保存的 MAC 重新找到计算板并写回 local.json；计算板按同一网段的当前地址监听。安装脚本默认只检查，`--apply` 才装 JetPack CUDA 13.2 与 aarch64 PyTorch。tests/test_jetson_inference.py
-
 ## module: 训练、离线推理与模型管理
 - removal: model_management.py 删除本机模型包、检查安装/回滚及任务占用；App.vue 模型列表确认；dataset_management.py 读取剩余模型引用。
 - entry: `src/xr_lerobot/training.py`；`tools/ml_worker.py`；`tools/smolvla_worker.py`
 - responsibility: 训练/推理子进程、checkpoint、模型包/安装/回滚
 - data: ACT/SmolVLA、预设、loss、模型与归一化参数、安装版本
-- depends: tools/ml_runtime.py auto CPU/CUDA、独立.venv-lerobot；实时策略tools/live_policy_worker.py（FP32与验证一致；时延补偿显式可选默认关）；tools/active_state_processor.py注册xr_active_state_v1，在归一化后只保留活动侧状态，训练/推理/导出共享序列化步骤；tools/act_workflow.py含来源划分/每千步验证及单臂活动侧独立误差；tools/dataset_stats.py修uint8统计与校验；tools/repair_dataset_image_stats.py派生修复历史统计。
+- depends: 示教机官方 ~/.venvs/h1-lerobot；实时策略 tools/live_policy_worker.py 只保留 torch 与 onnx_cpu（FP32与验证一致；时延补偿显式可选默认关）；tools/active_state_processor.py注册xr_active_state_v1，在归一化后只保留活动侧状态，训练/推理/导出共享序列化步骤；tools/act_workflow.py含来源划分/每千步验证及单臂活动侧独立误差；tools/dataset_stats.py修uint8统计与校验；tools/repair_dataset_image_stats.py派生修复历史统计。
 - notes: ACT生产预设使用视觉预训练/归一化、dropout=0（单完整录制对照），act_workflow.configure_training_dropout同步续训配置/模块并记录变更，initial_motion_indices只排人类启动等待的训练采样前缀，保留原完整验证并另存活动段验证，smoke仅验链路；ACT的resume_model_id只接同数据版本权重/pre/post/split，追加steps并累计TB步数，fresh optimizer，tests/test_training_continuation.py与test_image_statistics.py验收；ACT/SmolVLA可离线inference-jobs；本地加载不下载初始化权重；collector安装/回滚权限不变。
-
-## module: 整机RK3576 NPU后端（T00–T12开发中）
-- entry: `src/xr_lerobot/policy_backends.py`（平台侧纯stdlib协议）；tools/build_policy_probe_fixtures.py、tools/build_policy_rknn.py、tools/check_policy_backend.py、tools/benchmark_policy_backend.py、tools/probe_npu_environment.py
-- responsibility: backend枚举auto/torch/onnx_cpu/rknn解析（显式rknn缺制品/target不符即失败禁止静默回CPU）、backend_variants制品schema校验、观测时间质量分级；fixture构建(与训练评估同口径1045/865+FP32参考+PNG物化sha256)、ONNX→RKNN两段转换(导出段.venv-lerobot/转换段.venv-npu-convert，源SEALED只读)、后端精度/不变性对照(AC-05: 关节≤0.5°/爪≤0.02/无NaN/分类无新翻转；AC-06: 右侧扰动逐位不变)、板端只读环境探针；benchmark_policy_backend.py为AC-09/10性能基准(预热50+次数/时长模式,P50/P95/P99/max/丢弃率+RSS/温度/频率,fixture输入并标注非真实观测)
-- data: 模型包backend_variants扩展、fixture manifest(来源/拆分/散列)、precision报告、environment.json
-- depends: .venv-npu-convert(rknn-toolkit2==2.3.2对齐板端Lite2)；板端rknnlite 2.3.2/rknpu0.9.8；live_policy_worker现有Torch/ONNX路径不动
-- notes: docs/agent-tasks/onboard-rk3576-npu/{plan,handoff,progress}.md为开发合同；do_quantization=False≠全图FP32/全NPU，算子落点以conversion.log为准；local-policy-jobs的velocity硬编码.1745待T05/T07接线修正
 
 ## module: 制品与动作合同
 - policy: policy_schema.py定义14+2维、两爪有效性、ACT检查点schema；底层Driver1仍14轴。

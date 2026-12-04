@@ -13,7 +13,6 @@ let hydrated=false
 let revision=0
 let timer:ReturnType<typeof setInterval>|null=null
 const isTrainer=computed(()=>identity.value.role==='trainer')
-const onJetson=computed(()=>!isTrainer.value && identity.value.inference_backend==='jetson')
 const chosen=computed(()=>models.value.find(m=>m.episode_id===model.value)||null)
 const active=computed(()=>!!job.value&&!['SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(job.value!.state))
 const sampleModel=(m:Item)=>String(m.robot_model||'').startsWith('synthetic')||String(m.policy||'').endsWith('smoke')
@@ -112,8 +111,8 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
 </script>
 
 <template><section class="panel">
-  <div class="section-title"><h3>运行模型</h3><span class="pill">{{isTrainer?'本机推理 · 整机执行':onJetson?'整机执行 · 计算板推理':'整机执行 · 本机推理'}}</span></div>
-  <p class="muted">{{isTrainer?'相机观测与执行在整机，推理在本机，页面显示实际观测与推理耗时。':onJetson?'相机、执行和这个窗口仍在整机，推理在计算板。日志和耗时显示在原监控窗。':'整机加载模型在本机完成观测与推理，不依赖训练端在线。'}}启动后持续运行，直到按下"停止运行"。新的真机任务使用运动中持续观测与推理、每块16点交接；先恢复升降与头部，再从当前位置就近接入已录作业轨迹。持续运行不代表自动识别每轮完成；需要下一轮时，停止后重新启动回到示教起点。</p>
+  <div class="section-title"><h3>运行模型</h3><span class="pill">{{isTrainer?'本机推理 · 有线执行':'整机执行 · 本机推理'}}</span></div>
+  <p class="muted">{{isTrainer?'相机观测与执行在整机，推理在示教机，经有线把角度发给整机。':'整机在本机完成观测与推理。'}}启动后持续运行，直到按下"停止运行"。新的真机任务使用运动中持续观测与推理、每块16点交接；先恢复升降与头部，再从当前位置就近接入已录作业轨迹。持续运行不代表自动识别每轮完成；需要下一轮时，停止后重新启动回到示教起点。</p>
   <div class="form-row">
     <label v-if="isTrainer">目标整机<select v-model="target" :disabled="active">
       <option value="" disabled>选择已配对整机</option>

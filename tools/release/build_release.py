@@ -80,7 +80,6 @@ def build_base(stage, arch, profile, scratch, ui):
     # and experimental tools are separate from the installed program.
     for name in ('active_state_processor', 'act_workflow', 'dataset_stats', 'driver_bridge', 'export_demonstrations',
                  'import_dataset_archive',
-                 'jetson_inference_service', 'jetson_install', 'jetson_policy_bridge',
                  'live_policy_worker', 'metrics_to_tb', 'ml_runtime', 'ml_worker',
                  'official_dataset_validate', 'official_ml_worker', 'official_policy_worker',
                  'official_runtime_probe', 'official_session_runtime', 'official_stop', 'official_worker',

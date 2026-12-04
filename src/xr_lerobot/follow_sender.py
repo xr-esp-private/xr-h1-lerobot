@@ -6,7 +6,6 @@ import os
 import select
 import subprocess
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor,TimeoutError as FutureTimeout
 import httpx
@@ -272,59 +271,19 @@ class LivePolicy:
         source_info=p.var/'datasets'/metadata.get('dataset_id','unknown')/'lerobot/meta/info.json'
         if self.policy_fps is None and source_info.exists():self.policy_fps=json.loads(source_info.read_text()).get('fps')
         log=p.var/'jobs'/job['id']/'policy.log';log.parent.mkdir(exist_ok=True)
-        # 后端选择(plan 5.1)：API校验过的显式枚举透传worker；rknn=split变体需
-        # rknnlite(整机系统python)+onnxruntime(var/onboard-npu/ort-libs注入PYTHONPATH)。
         backend=job['spec'].get('backend','auto')
-        if backend not in ('auto','torch','onnx_cpu','rknn'):raise ValueError('未知策略后端: '+str(backend))
-        interpreter=str(official_python())
-        env={**os.environ,'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONUNBUFFERED':'1'}
-        if backend=='rknn':
-            interpreter=os.environ.get('XR_SPLIT_PYTHON','/usr/bin/python3')
-            extra=str(p.root/'var/onboard-npu/ort-libs')
-            env['PYTHONPATH']=os.pathsep.join(filter(None,[extra,os.environ.get('PYTHONPATH','')]))
-        env['XR_POLICY_BACKEND']=backend
-        from .jetson_inference import bridge_command
-        bridged=bridge_command(p, model)
-        if bridged:
-            argv,extra=bridged
-            env.update(extra)
-        else:
-            argv=[interpreter,
-                str(p.root/'tools/live_policy_worker.py'),str(model/'checkpoint/policy')]
-            # 2026-11-03 现场定稿:整机RK3576为大小核(大核A72 cpu4-7)——实测CPU争抢
-            # 下推理耗时约翻倍(12.3s vs 空载5.8s)。推理进程绑大核,线程数=大核数。
-            try:
-                if p.config.get('role')=='collector':
-                    from pathlib import Path as _Path
-                    freqs={}
-                    for entry in _Path('/sys/devices/system/cpu').glob('cpu[0-9]*/cpufreq/cpuinfo_max_freq'):
-                        cpu=entry.parent.parent.name.removeprefix('cpu')
-                        if cpu.isdigit():freqs[cpu]=int(entry.read_text().strip())
-                    big=sorted(c for c,f in freqs.items() if f==max(freqs.values()))
-                    if 1<len(big)<=8:
-                        argv=['taskset','-c',','.join(big)]+argv
-                        env['XR_ML_THREADS']=str(len(big))
-            except Exception:
-                pass
+        if backend not in ('auto','torch','onnx_cpu'):raise ValueError('未知策略后端: '+str(backend))
+        env={**os.environ,'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONUNBUFFERED':'1','XR_POLICY_BACKEND':backend}
+        argv=[str(official_python()),str(p.root/'tools/live_policy_worker.py'),str(model/'checkpoint/policy')]
         self.log=log.open('a');self.proc=subprocess.Popen(argv,cwd=p.root,
-            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE if bridged else self.log,
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.log,
             text=True,bufsize=1,start_new_session=True,env=env)
-        if bridged:
-            threading.Thread(target=self._relay_log,daemon=True).start()
         p.processes[job['id']]=self.proc
         try:
             ready=self.read(120)
             if ready.get('ready') is not True:raise ValueError('策略加载失败')
             self.info=ready
         except Exception:self.close();raise
-    def _relay_log(self):
-        stream=self.proc.stderr
-        if stream is None:return
-        for line in stream:
-            text=line.rstrip()
-            if not text:continue
-            self.log.write(text+'\n');self.log.flush()
-            log(self.p,self.job['id'],text)
     def read(self,timeout):
         deadline=time.monotonic()+timeout
         while time.monotonic()<deadline:

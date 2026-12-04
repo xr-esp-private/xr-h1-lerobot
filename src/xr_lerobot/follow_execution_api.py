@@ -33,7 +33,7 @@ class FollowJob(BaseModel):
     start_mode:str='absolute'
     purpose:str='record'
     velocity_mode:str='constant'
-    backend:Literal['auto','torch','onnx_cpu','rknn']='auto'
+    backend:Literal['auto','torch','onnx_cpu']='auto'
     transport:str='http'
     continuous:bool=False
     speed_mode:str='limited'
@@ -423,12 +423,11 @@ def register(app,p,collector,trainer):
         fps=float(body.get('fps',5));ttl=int(body.get('ttl_ms',1000))
         if not 1<=fps<=5 or not 100<=ttl<=1000:raise ValueError('频率/TTL超出范围')
         if ttl<=1000/fps+100:raise ValueError('策略发送间隔需小于TTL并留出网络余量')
-        # plan 10.2:首轮NPU对照需velocity 0.05实际透传——替换旧硬编码.1745，默认保持兼容
         velocity=body.get('velocity',.1745329252)
         if isinstance(velocity,bool) or not isinstance(velocity,(int,float)) or not .01745329252<=float(velocity)<=.1745329252:
             raise ValueError('速度需为0.01745~0.17453 rad/s数值')
         backend=body.get('backend','auto')
-        if backend not in ('auto','torch','onnx_cpu','rknn'):raise ValueError('策略后端需为auto/torch/onnx_cpu/rknn')
+        if backend not in ('auto','torch','onnx_cpu'):raise ValueError('策略后端需为auto/torch/onnx_cpu')
         task=body.get('task') or manifest.get('dataset_task') or '整机本地策略运行'
         if not isinstance(task,str) or not 1<=len(task)<=500:raise ValueError('任务文本长度错误')
         cameras=body.get('cameras')
