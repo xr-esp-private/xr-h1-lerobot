@@ -6,7 +6,7 @@
 - entry: install.sh；tools/setup.py；tools/install_ml.py；tools/service.py；src/xr_lerobot/configuration.py。
 - data: config/default.json→config/local.json；官方~/.venvs/h1-lerobot；用户服务xr-lerobot。
 - release: .github/workflows/release.yml→tools/build_release.py白名单包；release.json记录标签与提交。
-- docs: DEPLOY.md；docs/configuration.md。
+- docs: DEPLOY.md；docs/configuration.md；docs/releases.md。
 
 ## 平台与任务
 - entry: src/xr_lerobot/{cli,app,core,job_management,log_stream,upgrade}.py。
@@ -50,6 +50,6 @@
 - shared: RecordGroup、DatasetBatchDelete、dataset-batch/time、CameraMjpeg、mjpeg、training-metrics。
 
 ## 当前文档与验证
-- docs: docs/README.md；docs/architecture.md；docs/configuration.md；docs/handheld-capture-guide.md。
+- docs: docs/README.md；架构/配置/示教/USB/训练/排查/发布各独立现行手册。
 - tests: tests/test_workstation_install.py、test_wired_teleop.py及示教、数据、训练回归；frontend/tests。
-- history: docs/history保留旧设计/排查/验收；不覆盖当前架构与现场验证限制。
+- history: 已移除旧course、docs历史/交接/任务目录与根问题清单，按Git历史追溯；.ai保留内部工程记忆。有线跟随ELF合同和现场验收边界保留在docs/wired-follow-timing.md。

@@ -1,4 +1,4 @@
-# 单独映射示教串口
+# 左右 USB 绑定
 
 `tools/map_leader_serial.py` 只依赖 Linux 的 Python 3 标准库，可以单独复制运行，不需要网页、ROS 或 LeRobot 环境。它不打开串口、不发送查询或电机控制、不重启服务。
 
@@ -16,12 +16,13 @@ USB 绑定助手随主安装和升级自动配置，无需单独运行脚本。�
 
 在示教机终端执行：
 
+在项目安装目录执行：
+
 ```bash
-cd ~/leader-serial-mapping
-sudo python3 map_leader_serial.py
+sudo python3 tools/map_leader_serial.py
 ```
 
-仓库内则执行 `sudo python3 tools/map_leader_serial.py`。不带参数默认进入交互向导：
+也可以单独复制 `tools/map_leader_serial.py` 使用。不带参数默认进入交互向导：
 
 1. 先停止示教/采集并承托双臂。拔掉两臂 USB，按回车，工具检查是否已拔干净；Hub 可以保留。
 2. 只插左臂，按回车，工具自动识别并记住左臂位置。没有设备或插入多个时会要求重试。

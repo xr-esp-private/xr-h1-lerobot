@@ -1,7 +1,7 @@
 # Active Context
 
-- current: 2026-12-07 GitHub Action与Release验包并发布测试版本；用户要求公开安装脚本一键安装，不依赖用户端gh。
-- status: awaiting-confirmation；测试Release已实际发布，GitHub Action成功，公开产物已下载验包并核对校验和。待用户安装测试；此前USB/调姿实机效果同样仍待确认，不写journal/progress为实机解决。
+- current: 2026-12-07 在main开发，更新README及现行文档，删除旧问题清单和已退休的课程/历史/交接/任务文档。
+- status: awaiting-confirmation；文档整理、链接/语法检查和独立审核已完成，待用户审阅。此前测试Release安装及USB/调姿实机效果仍待用户验证，不写journal/progress为实机解决。
 - authorization: 用户确认双臂已承托且结束任务，允许安装重启；后续明确继续完成标准升级。当前升级只作用于3.204，不重启整机原厂驱动，不自动USB连接/补偿/回零/示教运动；凭据不记入文件。
 - running: 3.204 ~/xr-h1-lerobot-run；实例1c2480067c3d9c886d6ddba041a60960，官方Python不变，NoNewPrivileges=yes。
 - pose-fix: leader/calibration.py.native_mirror_gains只按标定版本、归档及方向/比例证据取左右参数，不再比较当前/姿态USB路径；归档内部证据一致性仍校验。handheld_capture调用同步。现场双侧6轴归档读取通过；标定/姿态/配置记录哈希不变。镜像补丁备份~/deploy-backups/mirror-usb-reuse-20261207-1796612286014150685。
@@ -11,9 +11,9 @@
 - field-check: 标准service.py install已实际完成助手配置和网页重启；root副本uid0/mode0644，socket active且真实probe ready/protocol1，API serial-binding ready=true/IDLE，网页已提供index-CNcdMy2U.js，含顶部面板和引导。重启后arms={}、采集DISABLED；本轮未代用户实际重新映射。
 - preservation: 本机local.json、全部标定JSON及DB中leader/leader-profile记录升级前后完全一致。备份~/deploy-backups/web-usb-binding-20261207-1796625580068362602；证据var/checks/web-usb-binding-20261207/{manifest,deployment-receipt}.json。
 - validation: 本轮相关154项通过，前端构建通过，独立review两轮修正后通过，系统unit语法检查通过，socket隔离进程/UID拒绝/硬截止/插拔状态机/主安装先配置助手均覆盖。全量曾589 passed/3 failed/12 skipped，3个策略实时调度测试失败；单独复测8 passed/1 failed（慢反馈watchdog用例仍失败），涉及follow_sender/follow_execution/policy模块哈希与本轮改动前现场一致，本轮未改策略实现，不能宣称全量通过。
-- next: 用户刷新网页，从最顶部“左右 USB 绑定”按提示操作，确认无需填写串口号且左右正确；连接后复测换口调姿保存。确认后才写journal/progress。
+- next: 用户审阅main上的新版README及文档；此前现场还需按顶部USB向导验证左右绑定、连接后复测换口调姿保存和高速跟随。用户确认后才写journal/progress。
 - inherited-fast-follow: 前一轮已部署目标连续步差限幅、12ms消费窗口、去双重节拍/无效速度、hold冻结已发角修复。原厂100Hz/timeout.2s/step.1rad，步差比较上一成功目标而非实测角。577/12软件检查通过，但高速摆动/反向/保存保持现场手感仍待确认；证据docs/wired-follow-timing.md和var/checks/wired-follow-timing-20261207/，不擅自标完成。
-- context: 单机精简与本轮所有代码均在未提交工作树，未commit/push。用户已清除旧goal，不自动推进其他目标。机器人管理Wi-Fi3.36、有线10.42.0.2；连接状态按实时只读核验，不沿用旧ready结论。
+- context: 单机精简及本轮功能代码已提交、发布并合入GitHub main，当前文档清理也在main开发。用户已清除旧goal，不自动推进其他目标。机器人管理Wi-Fi3.36、有线10.42.0.2；连接状态按实时只读核验，不沿用旧ready结论。
 - history: 更早记录在archive/active-before-web-usb-20261207.md、active-before-20261207.md及active-before-20261207之前所链接历史。旧“实测角接受窗”推断已被匹配ELF证据纠正。
 
 - layout-followup: 用户截图指出确认框居中错位；已修复继承label column样式，改横向确认项与同排操作按钮，统一卡片内边距和收紧间距，窄屏改上下堆叠。纯静态资产已更新到现场，无服务重启；桌面1440浏览器截图及computed布局检查通过，390窄屏computed布局无横向溢出。当前assets/index-bRZzs14G.js、index-cZYK8baP.css，备份~/deploy-backups/usb-layout-20261207-1796625855577028926。未代用户点击运动或绑定。
@@ -23,3 +23,6 @@
 - release-evidence: 拟发布提交干净worktree /home/ceoifung/work/xr-h1-project/workspace/xr-h1-release-check-20261207 中npm ci/build和32项发布/安装测试通过；解包API导入与原生Core编译通过。实际GitHub安装包125文件/5131875 bytes，SHA256=1943c8761ea77a2573e49c0e30c61ef303d07ea8db080cd4e1541d0ad6d5b4d6；敏感/状态目录条目0，SHA256SUMS核验通过，release.json版本和提交正确。证据var/checks/published-release-20261207/{verification.json,archive-files.txt,SHA256SUMS}及clean worktree var/release/audit.json。用户端公开curl安装脚本即可，不依赖gh；测试版须使用固定tag URL并传--tag。
 
 - main-integration: 按用户要求，将已通过干净检出验包及GitHub Actions的发布分支codex/workstation-release-20261207（41a6127）快进合入main，无冲突、无代码重写；额外仅更新本条上下文记录。测试Release标签仍指向已验证的ba191b6，实际机械臂验证仍待用户确认。
+
+- docs-cleanup: 用户要求保持本地main并更新最新文档、删除根已发现问题.md。删除82个Git跟踪的旧课程/资源、docs/history、handoff-archive、agent-tasks和问题清单；旧内容由Git历史追溯，.ai工程历史保留。README/DEPLOY明确当前只有测试预发行、使用固定tag URL+--tag而非不可用的latest；补训练/排查/发布手册和索引，docs现保留9份手册。更新USB网页先左后右、主安装含助手、姿态不绑定旧USB路径、模型设备配置与ACT续训API真实边界、数据迁移和回退。修正.ai FAQ及路由以免继续引用已删除组件。install.sh只改help文字，不改安装逻辑。
+- docs-validation: 12个当前入口/手册、37个相对链接均通过，失效课程/历史路径引用为0，bash -n和git diff --check通过，独立审核的两处训练流程描述已修正后复核通过。本轮未跑无关全量测试、未部署或重启现场、未更改测试Release标签。文档效果awaiting用户审阅。

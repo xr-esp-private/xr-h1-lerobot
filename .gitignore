@@ -1,7 +1,7 @@
 .venv*/
 var/
 vendor/lerobot/
-frontend/node_modules/
+node_modules/
 __pycache__/
 .pytest_cache/
 *.egg-info/
@@ -9,5 +9,5 @@ config/local.json
 dist/
 config/xr-lerobot.service
 .env*
-.vitepress/cache/
-.vitepress/dist/
+**/.vitepress/cache/
+**/.vitepress/dist/

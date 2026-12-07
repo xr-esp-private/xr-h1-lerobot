@@ -17,10 +17,11 @@ usage() {
 用法：install.sh [--tag <标签>] [--dest <目录>] [--local] [--no-service]
 
 先完成官方安装（存在 ~/.venvs/h1-lerobot，或已 source ~/h1_env.sh）。
-默认下载 GitHub 上最新标签的安装包，解到 ~/xr-h1-lerobot，装进官方环境并启动用户服务。
+默认下载 GitHub 上最新正式 Release 的安装包，解到 ~/xr-h1-lerobot，装进官方环境并启动用户服务。
+测试预发行版须下载对应标签的 install.sh，并传 --tag 指定该版本。
 安装服务时一并配置网页 USB 绑定，按提示输入一次本机 sudo 密码即可。
 
-  --tag v1.2.3   安装指定标签，不写则用最新标签
+  --tag v1.2.3   安装指定标签，不写则用最新正式 Release
   --dest DIR     解压目录，默认 ~/xr-h1-lerobot
   --local        安装脚本所在的这份源码，不再下载
   --no-service   只安装包，不写 systemd、不启动

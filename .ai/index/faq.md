@@ -1,68 +1,51 @@
-# FAQ
+# 当前工程 FAQ
 
-> 初始化时依据已确认会话和源码整理；后续从journal蒸馏更新。单条不超过10行。
+按当前单机代码定位，历史结论由 Git 和 `.ai/memory/` 追溯。不要将已删除的双机组件或旧课程作为现行实现。
 
-## Q: 怎么区分训练端和采集端？
-- A: core读取角色模板与config/local.json；role=trainer/collector。发现公告携带角色，配对和API继续校验。GPU决定训练设备，不决定角色。
-- files: src/xr_lerobot/core.py、discovery.py、app.py；config/trainer.json、collector.json。
-- since: 2026-10-15初始化审计。
+## 是否区分采集端和训练端？
 
-## Q: 示教机械臂和整机用什么接口互通？
-- A: PC USB-CAN读6电机+官方手持输入；映射成逻辑rad，通过签名ROS2目标流到H1，H1持久D-Bus桥调用Driver1。HTTP用于网页与会话启停。
-- files: leader/reader.py、leader/transport.py、ros_transport.py、follow_sender.py、tools/driver_bridge.py（Python路径均位于src/xr_lerobot）。
-- since: 2026-10-15双臂实时修复。
+不区分。示教、采集、数据管理、训练和模型运行都在示教机；整机只运行原厂ROS驱动。
 
-## Q: 训练模型输出角度怎么适配当前整机？
-- A: 反归一化后按JOINT_NAMES重排成左7+右7绝对逻辑rad，匹配H1标定哈希；Driver1完成电机方向/零偏/比例换算。合成模型不能当真机专家模型。
-- files: src/xr_lerobot/action_adapter.py、follow_sender.py；tools/live_policy_worker.py；docs/follow-execution.md。
-- since: 2026-10-15初始化审计。
+- files: src/xr_lerobot/configuration.py、app.py；docs/architecture.md。
 
-## Q: 示教臂零位、方向与J7在哪里改？
-- A: 零位/方向/比例属于示教适配，不改H1标定。向导负责操作；J7在映射里可hold，官方ADC/JOY来源在handheld。回零只到已记录J1–J6参考。
-- files: src/xr_lerobot/leader/{calibration,alignment,mapping,homing,handheld}.py；frontend/src/LeaderSetupWizard.vue、LeaderMappingMode.vue。
-- since: 2026-10-15初始化审计。
+## 安装是否需要另一套Python或用户安装gh？
 
-## Q: 双臂ROS2确认中断、跟随一卡一卡，先看哪里？
-- A: 先看最新job/session和接收Hz、ACK年龄/序号；确认两端wire2与decode_errors。源速度跟随使用异步审计和native40ms插补。软件压测通过不代表实物手感通过。
-- files: docs/rt-follow-fix.md；src/xr_lerobot/{ros_transport,follow_sender,follow_execution,follow_audit}.py；相邻xr-h1-ros2/src/xr_arm_driver。
-- since: 2026-10-15-dual-arm-realtime.md。
+用户通过公开Release的install.sh安装进官方H1环境，不升级官方torch/torchvision/lerobot。用户端不需要gh。预发行版必须用对应tag的完整下载URL并传--tag；latest只包含正式发布。
 
-## Q: CPU电脑可以训练VLA吗？5步代表什么？
-- A: 支持auto降级CPU；5步是5次优化器更新的样例链路验收，不是训练5个完整数据集，也不代表真实任务已经学会。
-- files: tools/ml_runtime.py、smolvla_worker.py、ml_worker.py；docs/auto-training.md、cpu-validation.md。
-- since: 2026-10-15初始化审计。
+- files: install.sh、tools/{setup,install_ml,service}.py；DEPLOY.md、docs/releases.md。
 
-## Q: 工作台连接、首次方向和夹爪标定在哪里？
-- A: 示教工作台直接连接左右USB及目标整机；首次对接按零位→关节方向→夹爪张合→保存走完。仅夹爪维护可用同向导快捷入口，未保存修改必须保存或放弃。
-- files: frontend/src/LeaderPage.vue、LeaderSetupWizard.vue、GripperCalibration.vue；docs/ui-implementation-20261016.md。
-- since: 2026-10-16用户纠正后实施。
+## 网页如何绑定左右USB？
 
-## Q: 保存单侧或切换J7为什么会影响另一侧夹爪？
-- A: 曾有配置整段替换缺陷；现在单侧gripper更新合并另一侧，关节/J7更新保留grippers，停用保留合法端点。排查时对比保存前后的mapping并复现API，不只看按钮成功提示。
-- files: src/xr_lerobot/leader_api.py；tests/test_ui_workflow.py。
-- since: 2026-10-16夹爪与网页问题蒸馏。
+工作台顶部引导拔两侧、只插左臂、再插右臂；不按tty编号或重复序列号猜左右。root拥有的受限socket助手随标准服务安装，网页保持普通用户权限。
 
-## Q: 示教臂回0太慢，提速后又报超速怎么办？
-- A: 回零目标默认/上限10°/s，实际20°/s保护独立保留。启动有1秒平滑加速；失败看home fault的轴号、速度、阶段与反馈年龄，不能提高保护阈值或以FakeTransport结果证明实物已解决。
-- files: src/xr_lerobot/leader/homing.py；tests/test_leader_homing.py；journal/2026-10-16-home-startup-overspeed.md。
-- since: 2026-10-23蒸馏两条回零现场记录。
+- files: frontend/src/LeaderUsbBinding.vue；leader/serial_binding.py；tools/{map_leader_serial,leader_usb_helper,install_usb_mapping}.py。
 
-## archived
-<!-- 过时条目移至此处 -->
+## 换USB口为什么不应让姿态和标定失效？
 
+操作者确认的物理左右臂是复用依据；旧USB路径仅作记录。镜像仍校验标定版本、归档与内部方向/比例证据，回零运行仍校验当次预览和连接。
 
-## Q: 整机拒绝 stream_start_misaligned 是什么？
-- 开流时起点须在软限位内且与当前角度差≤0.05rad；钳位语义上线后限位外可开流(见D016，需托臂发布)。
-- files: xr-h1-ros2/src/xr_arm_driver/src/driver_daemon.cpp
+- files: src/xr_lerobot/leader/{reader,calibration,homing}.py；capture_pose.py；handheld_capture.py。
 
-## Q: 示教臂"电机状态异常"哪里来？
-- homing.guard_sample: status∉{0,1}=驱动器自报故障码(受力对抗触发,硬件保护)；或入口initial校验要求失能而电机仍受力(僵尸使能,入口需自动失能)。
-- files: src/xr_lerobot/leader/homing.py, handheld_capture.release_zombie_motors/trajectory_test
+## 快速摆动不同步先看哪里？
 
-## Q: 回放一卡一卡/中途超时停住？
-- 卡=按0.2s跳台阶(已改相邻点线性插值)；超时=目标匀速自走拉大执行误差触发0.15rad漂移FAULT(已改反馈跟步:误差≥0.1暂停推进)。
-- files: src/xr_lerobot/leader/capture_hold.py tick RETURNING
+原厂位置流只接收每侧7轴位置，无速度前馈；步差比较上一成功发送目标而非实测角。看请求角、发布角、实测反馈、输入年龄、限幅和发布间隔；软件测试不证明实机手感。
 
-## Q: robot-link显示ros_ready=false可信吗？
-- 示教臂未就绪时该接口走兜底(round_trip_ms=0)根本没测链路；CLI `ros2 topic pub --once`短超时可能未发出。诊断先用round_trip_ms判断是否走了真实路径。
-- files: src/xr_lerobot/teleop_link.py
+- files: tools/ros/{wired_position,teleop_ros_worker}.py；src/xr_lerobot/{follow_sender,wired_teleop}.py；docs/wired-follow-timing.md。
+
+## 训练设备与历史数据合同怎么处理？
+
+auto/cpu/cuda只选择训练设备。旧数据和模型保留原engine、维度及关节/角度合同，不能靠重命名标签转换；检查任务日志、数据集和依赖资源后再处理错误。
+
+- files: tools/{ml_runtime,ml_worker,smolvla_worker}.py；src/xr_lerobot/{training,official_contract,official_training}.py；docs/training.md。
+
+## 标定和夹爪相关功能在哪？
+
+按键、夹爪在示教工作台维护；关节适配和J7来源在leader模块。单侧保存应合并另一侧配置，关节映射更新应保留grippers。故障、停止和反馈保护不得被普通配置修改绕过。
+
+- files: frontend/src/{LeaderPage,HandheldButtonCalibration,GripperCalibration}.vue；src/xr_lerobot/leader_api.py、leader/{calibration,mapping,handheld,capture_hold}.py。
+
+## 文档与打包入口是什么？
+
+用户入口README和docs/README；开发路由code-map。Release Action按tag触发、白名单打包，排除var、本机配置、环境、密钥和产物；安装包自带release.json版本回执。
+
+- files: .github/workflows/release.yml；tools/build_release.py；tests/{test_workstation_install,test_release_install_script}.py；docs/releases.md。

@@ -1,12 +1,17 @@
 # 文档索引
 
-日常使用和维护以以下文档为准：
+这些文档对应当前 `main` 的单机有线架构。可安装测试版本为 [v0.2.0-test.20261207.1](https://github.com/xr-esp-private/xr-h1-lerobot/releases/tag/v0.2.0-test.20261207.1)，具体版本范围见各发布页。
 
-- [安装、升级与服务](../DEPLOY.md)
-- [架构与模块边界](architecture.md)
-- [单机配置与旧配置迁移](configuration.md)
-- [有线示教采集](handheld-capture-guide.md)
-- [单独映射示教串口](leader-serial-mapping.md)
-- [跟随时序与原厂驱动合同](wired-follow-timing.md)
+| 文档 | 内容 |
+| --- | --- |
+| [安装与升级](../DEPLOY.md) | Release 一键安装、源码开发、服务管理、迁移与回退 |
+| [示教采集](handheld-capture-guide.md) | 绑定、调姿、保存姿态、录制和回程 |
+| [左右 USB 绑定](leader-serial-mapping.md) | 网页插拔向导、独立工具、映射与标定的关系 |
+| [训练流程](training.md) | 本机数据导出、ACT/SmolVLA、模型检查与运行 |
+| [配置说明](configuration.md) | 官方环境、有线地址、网卡和实体执行配置 |
+| [排查指南](troubleshooting.md) | 串口消失、助手未就绪、有线反馈与姿态问题 |
+| [架构](architecture.md) | 网页、USB、ROS、训练进程及本机数据职责 |
+| [发布说明](releases.md) | 标签、Actions、白名单、校验和与版本回执 |
+| [有线跟随合同](wired-follow-timing.md) | 原厂位置流、步差限幅、时序和验证边界 |
 
-`history/`保存历史设计、排查、训练实验和验收记录，保留其原始结论与限制，不作为当前部署手册。`agent-tasks/`中的旧官方CLI方案也仅为历史方案，当前仍采用自有示教界面和采集流程。
+旧双机课程、交接快照、过期任务计划和已完成问题清单已移除，需追溯时查看 Git 历史。后续修改应更新对应现行文档，避免新增重复的部署手册或长期保留“已解决问题”清单。
