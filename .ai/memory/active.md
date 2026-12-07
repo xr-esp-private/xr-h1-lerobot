@@ -1,7 +1,7 @@
 # Active Context
 
 - current: 2026-12-07 GitHub Action与Release验包并发布测试版本；用户要求公开安装脚本一键安装，不依赖用户端gh。
-- status: in-progress；发布修复和32项打包/安装测试通过，待拟发布提交干净检出构建、验包和真实Actions成功。此前USB/调姿实机效果仍awaiting-confirmation。
+- status: awaiting-confirmation；测试Release已实际发布，GitHub Action成功，公开产物已下载验包并核对校验和。待用户安装测试；此前USB/调姿实机效果同样仍待确认，不写journal/progress为实机解决。
 - authorization: 用户确认双臂已承托且结束任务，允许安装重启；后续明确继续完成标准升级。当前升级只作用于3.204，不重启整机原厂驱动，不自动USB连接/补偿/回零/示教运动；凭据不记入文件。
 - running: 3.204 ~/xr-h1-lerobot-run；实例1c2480067c3d9c886d6ddba041a60960，官方Python不变，NoNewPrivileges=yes。
 - pose-fix: leader/calibration.py.native_mirror_gains只按标定版本、归档及方向/比例证据取左右参数，不再比较当前/姿态USB路径；归档内部证据一致性仍校验。handheld_capture调用同步。现场双侧6轴归档读取通过；标定/姿态/配置记录哈希不变。镜像补丁备份~/deploy-backups/mirror-usb-reuse-20261207-1796612286014150685。
@@ -18,3 +18,6 @@
 
 - layout-followup: 用户截图指出确认框居中错位；已修复继承label column样式，改横向确认项与同排操作按钮，统一卡片内边距和收紧间距，窄屏改上下堆叠。纯静态资产已更新到现场，无服务重启；桌面1440浏览器截图及computed布局检查通过，390窄屏computed布局无横向溢出。当前assets/index-bRZzs14G.js、index-cZYK8baP.css，备份~/deploy-backups/usb-layout-20261207-1796625855577028926。未代用户点击运动或绑定。
 - release-prep: release.yml已修测试tag预发行且latest=false、说明固定tagcurl安装并传--tag；Python3.12和32项CI验收、SHA256SUMS。install.sh --dest改临时解包再安全移动，避免覆盖同父目录已有正式安装；白名单加敏感/状态路径禁入及必需helper文件。将完整已授权单机精简和本轮修改提交到codex发布分支，干净检出验证后发布测试tag，用户端只需curl安装脚本，不需要gh。高置信凭据模式扫描无命中；不把var/和缓存提交。
+
+- release-published: v0.2.0-test.20261207.1，源码提交ba191b6b358fac8b3c29e48d729901a5d0f2b047，源分支codex/workstation-release-20261207。Actions run47768145190已success；Release为prerelease且不替换latest。用户明确授权推送及发布，已执行；未合并/改写main。Git全局https下载代理会阻塞push，本轮用带用户名的直接GitHub HTTPS URL绕过，不改用户全局配置。
+- release-evidence: 拟发布提交干净worktree /home/ceoifung/work/xr-h1-project/workspace/xr-h1-release-check-20261207 中npm ci/build和32项发布/安装测试通过；解包API导入与原生Core编译通过。实际GitHub安装包125文件/5131875 bytes，SHA256=1943c8761ea77a2573e49c0e30c61ef303d07ea8db080cd4e1541d0ad6d5b4d6；敏感/状态目录条目0，SHA256SUMS核验通过，release.json版本和提交正确。证据var/checks/published-release-20261207/{verification.json,archive-files.txt,SHA256SUMS}及clean worktree var/release/audit.json。用户端公开curl安装脚本即可，不依赖gh；测试版须使用固定tag URL并传--tag。
