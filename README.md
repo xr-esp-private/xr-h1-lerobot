@@ -4,11 +4,11 @@
 
 整机只需运行原厂驱动，无需安装本项目。平台使用官方 H1 Python 环境，不新建运行环境，也不升级官方的 `torch`、`torchvision`、`lerobot`。
 
-## 当前版本
+## 发布版本
 
-可安装版本：[v0.2.0-test.20261207.1](https://github.com/xr-esp-private/xr-h1-lerobot/releases/tag/v0.2.0-test.20261207.1)（测试预发行版，2026-12-07）。[Release Action](https://github.com/xr-esp-private/xr-h1-lerobot/actions/runs/47768145190) 已成功，公开安装包已下载验包并核对 SHA256。
+查看 [最新正式版本](https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest) 或 [全部版本](https://github.com/xr-esp-private/xr-h1-lerobot/releases)。下面的安装入口始终下载最新正式版，无需随版本修改命令。
 
-当前尚无正式 Release，`releases/latest` 不包含这个测试版。安装请使用下面的完整版本链接。
+测试预发行版不进入默认安装入口，需要通过对应发布页指定标签安装。
 
 ## 一键安装
 
@@ -17,7 +17,7 @@
 结束示教、采集和训练，将双臂稳固承托后执行：
 
 ```bash
-curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/download/v0.2.0-test.20261207.1/install.sh | bash -s -- --tag v0.2.0-test.20261207.1
+curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
 ```
 
 默认安装到 `~/xr-h1-lerobot`，配置用户服务并启动网页：`http://<示教机地址>:8092`。用户无需安装 Git、Node.js 或 GitHub CLI。安装时按提示输入本机 sudo 密码，左右 USB 绑定助手会随服务一并配置。

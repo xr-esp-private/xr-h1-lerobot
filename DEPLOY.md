@@ -7,10 +7,10 @@
 示教机需要 Linux/systemd、`curl`、`tar`、`g++` 和 sudo 权限。结束活动任务并承托双臂后执行：
 
 ```bash
-curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/download/v0.2.0-test.20261207.1/install.sh | bash -s -- --tag v0.2.0-test.20261207.1
+curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
 ```
 
-这是当前可用的测试预发行版。`releases/latest` 只指向正式发布，目前没有正式版可供该入口下载。以后选择其他版本时，应同时替换下载 URL 和 `--tag`，确保脚本与安装包来自同一 Release。
+该命令始终安装最新正式版本。`releases/latest` 不包含测试预发行版；需要安装指定版本时，从对应发布页下载该标签的 `install.sh` 并传入同一 `--tag`，确保脚本和安装包版本一致。
 
 默认目录为 `~/xr-h1-lerobot`，网页地址为 `http://<示教机地址>:8092`。安装器会配置并重启用户级 `xr-lerobot` 服务，USB 绑定助手一并安装或更新；按提示输入 sudo 密码，无需额外初始化。用户端不需要 GitHub CLI、Git 或 Node.js。
 

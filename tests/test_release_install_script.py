@@ -63,3 +63,13 @@ def test_release_installer_refuses_existing_destination_before_download(tmp_path
     assert result.returncode != 0
     assert not (tmp_path/'curl.log').exists()
     assert (target/'keep').read_text() == 'preserve'
+
+
+def test_default_installer_downloads_latest_stable_without_gh(tmp_path):
+    env = environment(tmp_path)
+    target = tmp_path/'latest install'
+    result = subprocess.run(['bash', str(ROOT/'install.sh'), '--dest', str(target),
+                             '--no-service'], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout+result.stderr
+    assert (target/'tools/setup.py').is_file()
+    assert 'releases/latest/download/xr-h1-lerobot-trainer.tar.gz' in (tmp_path/'curl.log').read_text()

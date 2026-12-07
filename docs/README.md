@@ -1,6 +1,6 @@
 # 文档索引
 
-这些文档对应当前 `main` 的单机有线架构。可安装测试版本为 [v0.2.0-test.20261207.1](https://github.com/xr-esp-private/xr-h1-lerobot/releases/tag/v0.2.0-test.20261207.1)，具体版本范围见各发布页。
+这些文档对应当前 `main` 的单机有线架构。安装入口始终使用 [最新正式版本](https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest)，具体变更和版本范围见 [发布列表](https://github.com/xr-esp-private/xr-h1-lerobot/releases)。
 
 | 文档 | 内容 |
 | --- | --- |

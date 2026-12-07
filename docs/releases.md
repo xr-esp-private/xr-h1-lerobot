@@ -2,11 +2,11 @@
 
 用户从 Release 下载并执行 `install.sh`，不需要 GitHub CLI、Git 或 Node.js。GitHub Actions 在发布端构建网页、生成安装包并上传资产。
 
-## 当前测试版
+## 正式版与默认安装入口
 
-[v0.2.0-test.20261207.1](https://github.com/xr-esp-private/xr-h1-lerobot/releases/tag/v0.2.0-test.20261207.1) 对应代码提交 `ba191b6b358fac8b3c29e48d729901a5d0f2b047`，已通过 [Release Action](https://github.com/xr-esp-private/xr-h1-lerobot/actions/runs/47768145190)。
+README和安装手册的默认命令始终使用 `releases/latest/download/install.sh`，脚本默认从最新正式Release下载安装包。正式版标签使用例如 `v0.2.0` 的形式，发布时设置 `prerelease=false` 和 `latest=true`。
 
-该预发行版不替换 `latest`。当前只有测试预发行版，安装需使用对应标签的脚本 URL 并传入相同 `--tag`，见 [README](../README.md)。`main` 上后续的文档修改不会改变已发布标签或安装包。
+测试预发行版使用例如 `v0.2.0-test.20261207.1` 的标签，不替换 `latest`。安装指定版本需使用对应标签的脚本URL并传入相同 `--tag`。`main` 上后续修改不会改变已发布标签或安装包。
 
 ## 安装包边界
 
@@ -42,7 +42,7 @@ python -m pytest tests/test_workstation_install.py tests/test_release_install_sc
 
 `.github/workflows/release.yml` 在推送标签时运行；仅推送 `main` 不会发新版本。流程使用 Python 3.12、Node.js 22，执行构建、发布相关测试、白名单打包和校验和生成。
 
-标签含连字符时发布为预发行版并设置 `latest=false`，例如 `v0.2.0-test.20261207.2`。无连字符的正式版本标签按正式 Release 发布。选择未使用的版本号，并确认标签指向已验证提交，再推送标签。重试同一版本仅用于修复工作流失败，不用于悄悄替换不同代码。
+标签含连字符时发布为预发行版并设置 `latest=false`，例如 `v0.2.0-test.20261207.2`。无连字符的正式版本标签按正式Release发布并设为latest。选择未使用的版本号，并确认标签指向已验证提交，再推送标签。重试同一版本仅用于修复工作流失败，不用于悄悄替换不同代码。
 
 每次 Release 上传：
 
@@ -50,4 +50,4 @@ python -m pytest tests/test_workstation_install.py tests/test_release_install_sc
 - `install.sh`：用户的一键安装入口。
 - `SHA256SUMS`：两项安装资产的 SHA256。
 
-上传后，从公开 Release 重新下载安装资产，核对 `SHA256SUMS`、包内目录以及 `release.json` 的标签和提交号。同步更新 README、DEPLOY 和文档索引中的当前版本及安装链接；正式版与预发行版的安装入口应明确区分。不要只凭工作流已触发就认定发布成功。
+上传后，从公开Release重新下载安装资产，核对 `SHA256SUMS`、包内目录以及 `release.json` 的标签和提交号。正式版还需确认 `/releases/latest` 指向本次发布，默认安装脚本能够下载；README、DEPLOY和文档索引始终保留latest入口，不随发版改成固定版本链接。不要只凭工作流已触发就认定发布成功。

@@ -1,7 +1,7 @@
 # Active Context
 
-- current: 2026-12-07 在main开发，更新README及现行文档，删除旧问题清单和已退休的课程/历史/交接/任务文档。
-- status: awaiting-confirmation；文档整理、链接/语法检查和独立审核已完成，待用户审阅。此前测试Release安装及USB/调姿实机效果仍待用户验证，不写journal/progress为实机解决。
+- current: 2026-12-07 彻底删除残留course、README永久latest入口、发布正式v0.2.0。
+- status: in-progress；course残留与latest默认安装已修，35项发布相关测试和前端构建通过，待干净提交验包、正式tag的Action成功及latest公开资产验证。此前USB/调姿实机效果仍待用户确认。
 - authorization: 用户确认双臂已承托且结束任务，允许安装重启；后续明确继续完成标准升级。当前升级只作用于3.204，不重启整机原厂驱动，不自动USB连接/补偿/回零/示教运动；凭据不记入文件。
 - running: 3.204 ~/xr-h1-lerobot-run；实例1c2480067c3d9c886d6ddba041a60960，官方Python不变，NoNewPrivileges=yes。
 - pose-fix: leader/calibration.py.native_mirror_gains只按标定版本、归档及方向/比例证据取左右参数，不再比较当前/姿态USB路径；归档内部证据一致性仍校验。handheld_capture调用同步。现场双侧6轴归档读取通过；标定/姿态/配置记录哈希不变。镜像补丁备份~/deploy-backups/mirror-usb-reuse-20261207-1796612286014150685。
@@ -26,3 +26,5 @@
 
 - docs-cleanup: 用户要求保持本地main并更新最新文档、删除根已发现问题.md。删除82个Git跟踪的旧课程/资源、docs/history、handoff-archive、agent-tasks和问题清单；旧内容由Git历史追溯，.ai工程历史保留。README/DEPLOY明确当前只有测试预发行、使用固定tag URL+--tag而非不可用的latest；补训练/排查/发布手册和索引，docs现保留9份手册。更新USB网页先左后右、主安装含助手、姿态不绑定旧USB路径、模型设备配置与ACT续训API真实边界、数据迁移和回退。修正.ai FAQ及路由以免继续引用已删除组件。install.sh只改help文字，不改安装逻辑。
 - docs-validation: 12个当前入口/手册、37个相对链接均通过，失效课程/历史路径引用为0，bash -n和git diff --check通过，独立审核的两处训练流程描述已修正后复核通过。本轮未跑无关全量测试、未部署或重启现场、未更改测试Release标签。文档效果awaiting用户审阅。
+
+- stable-release-prep: 上轮遗漏Git跟踪的course/node_modules/.package-lock.json，导致GitHub目录仍存在；本轮已从index删除并验证绝对路径后删除本地course全部缓存。新增仓库检查禁止course/依赖缓存重新进入Git。README/DEPLOY/docs索引统一永久latest入口，默认安装测试证明无tag时下载最新正式包；不再要求手改版本。release.yml正式版本显式latest=true/prerelease=false，测试版本仍latest=false。Python包/__init__/core/npm/package-lock版本统一0.2.0。本轮不操作现场服务或机械臂，等待正式发布验证；不得把“正式Release”标记误记成实机效果已确认。

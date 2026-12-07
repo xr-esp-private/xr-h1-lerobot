@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tarfile
+import tomllib
 import pytest
 
 from fastapi.testclient import TestClient
@@ -12,6 +13,23 @@ from xr_lerobot.configuration import DEFAULTS, WIRED, normalize
 from xr_lerobot.core import Platform, atomic_json
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_release_version_metadata_is_consistent():
+    from xr_lerobot import __version__
+    from xr_lerobot.core import VERSION
+    version = tomllib.loads((ROOT/'pyproject.toml').read_text())['project']['version']
+    npm = json.loads((ROOT/'frontend/package.json').read_text())
+    lock = json.loads((ROOT/'frontend/package-lock.json').read_text())
+    assert {__version__, VERSION, npm['version'], lock['version'],
+            lock['packages']['']['version']} == {version}
+
+
+def test_repository_does_not_track_retired_course_or_dependency_caches():
+    names = subprocess.check_output(['git','ls-files','-z'],cwd=ROOT).decode().split('\0')
+    assert not [name for name in names if name and (
+        Path(name).parts[0] == 'course' or 'node_modules' in Path(name).parts
+        or '.vitepress' in Path(name).parts)]
 
 
 @pytest.mark.parametrize('name', ['var/private.json', 'config/local.json', '.env',

@@ -52,7 +52,7 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags+=(--prerelease --latest=false)
           else
-            flags+=(--prerelease=false)
+            flags+=(--prerelease=false --latest=true)
           fi
           notes="示教机安装包。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
 
