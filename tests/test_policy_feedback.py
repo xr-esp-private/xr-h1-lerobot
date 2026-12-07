@@ -44,13 +44,3 @@ def test_entering_tolerance_with_a_tiny_encoder_step_starts_stability_window():
  q[0]=math.radians(.99)
  assert not check.sample(state(q),.1)[0]
  assert check.sample(state(q),.4)[0]
-
-def test_remote_motion_feedback_includes_response_transit(monkeypatch):
- from xr_lerobot.follow_sender import PeerTarget
- target=object.__new__(PeerTarget)
- target.call=lambda path:{'feedback_age_s':.19,'valid':True,'position_rad':[0.]*14}
- times=iter([1.,1.03]);monkeypatch.setattr('xr_lerobot.follow_sender.time.monotonic',lambda:next(times))
- actual=target.motion_state()
- assert actual['feedback_source_age_s']==.19
- assert actual['feedback_age_s']==pytest.approx(.22)
- with pytest.raises(ValueError):ApproachSettling([0.]*14,[0],[.02]*14).sample(actual,1.03)

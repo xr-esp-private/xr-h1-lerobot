@@ -89,5 +89,5 @@ def test_install_accepts_single_arm_camera_subset(tmp_path, monkeypatch):
     monkeypatch.setattr(T, 'validate_manifest', lambda m: None)
     from xr_lerobot.policy_schema import validate_model
     monkeypatch.setattr('xr_lerobot.policy_schema.validate_model', lambda f, m: 16)
-    result = T.install_model(P(), {'model_id': 'm1'})
-    assert result['state'] == 'INSTALLED'
+    assert not hasattr(T, 'install_model')
+    assert _json.loads((folder / 'manifest.json').read_text())['active_side'] == 'left'

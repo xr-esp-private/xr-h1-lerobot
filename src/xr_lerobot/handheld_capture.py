@@ -109,12 +109,9 @@ class HandheldCapture:
                              and native_handheld(contract,self.leader.state().get('source_layout')))
 
     def _refresh_parked(self):
-        if direct_enabled(self.p):
-            robot=self.target.driver_state()
-            if not robot.get('valid'):raise ValueError('整机反馈未就绪，无法确认保持姿态')
-            mapped=robot['position_rad']
-        else:
-            mapped=self._preview(allow_stationary=True)['position_rad']
+        robot=self.target.driver_state()
+        if not robot.get('valid'):raise ValueError('整机反馈未就绪，无法确认保持姿态')
+        mapped=robot['position_rad']
         with self.lock:
             self._side_parked={'left':mapped[:7],'right':mapped[7:]}
             self._sides_held={'left':True,'right':True}
@@ -527,16 +524,8 @@ class HandheldCapture:
         self.ensure_both_held(token)
         # 2026-10-29 用户要求:不做摆稳/速度检测,受力保持即直接保存。
         self.say('holding',token)  # 按键立即有语音反馈
-        session_dead=False
-        try:
-            self.control('hold',token)
-            self._wait_capture_phase('aligning',token,message='整机保持确认超时：请稍候重按记录键')
-        except ValueError as exc:
-            if direct_enabled(self.p):raise
-            # 整机跟随会话已失效(如无线断流TTL过期):整机已停在最后目标,先照常
-            # 保存作业姿态,随后自动重建跟随会话,本轮不中断。
-            session_dead=True
-            with self.lock:self.error='整机跟随会话已断开，保存后自动重连：'+str(exc)[:120]
+        self.control('hold',token)
+        self._wait_capture_phase('aligning',token,message='整机保持确认超时：请稍候重按记录键')
         robot=self.target.driver_state()
         with self.lock:
             self.require(token)
@@ -547,17 +536,6 @@ class HandheldCapture:
                 self.p.db.put('leader','capture-start-pose',pose)
             self.start_pose=pose;self.round_pose=self._with_native_mirror(copy.deepcopy(pose));self.setting_pose=False
             self.work_pose_ready=not (self.round_pose.get('return_trajectory') or {}).get('mirrored') or self._work_pose_reached()
-        if session_dead:
-            try:
-                if self.job_id in self.p.stops:self.p.stops[self.job_id].set()
-                deadline=time.monotonic()+6
-                while time.monotonic()<deadline and (self.p.db.get('job',self.job_id) or {}).get('state') not in TERMINAL:time.sleep(.1)
-            except Exception:pass
-            self.p.start_follow_job({**self.scope_spec(robot),'target_device_id':self.config['target_device_id'],'mode':'hardware','source':'leader','task':self.config['task'],
-                'continuous':True,'purpose':'record','speed_mode':'source','transport':'ros2','velocity_mode':'adaptive','ttl_ms':1000,
-                'fps':5,'cameras':self.config['cameras'],'record':False,'confirm':True,'start_mode':'absolute','handheld_capture':True},token)
-            self.wait(lambda:self.sid and (self.p.db.get('job',self.job_id) or {}).get('ack_seq',0)>0,token,15,
-                message='跟随会话重建超时：请稍候重试或结束本轮后重新启用')
         self.say('pose_saved',token)
         if self.config.get('single_side'):self.say('traj_done' if stored else 'traj_skipped',token)
         self._work_grippers=copy.deepcopy(pose.get('gripper_opening'))
@@ -625,17 +603,8 @@ class HandheldCapture:
         return None
 
     def _validate_native_mirror_limits(self, pose, bounds):
-        side = self._native_mirror_side(pose)
-        if not side:
-            return
-        limits = robot_trajectory_limits(bounds)
-        if limits is None:
-            raise ValueError('镜像回放需要核验过的整机14轴软限位')
-        base = 0 if side == 'left' else 7
-        for axis, (lo, hi) in enumerate(limits[base:base+6]):
-            if any(not lo <= point[axis] <= hi for point in pose['return_trajectory'][side]):
-                label = '左' if side == 'left' else '右'
-                raise ValueError(f'{label}臂 J{axis+1} 镜像轨迹超出整机软限位，请分别示教两侧')
+        """单侧示教的镜像路径直接保存。整机软限位由原厂驱动执行，不再在这里拒绝记录。"""
+        return
 
     def _with_native_mirror(self, pose, scope=None):
         """Derive a dual-arm playback plan without replacing the measured pose."""
@@ -656,10 +625,8 @@ class HandheldCapture:
         demo = moving[0]
         other = 'right' if demo == 'left' else 'left'
         if direct_enabled(self.p):
-            connected = {side: arm.get('device_id') for side, arm in self.leader.arms.copy().items()
-                         if arm.get('connected')}
             gains = self.leader.calibration.native_mirror_gains(
-                pose.get('leader_profile_version'), pose.get('device_ids'), connected)
+                pose.get('leader_profile_version'))
         else:
             profile = self.leader.calibration.active or {}
             if not profile.get('id') or profile['id'] != pose.get('leader_profile_version'):
@@ -871,8 +838,7 @@ class HandheldCapture:
                 self.state='GOING_SAFE' if forward else 'RETURNING'
                 self._replay=True
                 self._sides_held={arm:arm not in sides for arm in ('left','right')}
-            if direct_enabled(self.p):self.control('resume',token,replay='home' if home_release else 'test')
-            else:self.control('resume',token)
+            self.control('resume',token,replay='home' if home_release else 'test')
             if paths:
                 with self.lock:
                     self.require(token)
@@ -1202,18 +1168,17 @@ class HandheldCapture:
             'transport':'wired' if direct_enabled(self.p) else 'ros2','velocity_mode':'adaptive','ttl_ms':1000,
             'fps':5,'cameras':self.config['cameras'],'record':False,'confirm':True,'start_mode':'absolute','handheld_capture':True},token)
         message=('有线跟随启动超时：未确认本地 ROS 发布，请检查原厂位置订阅和双臂反馈'
-                 if direct_enabled(self.p) else '跟随会话已启动但15秒内未收到整机确认，请检查 ROS2 链路和整机端服务')
+                 if True else '跟随会话已启动但15秒内未收到整机确认，请检查 ROS2 链路和整机端服务')
         self.wait(lambda:self.sid and (self.p.db.get('job',self.job_id) or {}).get('ack_seq',0)>0,token,15,message=message)
         if self.setting_pose:
             if self.config.get('single_side'):
                 # 单条示教：双臂保持受力，整机解除整体保持，由逐侧拼装接管目标
                 mapped_now=self._preview()['position_rad']
-                if direct_enabled(self.p):
-                    robot=target.driver_state()
-                    if not robot.get('valid'):raise ValueError('整机反馈未就绪，无法开始调姿')
-                    current=capture_pose.validate_robot_pose(robot['position_rad'],robot)
-                    for side,lo in (('left',0),('right',7)):
-                        if side not in capture_sides(self.config):mapped_now[lo:lo+7]=current[lo:lo+7]
+                robot=target.driver_state()
+                if not robot.get('valid'):raise ValueError('整机反馈未就绪，无法开始调姿')
+                current=capture_pose.validate_robot_pose(robot['position_rad'],robot)
+                for side,lo in (('left',0),('right',7)):
+                    if side not in capture_sides(self.config):mapped_now[lo:lo+7]=current[lo:lo+7]
                 with self.lock:
                     self._side_parked={'left':mapped_now[:7],'right':mapped_now[7:]}
                 self._resume_and_wait(token)
@@ -1318,7 +1283,8 @@ class HandheldCapture:
         traj=(self.round_pose or {}).get('return_trajectory') if self.config.get('single_side') else None
         if traj and (len(traj.get('left') or [])>=2 or len(traj.get('right') or [])>=2):
             return self.replay_return(token,traj,forward=True)
-        if direct_enabled(self.p):raise ValueError('有线直连缺少已录作业轨迹，请重新跟随调姿并保存')
+        if direct_enabled(self.p):
+            raise ValueError('有线直连缺少已录作业轨迹，请重新跟随调姿并保存')
         capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],self.target.driver_state())
         with self.lock:self.require(token);self.state='RETURNING'
         self.say('going_safe',token)
@@ -1326,11 +1292,8 @@ class HandheldCapture:
             self.require(token)
             self.leader.capture_hold.return_to(self.round_pose)
         self.control('return',token)
-        # 2026-10-27 用户要求：段已封存，返回起点未完成不得中断本轮——
-        # 超时就地保持并提示人工辅助，会话结束类错误仍然立即失败。
         try:
-            self.wait(self.hold_settled,token,300,
-                message='示教臂回HOME确认超时')
+            self.wait(self.hold_settled,token,300,message='示教臂回HOME确认超时')
             def returned():
                 s=self.target.get(self.sid)
                 if s['state']!='ACTIVE':raise ValueError('返回起始姿态时跟随会话已结束')
@@ -1410,7 +1373,7 @@ class HandheldCapture:
         self._wait_capture_phase('following',token,timeout,message='整机跟随确认超时：请稍候重试')
 
     def resume_following(self,token):
-        align_first=direct_enabled(self.p) and self.setting_pose and self.state=='PREPARING'
+        align_first=self.setting_pose and self.state=='PREPARING'
         if align_first:self._resume_and_wait(token)
         use_gravity=self._use_gravity()
         if not use_gravity:
@@ -1476,7 +1439,7 @@ class HandheldCapture:
         def recorder_ready():
             if self.state=='STOPPING':raise ValueError('本段已请求结束')
             return self.target.call('jobs/'+self.last_segment['dataset_id']).get('recording_ready')
-        message=('本地录制未收到全部原厂相机画面，请检查有线 ROS 图像话题' if direct_enabled(self.p)
+        message=('本地录制未收到全部原厂相机画面，请检查有线 ROS 图像话题' if True
                  else '整机录制启动超时：请检查整机摄像头与服务后重试')
         self.wait(recorder_ready,token,15,message=message)
         self._announce('ready',lambda:self.current(token) and self.state=='RECORDING')
@@ -1724,7 +1687,6 @@ class HandheldCapture:
 
 
 def register(app,p,trainer):
-    if p.config['role']!='trainer':return
     c=HandheldCapture(p);p.handheld_capture=c
     from fastapi import Depends
     prefix='/api/v1/leader/handheld-capture'

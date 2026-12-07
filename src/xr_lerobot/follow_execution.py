@@ -10,7 +10,7 @@ import secrets
 import math
 from .core import safe_id,utc
 from .action_adapter import JOINT_NAMES,finite
-from .follow_driver import FakeDriver,SystemDriver,vector
+from .follow_driver import FakeDriver,vector
 from .action_recording import ActionRecorder
 from .follow_audit import DiagnosticAudit
 from .leader.mapping import source_vector
@@ -55,25 +55,22 @@ class Execution:
         if type(spec['handheld_capture']) is not bool or spec['handheld_capture'] and (source!='leader' or spec['record']):raise ValueError('手柄会话必须来自示教，并通过独立操作开始录制')
         if spec['purpose'] not in ('debug','record'):raise ValueError('会话用途错误')
         if spec['start_mode'] not in ('absolute','relative') or spec['start_mode']=='relative' and source!='leader':raise ValueError('跟随起始模式错误')
-        spec['transport']=body.get('transport','http')
+        spec['transport']=body.get('transport','local')
         if spec['transport']=='wired':
             leader_capture=spec['handheld_capture'] and mode=='hardware' and source=='leader'
             policy_run=source=='policy' and mode=='hardware' and not spec['handheld_capture'] and spec['record'] is not True
-            if (not self.factory or body.get('wired_h1') is not True or not (leader_capture or policy_run)
-                or self.p.config.get('role')!='trainer'):
+            if (not self.factory or body.get('wired_h1') is not True or not (leader_capture or policy_run)):
                 raise ValueError('有线直连仅用于本机硬件示教或本机策略')
             spec['wired_h1']=True
         spec['velocity_mode']=body.get('velocity_mode','constant')
+        if spec.get('wired_h1') and source=='leader':spec['velocity_mode']='position'
         spec['speed_mode']=body.get('speed_mode','limited');spec['continuous']=body.get('continuous',False)
         spec['open_ended']=body.get('open_ended',False) is True
         spec['local']=body.get('local',False) is True
         if spec['speed_mode'] not in ('limited','source') or type(spec['continuous']) is not bool:raise ValueError('持续跟随配置错误')
         if spec['continuous'] and spec['speed_mode']!='source':raise ValueError('持续模式需原速随动接口')
-        if (spec['speed_mode']=='source' or spec['continuous']) and (source!='leader' or spec['transport'] not in ('ros2','http','wired') or spec['velocity_mode']!='adaptive'):raise ValueError('持续原速模式需ROS2示教动态跟随')
-        if spec['transport'] not in ('http','ros2','wired') or spec['velocity_mode'] not in ('constant','adaptive'):raise ValueError('通信或速度模式错误')
-        if spec['transport']=='ros2':
-            ros=getattr(self.p,'ros_transport',None)
-            if not ros or not ros.ready:raise ValueError('整机ROS2通信尚未就绪')
+        if (spec['speed_mode']=='source' or spec['continuous']) and (source!='leader' or spec['transport'] not in ('local','wired') or spec['velocity_mode'] not in ('adaptive','position')):raise ValueError('持续原速模式需ROS2示教动态跟随')
+        if spec['transport'] not in ('local','wired') or spec['velocity_mode'] not in ('constant','adaptive','position'):raise ValueError('通信或速度模式错误')
         if spec['velocity_mode']=='adaptive' and source!='leader':raise ValueError('自动跟速目前仅支持示教')
         held=body.get('held_joint_names',[])
         source_vector([0.]*14,held)
@@ -86,15 +83,7 @@ class Execution:
         if any(c not in ('left','right','head') for c in spec['cameras']) or len(set(spec['cameras']))!=len(spec['cameras']):raise ValueError('相机名称错误')
         return spec
     def _acquire_hardware_driver(self):
-        driver=getattr(self.p,'observation_driver',None)
-        if driver is not None and not getattr(driver,'closed',False) and (getattr(driver,'proc',None) is None or driver.proc.poll() is None):
-            return driver
-        if driver is not None:
-            try:driver.close()
-            except Exception:pass
-        driver=SystemDriver(self.p)
-        self.p.observation_driver=driver
-        return driver
+        raise ValueError('硬件执行必须使用原厂有线驱动工厂')
     def _release_driver(self,driver,broken=False):
         if driver is None:return
         shared=driver is getattr(self.p,'observation_driver',None)
@@ -113,10 +102,6 @@ class Execution:
                 if old['spec']!=spec:raise ValueError('幂等键参数冲突')
                 return old
             ros_generation = None
-            if spec['transport'] == 'ros2':
-                ros = self.p.ros_transport
-                if not ros.ready:raise ValueError('整机ROS2通信尚未就绪')
-                ros_generation = ros.session_generation(owner) if hasattr(ros, 'session_generation') else None
             if self.live_id:raise ValueError('已有执行会话，请先结束')
             if spec['mode']=='hardware' and getattr(self.p,'park_active',None):raise ValueError('整机准备运动进行中，不能启动执行会话')
             if self.sealing():raise ValueError('上一集正在封存，请稍后开始')
@@ -132,7 +117,6 @@ class Execution:
                 state=self.driver.snapshot()
                 if not state['valid'] or state.get('stream_protocol')!=1:raise ValueError('驱动状态/连续跟随版本未就绪')
                 if spec['velocity_mode']=='adaptive' and state.get('stream_velocity_protocol')!=1:raise ValueError('驱动动态速度接口未就绪')
-                if spec['transport']=='ros2':s.update(ros_key=secrets.token_hex(32),ros_worker_generation=ros_generation)
                 q=vector(state['position_rad']);s['contract']=state['contract']
                 if spec['speed_mode']=='source':
                     if state.get('stream_dynamic_protocol')!=1:raise ValueError('整机持续原速随动接口尚未部署')
@@ -201,11 +185,11 @@ class Execution:
             except ValueError as exc:
                 raise ValueError('整机当前姿态无法接续跟随流：'+str(exc)[:200]+'；若刚触发越限保持，请托住并把关节调回限位内后重新开始') from exc
 
-    def update(self,sid,body,owner,origin="http"):
+    def update(self,sid,body,owner,origin="local"):
         with self.lock:
             s=self.get(sid,owner)
             if s['state']!='ACTIVE' or self.live_id!=sid:raise ValueError('会话已结束')
-            if s['spec'].get('transport','http')!=origin:raise ValueError('此会话目标必须使用已选通信通道')
+            if s['spec'].get('transport','local')!=origin:raise ValueError('此会话目标必须使用已选通信通道')
             if self.clock()>=self.deadline:
                 if s['spec'].get('wired_h1'):
                     self._finish_locked(s,'EXPIRED','wired_target_expired')
@@ -411,6 +395,9 @@ class Execution:
                 # Freeze the pose already commanded. Snapping to sagged feedback
                 # collapses the position error that was holding the arm up.
                 commanded=s.get('last_target_rad')
+                if s['spec'].get('wired_h1'):
+                    published=s.get('last_ack',{}).get('driver',{}).get('published_position_rad')
+                    if published is not None:commanded=vector(published)
                 if not isinstance(commanded,list) or len(commanded)!=14:
                     commanded=state['position_rad']
                 s['capture_hold']={'position_rad':vector(commanded),'gripper_position':grips}

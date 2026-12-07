@@ -1,5 +1,6 @@
 """Trainer-local H1 capture over the manufacturer's wired ROS topics."""
 import re
+import os
 import threading
 import time
 
@@ -9,7 +10,7 @@ from .follow_driver import vector
 
 
 def direct_enabled(p):
-    return p.config.get('role')=='trainer' and p.config.get('ros_direct_wired') is True
+    return p.config.get('ros_direct_wired') is True or bool(p.config.get('ros_direct_robot_ip'))
 
 
 def device_id(p):
@@ -17,11 +18,7 @@ def device_id(p):
 
 
 def validate_target(p,did):
-    safe_id(did)
-    if direct_enabled(p):
-        if did!=device_id(p):raise ValueError('请选择本机配置的原厂有线整机')
-    elif p.paired(did)['role']!='collector':
-        raise ValueError('请选择已配对整机')
+    if safe_id(did)!=device_id(p):raise ValueError('请选择本机配置的原厂有线整机')
 
 
 class WiredDriver:
@@ -47,7 +44,7 @@ class WiredDriver:
                             'calibration_sha256':digest},
                 'joint_limits':bounds,'stream_protocol':int(graph.get('commands_ready',False)),
                 'stream_dynamic_protocol':int(graph.get('commands_ready',False)),
-                'stream_velocity_protocol':1,
+                'stream_velocity_protocol':0,'control_mode':'position','velocity_feedforward':False,
                 'stream_gripper_protocol':int(graph.get('gripper_ready',False))}
 
     def begin(self,sid,positions,velocity,ttl_ms,dynamic=False):
@@ -70,13 +67,15 @@ class WiredDriver:
     def update(self,sid,seq,positions,velocities=None,gripper=None):
         if any(g!=-1. for g in (gripper or [])) and not self.ros.wired_status().get('gripper_ready'):
             raise ValueError('原厂夹爪订阅端未就绪')
-        result=self.ros.wired_exchange('wired_target',
-            {'id':sid,'seq':seq,'position_rad':vector(positions),'gripper':gripper or [-1.,-1.],
-             'sent_at':time.monotonic()},generation=self.generation)
+        payload={'id':sid,'seq':seq,'position_rad':vector(positions),'gripper':gripper or [-1.,-1.],
+                 'sent_at':time.monotonic()}
+        if velocities is not None:
+            payload['velocity_rad_s']=vector(velocities)
+        result=self.ros.wired_exchange('wired_target',payload,generation=self.generation)
         if result.get('delivery')!='published' or result.get('seq')!=seq:
             raise ValueError('未确认本地 ROS 发布')
         return {'accepted':True,'seq':seq,'delivery':'published',
-                'published_position_rad':vector(result['position_rad'])}
+                'published_position_rad':vector(result['position_rad']),'diagnostics':result.get('diagnostics')}
 
     def finish(self,sid):
         if self.sid!=sid:return

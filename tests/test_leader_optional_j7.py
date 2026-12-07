@@ -9,7 +9,6 @@ from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
 from xr_lerobot.follow_execution import Execution
 from xr_lerobot.follow_driver import FakeDriver
 from xr_lerobot.follow_sender import run
-from xr_lerobot.teleop_link import inspect_input
 
 HELD=['left_joint_7','right_joint_7']
 REQUIRED=[n for n in NAMES if n not in HELD]
@@ -52,7 +51,7 @@ def test_zero_direction_requires_only_twelve_without_destroying_history(tmp_path
 
 
 def test_receiver_freezes_starting_j7_and_records_masked_trace(tmp_path):
-    p=platform(tmp_path,'collector',allow_hardware_execution=True);d=FakeDriver()
+    p=platform(tmp_path,'trainer',allow_hardware_execution=True);d=FakeDriver()
     e=Execution(p,factory=lambda:d)
     spec={'mode':'hardware','source':'leader','leader_profile_version':'leader','mapping_version':'hold-j7','action_contract':d.contract,'held_joint_names':HELD,'confirm':True,'record':False}
     s=e.begin(spec,'admin','key');q=s['last_target_rad'][:]

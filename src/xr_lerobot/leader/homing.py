@@ -56,7 +56,6 @@ class Homing:
         if not 1<=speed<=MAX_SPEED_DEG_S:raise ValueError('示教回零速度限定1–10°/s')
         sides=['left','right'] if side=='both' else [side]
         profile=self.leader.calibration.active;now=self.clock();rows=[];blockers=[];devices={};maximum=0.
-        if self.p.config['role']!='trainer':blockers.append('仅示教端支持此操作')
         alignment=getattr(self.leader,'alignment',None)
         if alignment and alignment.public().get('state') in ('OBSERVING','PASSED'):blockers.append('请先取消或保存当前方向检测，再返回零位')
         if self.leader.layout!=HANDHELD_LAYOUT:blockers.append('仅支持已确认的6电机+手持布局')

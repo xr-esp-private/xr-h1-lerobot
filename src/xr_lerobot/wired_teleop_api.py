@@ -18,7 +18,7 @@ def register(app,p,trainer):
         ros=p.ros_transport
         graph=ros.wired_status()
         return {'enabled':True,'device_id':device_id(p),'direct_wired':True,'name':'H1 原厂有线',
-                'url':p.config.get('ros_direct_robot_ip','10.42.0.2'),'role':'collector',
+                'url':p.config.get('ros_direct_robot_ip','10.42.0.2'),
                 'feedback_ready':ros.wired_snapshot() is not None,
                 'commands_ready':graph.get('commands_ready',False),
                 'health_ready':graph.get('health_ready',False),

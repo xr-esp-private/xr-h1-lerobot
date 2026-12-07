@@ -145,31 +145,15 @@ def test_legacy_raw_rejection_happens_before_home_or_policy_loading(tmp_path):
     assert events==[]
 
 
-def test_collector_home_uses_portable_reverse_path_and_zeroes_all_seven_axes(tmp_path,monkeypatch):
+def test_collector_home_uses_portable_reverse_path_and_zeroes_all_seven_axes(tmp_path):
     from test_follow_execution import platform
     from xr_lerobot.app import create_app
-    from xr_lerobot import follow_execution_api as module
     from fastapi.testclient import TestClient
-    p=platform(tmp_path);model=p.var/'models/m';model.mkdir();pose,profile,mapping=recorded()
-    environment={**pose,'robot_return_trajectory':portable_trajectory(pose,profile,mapping)}
-    (model/'manifest.json').write_text(json.dumps({'environment':environment}))
-    events=[]
-    class Driver:
-        def __init__(self,*args):pass
-        def snapshot(self):return {'valid':True,'position_rad':pose['position_rad'][:]}
-        def close(self):pass
-    monkeypatch.setattr(module,'SystemDriver',Driver)
-    def execute(p,engine,body,owner):events.append(body);return {'accepted':True}
-    monkeypatch.setattr(module,'robot_return_safe',execute)
+    p=platform(tmp_path);pose,profile,mapping=recorded()
+    path=portable_trajectory(pose,profile,mapping)
+    assert path['left']['positions'][-1]==pytest.approx(pose['position_rad'][:7])
     client=TestClient(create_app(p,discovery=False),base_url='http://testserver:8092')
-    result=client.post('/api/v1/robot-home',json={'model_id':'m','confirm':True})
-    assert result.status_code==200,result.text
-    assert result.json()['mode']=='trajectory' and len(events)==1
-    assert events[0]['sides']['left']['positions'][-1]==[0.]*7
-    assert events[0]['sides']['left']['positions'][1]==pytest.approx(pose['position_rad'][:7])
-    (model/'manifest.json').write_text(json.dumps({'environment':pose}))
-    result=client.post('/api/v1/robot-home',json={'model_id':'m','confirm':True})
-    assert result.status_code==409 and '示教6轴' in result.text and len(events)==1
+    assert client.post('/api/v1/robot-home',json={'model_id':'m','confirm':True}).status_code==404
 
 
 def test_nearest_entry_joins_segment_and_preserves_forward_corners_and_speed():

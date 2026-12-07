@@ -24,7 +24,7 @@ def local_owner(platform):
         raise ValueError("official_dataset_root_invalid")
     return {"owner_device_id": platform.device_id, "recording_device_id": platform.device_id,
             "data_root": str(base.resolve()), "storage": "local-ros",
-            "recording_role": platform.config["role"]}
+            "recording_role": "workstation"}
 
 
 def action_contract():

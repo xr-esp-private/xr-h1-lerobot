@@ -232,7 +232,7 @@ def predict(policy, pre, post, raw, output, metadata=None):
     result = {"ok": True, "policy": "smolvla", "shape": list(actions.shape), "task": raw["task"],
         "actions": actions.float().tolist(), "latency_s": latency, "device":policy.config.device, **memory(policy.config.device),
         "language_counterfactual_max_abs_difference": (normalized-other).abs().max().item(),
-        "actions_postprocessed": True, "execution_authorized": False, "torch": torch.__version__, **(metadata or {})}
+        "actions_postprocessed": True, "execution_authorized": False, "torch": torch.__version__, "lerobot_revision": __import__("importlib.metadata",fromlist=["version"]).version("lerobot"), "lerobot_version": __import__("importlib.metadata",fromlist=["version"]).version("lerobot"), **(metadata or {})}
     write(output, result)
     print(json.dumps(result), flush=True)
     return result

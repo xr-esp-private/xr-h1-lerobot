@@ -75,11 +75,7 @@ def test_native_training_inference_and_install_do_not_use_legacy_format(tmp_path
     inference, _ = p.new_job('inference', {'model_id': job['id'], 'task': 'fixture'})
     training.infer(p, inference)
     assert p.db.get('job', inference['id'])['result']['execution'] is False
-    installed = training.install_model(p, {'model_id': job['id']})
-    assert installed['engine'] == ENGINE and installed['execution_authorized'] is False
-    assert not installed['hardware_binding_verified']
-    (model / 'checkpoint/pretrained_model/model.safetensors').write_bytes(b'corrupt')
-    with pytest.raises(ValueError, match='hash_mismatch'): training.install_model(p, {'model_id': job['id']})
+    assert not hasattr(training, 'install_model')
 
 
 def test_native_api_admission_is_role_and_engine_aware(tmp_path, monkeypatch):
@@ -94,7 +90,8 @@ def test_native_api_admission_is_role_and_engine_aware(tmp_path, monkeypatch):
     assert client.post('/api/v1/training-jobs', json=changed).status_code == 409
     assert len(launched) == 1
     p.config['role'] = 'collector'
-    assert client.post('/api/v1/training-jobs', json=spec).status_code == 403
+    assert client.post('/api/v1/training-jobs', json=spec).status_code == 409
+    assert len(launched) == 1
 
 
 def test_native_admission_rejects_wrong_layout_resume_and_missing_environment(tmp_path, monkeypatch):

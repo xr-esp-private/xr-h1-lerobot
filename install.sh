@@ -18,6 +18,7 @@ usage() {
 
 先完成官方安装（存在 ~/.venvs/h1-lerobot，或已 source ~/h1_env.sh）。
 默认下载 GitHub 上最新标签的安装包，解到 ~/xr-h1-lerobot，装进官方环境并启动用户服务。
+安装服务时一并配置网页 USB 绑定，按提示输入一次本机 sudo 密码即可。
 
   --tag v1.2.3   安装指定标签，不写则用最新标签
   --dest DIR     解压目录，默认 ~/xr-h1-lerobot
@@ -59,7 +60,8 @@ if [[ "$LOCAL" -eq 1 ]]; then
     exit 1
   fi
 else
-  if [[ -e "$DEST" ]]; then
+  DEST="$(realpath -m -- "$DEST")"
+  if [[ -e "$DEST" || -L "$DEST" ]]; then
     echo "目录已存在：$DEST" >&2
     echo "换一个 --dest，或在已解压的目录里执行 install.sh --local" >&2
     exit 1
@@ -72,15 +74,22 @@ else
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   curl -fL --retry 3 --retry-delay 2 -o "$tmp/$ASSET" "$url"
+  mkdir -p "$tmp/unpacked"
+  tar -xzf "$tmp/$ASSET" -C "$tmp/unpacked"
+  if [[ ! -d "$tmp/unpacked/xr-h1-lerobot" ]]; then
+    echo "安装包里没有 xr-h1-lerobot 目录" >&2
+    exit 1
+  fi
   mkdir -p "$(dirname "$DEST")"
-  tar -xzf "$tmp/$ASSET" -C "$(dirname "$DEST")"
-  if [[ ! -d "$DEST" ]]; then
-    echo "安装包里没有 $(basename "$DEST") 目录" >&2
+  # Fail rather than nesting or overwriting if another install created DEST.
+  mv -T -n "$tmp/unpacked/xr-h1-lerobot" "$DEST"
+  if [[ -e "$tmp/unpacked/xr-h1-lerobot" ]]; then
+    echo "目标目录已存在，未覆盖：$DEST" >&2
     exit 1
   fi
 fi
 
-"$PY" "$DEST/tools/setup.py" --role trainer --device auto --skip-ui
+"$PY" "$DEST/tools/setup.py" --device auto --skip-ui
 AFTER="$(versions)"
 echo "安装后：$AFTER"
 if [[ "$BEFORE" != "$AFTER" ]]; then

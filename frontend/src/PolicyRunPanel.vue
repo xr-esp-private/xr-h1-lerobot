@@ -12,7 +12,7 @@ const busy=ref(false),stopping=ref(false),error=ref(''),job=ref<Item|null>(null)
 let hydrated=false
 let revision=0
 let timer:ReturnType<typeof setInterval>|null=null
-const isTrainer=computed(()=>identity.value.role==='trainer')
+const isTrainer=true
 const chosen=computed(()=>models.value.find(m=>m.episode_id===model.value)||null)
 const active=computed(()=>!!job.value&&!['SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(job.value!.state))
 const sampleModel=(m:Item)=>String(m.robot_model||'').startsWith('synthetic')||String(m.policy||'').endsWith('smoke')
@@ -49,20 +49,18 @@ async function refresh(){
   if(busy.value||monitor.value)return
   const current=revision
   try{
-    const [id,source,m,j]=await Promise.all([api('identity'),props.wiredOnly?api('leader/wired-h1'):api('devices'),api('models'),api('jobs')])
+    const [id,source,m,j]=await Promise.all([api('identity'),api('leader/wired-h1'),api('models'),api('jobs')])
     if(current!==revision||busy.value||monitor.value)return
     identity.value=id
-    if(props.wiredOnly){
-      peers.value=source?.enabled?[{device_id:source.device_id,name:source.name,url:source.url}]:[]
-      if(!target.value&&source?.device_id)target.value=source.device_id
-    }else peers.value=source.filter((v:Item)=>v.paired&&v.role==='collector')
+    peers.value=source?.enabled?[{device_id:source.device_id,name:source.name,url:source.url}]:[]
+    if(!target.value&&source?.device_id)target.value=source.device_id
     models.value=m.filter((v:Item)=>v.engine!=='onero-official-0.6.1')
     job.value=j.filter((v:Item)=>v.kind==='follow-control'&&v.spec?.source==='policy').sort((a:Item,b:Item)=>b.created_at.localeCompare(a.created_at))[0]||null
     if(!hydrated){
       if(job.value)restoreRun(job.value.spec)
       hydrated=true
     }
-    if(isTrainer.value&&!target.value&&peers.value.length)target.value=peers.value[0].device_id
+    if(isTrainer&&!target.value&&peers.value.length)target.value=peers.value[0].device_id
   }catch(e:any){error.value=e.message}
 }
 function restoreRun(spec:Item){
@@ -85,18 +83,14 @@ async function start(previous?:Item){
   busy.value=true;error.value=''
   try{
     const runtime=policyRunParams(mode.value!=='rehearsal',previous)
-    if(isTrainer.value){
       const rehearsal=mode.value==='rehearsal'
       if(!rehearsal&&!target.value)throw Error('请选择目标整机')
       const obsKeys=Object.keys(chosen.value?.observation_schema||{})
       const cameras=obsKeys.filter(k=>k.startsWith('observation.images.')).map(k=>k.slice('observation.images.'.length))
-      job.value=await api('follow-jobs','POST',{target_device_id:rehearsal&&props.wiredOnly?undefined:target.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',source:'policy',
+      job.value=await api('follow-jobs','POST',{target_device_id:rehearsal&&true?undefined:target.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',source:'policy',
         model_id:model.value,task:task.value||chosen.value?.dataset_task||undefined,cameras:cameras.length?cameras:['left'],
         fps:5,ttl_ms:1000,record:false,confirm:confirmed.value,...runtime,
-        transport:props.wiredOnly&&!rehearsal?'wired':runtime.transport||'http'})
-    }else{
-      job.value=await api('local-policy-jobs','POST',{model_id:model.value,mode:mode.value==='observe'?'hardware':mode.value,observe_only:mode.value==='observe',task:task.value||undefined,confirm:confirmed.value,...runtime})
-    }
+        transport:'wired'})
     monitor.value=true
   }catch(e:any){error.value=e.message}finally{revision++;busy.value=false}
 }
@@ -114,8 +108,8 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
   <div class="section-title"><h3>运行模型</h3><span class="pill">{{isTrainer?'本机推理 · 有线执行':'整机执行 · 本机推理'}}</span></div>
   <p class="muted">{{isTrainer?'相机观测与执行在整机，推理在示教机，经有线把角度发给整机。':'整机在本机完成观测与推理。'}}启动后持续运行，直到按下"停止运行"。新的真机任务使用运动中持续观测与推理、每块16点交接；先恢复升降与头部，再从当前位置就近接入已录作业轨迹。持续运行不代表自动识别每轮完成；需要下一轮时，停止后重新启动回到示教起点。</p>
   <div class="form-row">
-    <label v-if="isTrainer">目标整机<select v-model="target" :disabled="active">
-      <option value="" disabled>选择已配对整机</option>
+    <label >目标整机<select v-model="target" :disabled="active">
+      <option value="" disabled>原厂有线整机</option>
       <option v-for="d in peers" :key="d.device_id" :value="d.device_id">{{d.name}} · {{d.url}}</option>
     </select></label>
     <label>模型<select v-model="model" :disabled="active">
@@ -145,11 +139,7 @@ onUnmounted(()=>{if(timer)clearInterval(timer)})
       <button class="secondary" @click="refresh">刷新状态</button>
     </template>
   </div>
-  <div v-if="!active&&!isTrainer" class="form-row" style="margin-top:4px">
-    <button class="secondary" :class="{danger:homeArmed}" :disabled="homing" @click="armHome">{{homing?'回HOME中…':homeArmed?'再次点击确认回程空间无干涉':'整机安全回 HOME'}}</button>
-    <button v-if="homing" type="button" class="danger" :disabled="stoppingHome" @click="stopHome">{{stoppingHome?'正在停止…':'停止回 HOME'}}</button>
-    <span v-if="homeNote" class="muted small" style="align-self:center">{{homeNote}}</span>
-  </div>
+
   <p v-if="error" class="error" role="alert">{{error}}</p>
-  <PolicyRunMonitor v-if="monitor&&job" :key="job.id" :job="job" :busy="busy" :error="error" :wired="wiredOnly" @retry="retry" @fresh="freshRound" @updated="value=>job=value" :target="isTrainer&&!wiredOnly?target||undefined:undefined" @close="monitor=false;refresh()"/>
+  <PolicyRunMonitor v-if="monitor&&job" :key="job.id" :job="job" :busy="busy" :error="error" wired @retry="retry" @fresh="freshRound" @updated="value=>job=value"  @close="monitor=false;refresh()"/>
 </section></template>

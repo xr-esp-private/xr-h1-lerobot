@@ -30,12 +30,14 @@ def coordinator(tmp_path,monkeypatch):
     db=SimpleNamespace(get=lambda *a:None,put=lambda *a:None)
     p=SimpleNamespace(leader=leader,db=db,root=tmp_path,var=tmp_path,closing=threading.Event(),config={'role':'trainer'})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None))
-    c.enabled=True;c.token='t';c.state='HOLDING';c.config={'single_side':True,'active_side':'both','target_device_id':'robot'}
+    c.enabled=True;c.token='t';c.state='HOLDING';c.config={'single_side':True,'active_side':'both','target_device_id':'wired-h1'}
     c.round_pose={'position_rad':[.2]*14,'raw_motor_rad':{'left':[.2]*6,'right':[.2]*6},'return_trajectory':{'left':[[0.]*6,[.2]*6],'right':[[0.]*6,[.2]*6]}}
     c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':[.2]*14},get=lambda sid:{'state':'ACTIVE','last_ack':{'phase':'aligning','capture_generation':c.channel()['generation']}})
     c.sid='session';c._channel={'holding':True,'generation':1,'position_rad':[.2]*14}
     monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**kw:None)
-    def control(action,token=None):c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
+    def control(action,token=None,**kwargs):
+        c._channel.update(holding=action!='resume',generation=c._channel['generation']+1)
+        return {'spec':{'held_joint_names':['left_joint_7','right_joint_7']}}
     c.control=control
     leader.capture_hold=SimpleNamespace(public=lambda:{'state':'HELD'},return_to_waypoints=lambda *a,**k:None)
     return c,current
@@ -129,4 +131,4 @@ def test_parked_side_preserves_held_j7_for_native_capture(tmp_path,monkeypatch):
         'joint_names':JOINT_NAMES,'control_raw_ready':True,'leader_profile_version':'profile',
         'joints':[{'name':n,'raw_rad':.12,'raw_valid':n!='left_joint_7'} for n in JOINT_NAMES]}
     c._refresh_parked()
-    assert c.resume_goal()==[.12]*6+[.31]+[.12]*7
+    assert c.resume_goal()==[.2]*14  # direct replay resumes the last published parked target

@@ -209,8 +209,8 @@ def test_native_and_transport_never_allow_j7_or_without_lease():
 def test_collector_cannot_start_master_motion(tmp_path):
     p=Platform(tmp_path,{'role':'collector','name':'test','host':'127.0.0.1','port':8092,'min_free_bytes':0})
     with TestClient(create_app(p,False),base_url='http://test:8092') as c:
-        assert c.post('/api/v1/leader/home',json={}).status_code==403
-        assert c.get('/api/v1/leader/home/preview').status_code==403
+        assert c.post('/api/v1/leader/home',json={}).status_code==409
+        assert c.get('/api/v1/leader/home/preview').status_code==200
 
 
 def test_no_enable_ack_causes_stop_and_unload(controller):

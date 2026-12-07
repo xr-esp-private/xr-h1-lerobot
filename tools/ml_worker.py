@@ -1,5 +1,6 @@
 """Runs exclusively in the ML venv; platform and ROS never import torch."""
 import json
+import importlib.metadata as metadata
 import sys
 import os
 import math
@@ -220,7 +221,7 @@ def train(root, output, preset, steps, batch_size, evaluation_samples=0, resume_
     result = reloaded.select_action({k:v for k,v in batch.items() if k.startswith("observation.")})
     if not torch.isfinite(result).all():
         raise RuntimeError("checkpoint reload failed")
-    (output / "reload.json").write_text(json.dumps({"ok": True, "shape": list(result.shape), "torch": torch.__version__, "device":device,"gpu": torch.cuda.get_device_name(0) if device=="cuda" else None}))
+    (output / "reload.json").write_text(json.dumps({"ok": True, "shape": list(result.shape), "lerobot_revision": metadata.version("lerobot"), "lerobot_version": metadata.version("lerobot"), "torchvision": metadata.version("torchvision"), "torch": torch.__version__, "device":device,"gpu": torch.cuda.get_device_name(0) if device=="cuda" else None}))
     print("checkpoint reload OK", flush=True)
 
 

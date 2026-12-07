@@ -63,7 +63,7 @@ def main():
     report={'scope':'customer laptop CPU SmolVLA feasibility, artificial dataset only','root':str(ROOT),'output':str(output),
         'hostname':platform.node(),'torch':torch.__version__,'compiled_cuda':torch.version.cuda,'device':'cpu','threads':args.threads,
         'steps':args.steps,'batch_size':1,'source_image_shape':[64,64,3],'base_sha256':expected,
-        'source_revision':json.loads((ROOT/'config/source.json').read_text())['commit'],
+        'source_revision':__import__('importlib.metadata',fromlist=['version']).version('lerobot'),
         'weight_update':update,'metrics':metrics,'mean_step_s_excluding_first':statistics.mean(steady),
         'reload':reload,'resources':measurements,'actual_motion_sent':False,
         'limitations':['synthetic 48 frames / 4 episodes, not real H1 task success','frozen VLM/vision per saved config; not full model fine-tuning','no video decode benchmark, no sustained thermal test','CPU real-time robot control not validated']}

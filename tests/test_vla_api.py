@@ -16,9 +16,8 @@ def setup(tmp_path, role="trainer"):
 
 def test_inference_roles(tmp_path):
     p, client = setup(tmp_path, "collector")
-    assert client.post("/api/v1/inference-jobs", json={"model_id": "model-1", "task": "test"}).status_code == 403
-    p.config["role"] = "trainer"
-    assert client.post("/api/v1/vla/actions", json={"confirm": True}).status_code == 403
+    assert client.post("/api/v1/inference-jobs", json={"model_id": "model-1", "task": "test"}).status_code == 200
+    assert client.post("/api/v1/vla/actions", json={"confirm": True}).status_code == 404
 
 
 def test_inference_once_and_gpu_exclusion(tmp_path, monkeypatch):
@@ -43,7 +42,7 @@ def test_unbound_model_rejected_before_driver_access(tmp_path, monkeypatch):
         raise AssertionError("must not access hardware")
     monkeypatch.setattr(module.subprocess, "run", forbidden)
     result = client.post("/api/v1/vla/actions", json={"confirm": True, "model_id": "model-1"})
-    assert result.status_code == 409 and "绑定" in result.json()["detail"]
+    assert result.status_code == 404
 
 
 def test_act_offline_diagnosis_uses_existing_job_api_without_hardware(tmp_path,monkeypatch):

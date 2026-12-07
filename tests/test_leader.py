@@ -179,12 +179,8 @@ def test_api_role_no_auto_connect_and_restart(p):
     assert client.post('/api/v1/leader/connect',json={'side':'left','device_id':'../ttyS1'}).status_code==409
     assert client.post('/api/v1/leader/calibration/apply',json={'confirm':True}).status_code==409
     assert client.post('/api/v1/leader/sessions',json={'task':'x'}).status_code==409
-    assert client.get('/api/v1/identity').json()['capabilities']==['trainer','leader']
+    assert client.get('/api/v1/identity').json()['capabilities']==['capture','train','leader']
     secure=TestClient(app,base_url='https://testserver:8094');assert secure.get('/api/v1/leader/state').status_code==401
-    p.config['role']='collector';app=create_app(p,discovery=False);client=TestClient(app,base_url='http://testserver:8092')
-    assert app.state.platform.leader is None
-    assert client.get('/api/v1/leader/devices').status_code==403
-    assert client.post('/api/v1/leader/connect',json={'side':'left','device_id':'x'}).status_code==403
 
 
 def test_wired_leader_profile_is_read_only_and_home_uses_native_zero(p):
@@ -205,9 +201,10 @@ def test_wired_leader_profile_is_read_only_and_home_uses_native_zero(p):
     for method, suffix in (
         ('GET','alignment'), ('POST','alignment/start'), ('POST','calibration/capture'),
         ('POST','calibration/apply'), ('POST','calibration/reset'), ('POST','calibration/rollback'),
-        ('POST','mapping'), ('POST','gripper-mapping'), ('POST','sessions'),
+        ('POST','mapping'), ('POST','sessions'),
     ):
         assert client.request(method, '/api/v1/leader/'+suffix, json={}).status_code in (404,405)
+    assert client.post('/api/v1/leader/gripper-mapping', json={}).status_code == 409
     assert client.get('/api/v1/leader/sessions').json() == []
 
 

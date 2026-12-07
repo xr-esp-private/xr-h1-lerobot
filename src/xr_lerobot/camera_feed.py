@@ -1,6 +1,6 @@
 """Lazy camera-feed subprocess manager; falls back silently to HTTP capture.
 
-Enabled per-device by config["camera_ros_feed"]=true on the collector. The
+Owned by the teaching workstation. The
 worker subscribes to vendor CompressedImage topics on ROS domain 0 (see
 tools/ros/camera_worker.py); frames arrive with acquisition-time estimates in
 the platform's monotonic clock domain:
@@ -90,7 +90,7 @@ class CameraFeed:
                 self.retry_at = time.monotonic() + WIRED_RETRY_S
                 return False
             self.close()
-            env = {**os.environ, "ROS_DOMAIN_ID": "0", "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp",
+            env = {**os.environ, "ROS_DOMAIN_ID": "0", "RMW_IMPLEMENTATION": "rmw_zenoh_cpp",
                    "PYTHONUNBUFFERED": "1"}
             env.pop("CYCLONEDDS_URI", None)
             env.pop("ROS_LOCALHOST_ONLY", None)
@@ -202,16 +202,3 @@ class CameraFeed:
             if self.ipc:
                 self.ipc.close()
                 self.ipc = None
-
-
-def ensure(p):
-    """采集端惰性启动;失败静默(录制器自动回退HTTP路径)。"""
-    if p.config.get("role") != "collector" or p.config.get("camera_ros_feed") is not True:
-        return None
-    feed = getattr(p, "camera_feed", None)
-    if feed is None:
-        feed = CameraFeed(p)
-        p.camera_feed = feed
-    if not feed.ready and not feed.failed:
-        feed.start()
-    return feed if feed.ready else None

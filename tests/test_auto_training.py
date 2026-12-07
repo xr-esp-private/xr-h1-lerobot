@@ -17,7 +17,7 @@ def installer():
 @pytest.mark.parametrize('device',['cpu','cuda'])
 def test_installer_uses_official_env_without_replacing_lerobot(tmp_path,monkeypatch,device):
     monkeypatch.setenv('H1_LEROBOT_VENV',str(tmp_path/'h1-lerobot'))
-    steps=installer().commands('trainer',device,tmp_path)
+    steps=installer().commands(device,tmp_path)
     flat=[part for step in steps for part in step]
     assert 'venv' not in steps[0] and 'vendor/lerobot' not in ' '.join(flat)
     assert 'config/official-ml-constraints.txt' in steps[0]
@@ -37,10 +37,10 @@ def test_installer_cpu_when_existing_runtime_has_no_cuda(tmp_path,monkeypatch):
     assert m.choose_backend('auto',tmp_path,run)=='cpu'
     assert len(calls)==1
     assert m.choose_backend('cuda',tmp_path,run)=='cuda'
-    with pytest.raises(ValueError):m.commands('collector','cuda',tmp_path)
+    with pytest.raises(ValueError):m.commands('invalid',tmp_path)
 
 
-@pytest.mark.parametrize('role,ready,expected',[('trainer',True,True),('trainer',False,False),('collector',True,False)])
+@pytest.mark.parametrize('role,ready,expected',[('trainer',True,True),('trainer',False,False),('collector',True,True)])
 def test_cpu_training_capability_obeys_role_and_readiness(tmp_path,role,ready,expected):
     p=Platform(tmp_path,{'role':role,'name':'test','host':'192.168.3.34','port':8092,'min_free_bytes':0})
     atomic_json(p.var/'ml-status.json',{'ready':ready,'training_ready':ready,'cuda':False,'device':'cpu'})

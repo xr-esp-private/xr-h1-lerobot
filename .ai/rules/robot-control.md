@@ -1,14 +1,14 @@
 # 示教与执行边界
 
-- 示例教USB只能由leader Reader写；H1执行CAN只由相邻xr-h1-ros2的Driver1写，平台通过tools/driver_bridge.py D-Bus桥接，不创建第二CAN写者。
-- 默认USB连接query_only，官方vendor-handheld-v1为6个达妙电机+CAN0x08手持模块；按键仅记录。2026-10-16现场已启用JOY按保存映射经Driver1控制夹爪；USB查询不得改成夹爪动作或任意CAN转发。
+- 示教USB只能由leader Reader写；整机执行CAN由原厂驱动持有，本平台通过有线ROS位置话题控制，不创建CAN写者。
+- 默认USB连接query_only，官方vendor-handheld-v1为6个达妙电机+CAN0x08手持模块；按键仅记录。2026-10-16现场已启用JOY按保存映射经原厂ROS控制夹爪；USB查询不得改成夹爪动作或任意CAN转发。
 - 固定手持状态查询载荷[01,ff,ff,ff,ff,ff,ff,ff]，不得当作夹爪动作；禁止运行旧arm_record_node的自动使能/回零。
 - 示教零位/方向是独立适配，不能复制H1电机零偏；逻辑角由示教适配产生，再由H1已加载标定转电机角。
 - J7可hold，冻结整机会话初始角；不能将无反馈伪造为0。2026-10-16当前两侧mapped，中位由厂商公式锚定，方向左-1/右+1。
 - 用户授权的示教回零仅绑定USB的J1–J6、已保存参考和操作者显式确认；不是任意位置控制授权。
 - 用户已授权H1通过既有Driver1连续角度执行、跳过几何检查；标定哈希、逻辑软限位、温度力矩、反馈/TTL与人工停止保留。
 - source+continuous+absolute不加网页速度上限/总时长，速度仍须在电机协议可表达范围内；普通limited/MoveJoints保持原语义。
-- 真实硬件动作、驱动重启与软件诊断分开核对授权；tools/check_ros_follow.py只允许rehearsal/FakeDriver。不得将该脚本替换成自动真机动作。
+- 真实硬件动作、驱动重启与软件诊断分开核对授权；自动验收只用rehearsal/FakeDriver或隔离ROS图，不发送真机动作。
 - 双臂任一执行失败停止两侧；服务重启或超时后不自动恢复运动，重放/重复序号不续租。
 
 - 目标轨迹速度与实测速度门禁独立；回零提速不放宽实测保护，FakeTransport只证明协议/轨迹。反例：把目标10°/s测试通过当成真机实测不超20°/s，或据笼统超速提示提高阈值。

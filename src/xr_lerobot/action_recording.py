@@ -1,5 +1,4 @@
 """Collector-local action/cache timing; never compares clocks across machines."""
-from contextlib import nullcontext
 import copy
 import json
 import math
@@ -7,7 +6,6 @@ import os
 import subprocess
 import threading
 import time
-import httpx
 from .core import SCHEMA,atomic_json,digest,safe_file,utc
 from .action_adapter import JOINT_NAMES
 from .policy_schema import POLICY_NAMES,feedback,grippers
@@ -17,11 +15,6 @@ from .follow_driver import vector
 class ActionRecorder:
     def __init__(self,p,session,snapshot,camera=None,ros_feed=None):
         self.p=p;self.session=session;self.snapshot=snapshot;self.camera=camera;self.lock=threading.Lock()
-        # 采集端ROS相机直订阅(配置开启时):帧龄用真实采集时间换算,对齐
-        # 预算从缓存收据估计(~0.27s)降到采集间隔(~0.02s);不可用时自动回退HTTP。
-        if ros_feed is None:
-            from .camera_feed import ensure as _ensure_feed
-            ros_feed=_ensure_feed(p)
         self.ros_feed=ros_feed
         self.wired=session['spec'].get('wired_h1') is True
         if self.ros_feed is not None and not self.wired:
@@ -33,12 +26,11 @@ class ActionRecorder:
         # 封存时手臂已在段末,那时读不到起点;随manifest透传到模型,运行前恢复。
         self.environment=None
         try:
-            from .follow_driver import lift_state,head_state
             environment={}
             if self.wired:
                 head=snapshot();lift=head.get('lift_position_m')
             else:
-                lift=lift_state(p).get('lift_position_m');head=head_state(p)
+                lift=None;head={}
             if isinstance(lift,(int,float)):environment['lift_position_m']=float(lift)
             if isinstance(head.get('head_pitch_deg'),(int,float)):
                 environment['head']={'pitch_deg':head['head_pitch_deg'],'yaw_deg':head['head_yaw_deg']}
@@ -65,9 +57,7 @@ class ActionRecorder:
         last_ack_seq=0;last_cam_seq={}
         self.p.update_job(self.job['id'],state='RECORDING',episode_id=self.job['id'])
         try:
-            console=(nullcontext() if self.wired else
-                     httpx.Client(base_url=self.p.config.get('console_url','http://127.0.0.1:8088'),timeout=1,trust_env=False))
-            with console as client, (self.folder/'observations.jsonl').open('w') as out:
+            with (self.folder/'observations.jsonl').open('w') as out:
                 while not self.stop.is_set() and not self.p.closing.is_set():
                     started=time.monotonic();self.p.free_check()
                     # 2026-10-27 用户要求提高达标率：无效帧双主因是采样瞬间"最新动作
@@ -124,11 +114,9 @@ class ActionRecorder:
                         if self.wired:return c,None,None,0.,0.,state_at,'missing-ros-frame'
                         before=time.monotonic()
                         if self.camera:data,sequence,age=self.camera(c)
-                        else:
-                            response=client.get('/api/cameras/'+c+'/frame.jpg');response.raise_for_status()
-                            data=response.content;sequence=response.headers.get('X-XR-Frame-Sequence');age=float(response.headers['X-XR-Frame-Age'])
+                        else:raise ValueError('缺少本机ROS相机源')
                         received=time.monotonic();rtt=received-before
-                        return c,data,sequence,age,rtt,received,'console-cache-receipt estimate'
+                        return c,data,sequence,age,rtt,received,'injected-camera-receipt'
                     from concurrent.futures import ThreadPoolExecutor
                     with ThreadPoolExecutor(max_workers=3,thread_name_prefix='frame') as pool:
                         fetched=dict((r[0],r) for r in pool.map(fetch,spec['cameras']))

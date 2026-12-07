@@ -75,8 +75,8 @@ def test_sender_waits_for_velocity_then_recovers_or_stops(tmp_path,monkeypatch,p
                     from xr_lerobot.follow_execution import Execution
                     from test_follow_execution import SPEC
                     receiver=platform(tmp_path/('receiver-'+str(len(targets))));receiver.ros_transport=SimpleNamespace(ready=True);e=Execution(receiver,clock=lambda:0.)
-                    rs=e.begin(SPEC|{'handheld_capture':True,'transport':'ros2','velocity_mode':'adaptive','speed_mode':'source'},'peer','hold')
-                    ack=e.update(rs['id'],body,'peer',origin='ros2')
+                    rs=e.begin(SPEC|{'handheld_capture':True,'transport':'local','velocity_mode':'adaptive','speed_mode':'source'},'peer','hold')
+                    ack=e.update(rs['id'],body,'peer',origin='local')
                     assert not ack.get('ignored') and ack.get('phase')=='aligning'
                     assert e.driver.seq==body['seq'] and e.get(rs['id'],'peer')['received_count']==1
                     e.close()

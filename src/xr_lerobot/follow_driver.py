@@ -1,4 +1,4 @@
-"""Execution backends. Only SystemDriver may reach the existing 官方网关 writer."""
+"""Shared joint validation, image processing, and software rehearsal backend."""
 # 注意:driver_bridge 以 python -S 运行并导入本模块的vector——顶层只能用标准库,
 # httpx/math/base64 等在需要它们的函数内延迟导入。
 import json
@@ -15,58 +15,6 @@ from .action_adapter import JOINT_NAMES, finite
 def vector(values):
     if not isinstance(values,list) or len(values)!=14: raise ValueError("需要14维逻辑弧度")
     return list(map(finite,values))
-
-
-class SystemDriver:
-    def __init__(self,p):
-        self.p=p;self.proc=None;self.lock=threading.RLock();self.err=None;self.closed=False
-
-    def call(self,operation,timeout_s=3,**body):
-        with self.lock:
-            if self.closed:raise ValueError("官方网关桥接已关闭")
-            if self.proc is None:
-                self.err=(self.p.var/'logs/follow-bridge.log').open('a')
-                setup=Path(os.environ.get('XR_GATEWAY_SETUP',self.p.config.get('gateway_ros_setup','/opt/xrlab/ros2/current/ros2/setup.bash')))
-                if not setup.is_file():raise ValueError('缺少网关ROS环境，请配置gateway_ros_setup或XR_GATEWAY_SETUP')
-                command='source /opt/ros/jazzy/setup.bash && source /opt/wlab/robot/setup.bash && source '+shlex.quote(str(setup))+' && exec /usr/bin/python3 '+shlex.quote(str(self.p.root/'tools/driver_bridge.py'))+' serve --ready-handshake'
-                env={**os.environ,'ROS_DOMAIN_ID':'0','RMW_IMPLEMENTATION':'rmw_zenoh_cpp'}
-                env.pop('CYCLONEDDS_URI',None)
-                self.proc=subprocess.Popen(['/bin/bash','-c',command],env=env,
-                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.err,text=True,bufsize=1)
-                try:
-                    if not select.select([self.proc.stdout],[],[],15.)[0]:
-                        raise ValueError("官方网关 ROS worker 启动超时")
-                    if json.loads(self.proc.stdout.readline()) != {'ready': True}:
-                        raise ValueError("官方网关 ROS worker 启动确认无效")
-                except Exception:
-                    self.close()
-                    raise
-            if self.proc.poll() is not None: raise ValueError("官方网关桥接进程已退出")
-            self.proc.stdin.write(json.dumps({'operation':operation,**body},allow_nan=False)+'\n');self.proc.stdin.flush()
-            if not select.select([self.proc.stdout],[],[],timeout_s)[0]:
-                self.close();raise ValueError("官方网关确认超时；由驱动watchdog结束")
-            reply=json.loads(self.proc.stdout.readline())
-            if not reply.get('ok'): raise ValueError(reply.get('error','官方网关拒绝'))
-            return reply['result']
-
-    def snapshot(self):return self.call('snapshot')
-    def streaming_snapshot(self):return self.call('snapshot',prefer_cached=True)
-    def begin(self,sid,positions,velocity,ttl_ms,dynamic=False):return self.call('stream_begin',id=sid,positions=positions,velocity=velocity,ttl_ms=ttl_ms,dynamic=dynamic)
-    def update(self,sid,seq,positions,velocities=None,gripper=None):
-        body={'id':sid,'seq':seq,'positions':positions}
-        if velocities is not None:body['velocities']=velocities
-        if gripper is not None:body['gripper']=gripper
-        return self.call('stream_update',**body)
-    def finish(self,sid):return self.call('stream_finish',id=sid)
-    def close(self):
-        with self.lock:
-            self.closed=True
-            if self.proc:
-                self.proc.terminate()
-                try:self.proc.wait(3)
-                except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait()
-                self.proc=None
-            if self.err:self.err.close();self.err=None
 
 
 class FakeDriver:
@@ -124,53 +72,6 @@ def rehearsal_observation(q,cameras):
         'gripper_opening':[.5,.5],'gripper_valid':[True,True],'gripper_feedback_age_s':[0.,0.]}
 
 
-def lift_state(p):
-    """Read the whole-robot lift height from the console; 1s cache, absent on failure.
-
-    2026-10-27 用户要求：升降高度影响抓取几何，必须随采集起点绑定。
-    """
-    import httpx,math
-    cached=getattr(p,'_lift_cache',None)
-    now=time.monotonic()
-    if cached and now-cached[0]<1.:return cached[1]
-    value={}
-    try:
-        with httpx.Client(base_url=p.config.get('console_url','http://127.0.0.1:8088'),timeout=2,trust_env=False) as client:
-            data=client.get('/api/lift/status').json()
-        position=data.get('position_m')
-        if isinstance(position,(int,float)) and math.isfinite(position):
-            value={'lift_position_m':float(position),
-                'lift_fresh':bool(data.get('fresh') and data.get('received'))}
-    except Exception:
-        value={}
-    p._lift_cache=(now,value)
-    return value
-
-
-def head_state(p):
-    """Read the whole-robot head pan/tilt from the console; 1s cache, absent on failure.
-
-    2026-10-29 用户要求：头部角度是采集初始环境的一部分，随起点记录并在
-    启用时恢复（固定环境，不入训练数据）。
-    """
-    import httpx
-    cached=getattr(p,'_head_cache',None)
-    now=time.monotonic()
-    if cached and now-cached[0]<1.:return cached[1]
-    value={}
-    try:
-        with httpx.Client(base_url=p.config.get('console_url','http://127.0.0.1:8088'),timeout=2,trust_env=False) as client:
-            data=client.get('/api/body/head/status').json()
-        pitch=data.get('pitch_deg');yaw=data.get('yaw_deg')
-        if isinstance(pitch,(int,float)) and isinstance(yaw,(int,float)):
-            value={'head_pitch_deg':float(pitch),'head_yaw_deg':float(yaw),
-                'head_fresh':bool(data.get('fresh')),'head_commands_enabled':bool(data.get('commands_enabled'))}
-    except Exception:
-        value={}
-    p._head_cache=(now,value)
-    return value
-
-
 def _feed_frames(feed,names,timeout=.4,size=None):
     """Read raw frames; return their ages at the shared fetched instant."""
     out={}
@@ -202,95 +103,3 @@ def _resize_jpeg(jpeg,size,strict=False):
     except Exception as exc:
         if strict:raise ValueError('相机预览缩放失败，未发送原始大图') from exc
         return jpeg
-
-
-def _read_camera_frames(p,names):
-    """One camera source for inference and preview, including idle resubscription."""
-    import httpx
-    from .camera_feed import ensure
-    feed=ensure(p)
-    if feed is not None:
-        feed.last_observation_at=time.monotonic()
-        got=_feed_frames(feed,names)
-        # A disabled subscriber retains old frames. A nonempty stale cache is
-        # just as unready as an empty cache and must reopen the subscription.
-        if got is None or any(age>.2 for age in got[1].values()):
-            feed.set_subscription(True,cameras=names)
-            for attempt in range(12):
-                got=_feed_frames(feed,names)
-                if got is not None and all(age<=.2 for age in got[1].values()):break
-                time.sleep(.05)
-        if got is not None and all(age<=.2 for age in got[1].values()):
-            frames,ages=got
-            return frames,ages,time.monotonic(),'ros'
-    frames={};ages={}
-    with httpx.Client(base_url=p.config.get('console_url','http://127.0.0.1:8088'),timeout=1,trust_env=False) as client:
-        for name in names:
-            before=time.monotonic();response=client.get('/api/cameras/'+name+'/frame.jpg');response.raise_for_status()
-            age=float(response.headers['X-XR-Frame-Age'])+time.monotonic()-before
-            if age<0 or age>.2 or len(response.content)>4*1024*1024 or not response.content.startswith(b'\xff\xd8'):
-                raise ValueError('相机缓存陈旧/格式错误')
-            frames[name]={'jpeg':bytes(response.content),'seq':response.headers.get('X-XR-Frame-Sequence')}
-            ages[name]=(age,time.monotonic())
-    fetched=time.monotonic()
-    return frames,{n:age+fetched-at for n,(age,at) in ages.items()},fetched,'http'
-
-
-def hardware_observation(p,names,size=None):
-    """Real state and images; preview uses the same camera source, never a second stack."""
-    started=time.monotonic()
-    frames,ages,fetched,transport=_read_camera_frames(p,names)
-    # P0(wsl-closed-loop-next-plan): 保留每路源帧序号，供入模记录与新鲜度核验
-    seqs={n:fr.get('seq') for n,fr in frames.items()}
-    return _finish_observation(p,{n:fr['jpeg'] for n,fr in frames.items()},ages,fetched,started,transport,size,seqs)
-
-
-def camera_preview(p,name,size=(480,360)):
-    """Bound the preview payload on the collector before crossing the network."""
-    if name not in ('left','right','head'):raise ValueError('相机名称错误')
-    if size not in ((480,360),(640,480)):raise ValueError('预览尺寸仅支持480x360或640x480')
-    frames,ages,fetched,transport=_read_camera_frames(p,[name])
-    jpeg=_resize_jpeg(frames[name]['jpeg'],size,strict=True)
-    return jpeg,{'Cache-Control':'no-store','X-XR-Frame-Age':str(ages[name]+time.monotonic()-fetched),
-        'X-XR-Frame-Sequence':str(frames[name].get('seq') or ''),'X-XR-Preview-Source':transport}
-
-
-def _finish_observation(p,images,ages,fetched,started,transport,size,image_seq=None):
-    """Process images concurrently, then sample current joints/grippers once.
-
-    Image age includes processing and state-read latency; gripper age only includes
-    time since its actual feedback, never the processing of an earlier image.
-    """
-    import base64
-    from concurrent.futures import ThreadPoolExecutor
-    if size is not None:
-        with ThreadPoolExecutor(max_workers=len(images),thread_name_prefix='observation-image') as pool:
-            encoded=list(pool.map(lambda jpeg:_resize_jpeg(jpeg,size),images.values()))
-        images=dict(zip(images,encoded))
-    images={n:base64.b64encode(jpeg).decode() for n,jpeg in images.items()}
-    processed=time.monotonic()
-    with p.lock:
-        driver=getattr(p,'observation_driver',None)
-        if driver is None:
-            driver=SystemDriver(p);p.observation_driver=driver
-        try:state=driver.snapshot()
-        except Exception:
-            driver.close();p.observation_driver=None
-            raise
-    now=time.monotonic()
-    # The bridge stamp is taken immediately before GetState on this same host.
-    # This excludes process startup, which happens before feedback is sampled.
-    read_elapsed=now-processed
-    state_age_elapsed=max(0.,now-state.get('snapshot_monotonic_s',processed))
-    state['feedback_age_s']=state.get('feedback_age_s',-1)+state_age_elapsed
-    if state.get('gripper_feedback_age_s') is not None:
-        state['gripper_feedback_age_s']=[v+state_age_elapsed if isinstance(v,(int,float)) else None for v in state['gripper_feedback_age_s']]
-        state['gripper_source_feedback_age_s']=list(state['gripper_feedback_age_s'])
-    final_ages={n:age+now-fetched for n,age in ages.items()}
-    if not state.get('valid') or not 0<=state['feedback_age_s']<=1.:raise ValueError('关节反馈陈旧')
-    if any(not 0<=a<=1. for a in final_ages.values()):raise ValueError('相机观测处理超时，图像年龄超过1秒')
-    state.update(images=images,image_seq=image_seq or {},image_age_s=final_ages,image_source_age_s=ages,
-        observation_elapsed_s=now-started,observation_transport=transport,
-        image_processing_s=processed-fetched,state_read_s=read_elapsed,
-        image_state_skew_s=max(final_ages.values())+state['feedback_age_s'])
-    return state

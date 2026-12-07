@@ -139,22 +139,3 @@ def infer(p, job):
         if not result.get('ok') or result.get('execution') is not False or result.get('action_contract') != action_contract():
             raise ValueError('official_inference_result_invalid')
         p.update_job(job['id'], state='SUCCEEDED', result=result, progress=100)
-
-
-def install(p, model_id):
-    folder = p.var / 'models' / safe_id(model_id)
-    manifest = json.loads((folder / 'manifest.json').read_text())
-    if manifest.get('kind') != 'model':
-        raise ValueError('不是官方模型包')
-    verify_files(folder, manifest)
-    validate_model(folder, manifest)
-    ml_runtime(p)
-    with p.lock:
-        prior = p.db.get('installation', 'current')
-        value = {'model_id': model_id, 'engine': ENGINE, 'state': 'INSTALLED', 'at': utc(),
-                 'previous_model_id': prior.get('model_id') if prior else None,
-                 'execution_authorized': False, 'hardware_binding_verified': False,
-                 'action_contract': action_contract()}
-        p.db.put('installation', 'current', value)
-        p.db.put('installation-history', str(time.time_ns()), value)
-        return value

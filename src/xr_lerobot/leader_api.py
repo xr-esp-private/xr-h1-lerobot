@@ -31,11 +31,10 @@ class Session(BaseModel):
     duration_s: float = Field(default=60,ge=1,le=3600)
 
 def register(app,p,trainer):
-    # Collector cannot construct/open a USB backend through these routes.
     from .wired_teleop import direct_enabled
 
     wired = direct_enabled(p)
-    leader=Leader(p) if p.config["role"]=="trainer" else None
+    leader=Leader(p)
     p.leader=leader
     prefix="/api/v1/leader"
     def route(method,path,fn): getattr(app,method)(prefix+path,dependencies=[Depends(trainer)])(fn)
@@ -49,6 +48,13 @@ def register(app,p,trainer):
                 "source_layout": layout, "auto_connect": False}
     route("get","/devices",inventory)
     route("get","/state",lambda:leader.state())
+    from .leader.serial_binding import SerialBinding
+    binding = SerialBinding(p, leader)
+    leader.serial_binding = binding
+    route('get', '/serial-binding', binding.status)
+    route('post', '/serial-binding/start', binding.start)
+    route('post', '/serial-binding/next', binding.next)
+    route('post', '/serial-binding/cancel', binding.cancel)
     def home_preview(side:str='both',speed_deg_s:float=DEFAULT_SPEED_DEG_S,native_zero:bool=False):
         with leader.lock:return leader.home.preview(side,speed_deg_s,native_zero=wired or native_zero)
     route('get','/home/preview',home_preview)
@@ -108,9 +114,32 @@ def register(app,p,trainer):
                 await asyncio.sleep(.1)
         return StreamingResponse(stream(),media_type="text/event-stream",headers={"Cache-Control":"no-cache","X-Accel-Buffering":"no"})
     route("get","/events",events)
-
+    _register_gripper(p, leader, route)
     if not wired:
         _register_legacy(p, leader, route)
+
+
+def _register_gripper(p, leader, route):
+    def gripper_mapping(body:dict):
+        with leader.lock:
+            leader.busy()
+            if not any(side in body for side in ('left','right')):raise ValueError('缺少左右爪子配置')
+            rows=dict(leader.mapping.get('grippers') or {})
+            for side in ('left','right'):
+                row=body.get(side)
+                if row is None:continue
+                closed,open_=row.get('closed_raw'),row.get('open_raw')
+                if row.get('enabled') is not True and closed is None and open_ is None:
+                    rows[side]={**rows.get(side,{}),'enabled':False,'input':'joy'}
+                    continue
+                if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not 0<=v<=4095 for v in (closed,open_)) or abs(open_-closed)<64:
+                    raise ValueError(side+'：闭合/张开原始值需在0–4095且间隔≥64（现场按压采值）')
+                rows[side]={'enabled':row.get('enabled') is True,'input':'joy','closed_raw':float(closed),'open_raw':float(open_),'deadband':.02}
+            if not rows:raise ValueError('缺少左右爪子配置')
+            value={**leader.mapping,'grippers':rows}
+            value['id']=uuid.uuid4().hex
+            p.db.put("leader","mapping",value);leader.mapping=value;return value
+    route("post","/gripper-mapping",gripper_mapping)
 
 
 def _register_legacy(p, leader, route):
@@ -163,26 +192,6 @@ def _register_legacy(p, leader, route):
             preview({"joint_names":NAMES,"position_rad":[0]*14,"valid":True,"leader_profile_version":None},value)
             p.db.put("leader","mapping",value);leader.mapping=value;return value
     route("post","/mapping",mapping)
-    def gripper_mapping(body:dict):
-        with leader.lock:
-            leader.busy()
-            if not any(side in body for side in ('left','right')):raise ValueError('缺少左右爪子配置')
-            rows=dict(leader.mapping.get('grippers') or {})
-            for side in ('left','right'):
-                row=body.get(side)
-                if row is None:continue
-                closed,open_=row.get('closed_raw'),row.get('open_raw')
-                if row.get('enabled') is not True and closed is None and open_ is None:
-                    rows[side]={**rows.get(side,{}),'enabled':False,'input':'joy'}
-                    continue
-                if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not 0<=v<=4095 for v in (closed,open_)) or abs(open_-closed)<64:
-                    raise ValueError(side+'：闭合/张开原始值需在0–4095且间隔≥64（现场按压采值）')
-                rows[side]={'enabled':row.get('enabled') is True,'input':'joy','closed_raw':float(closed),'open_raw':float(open_),'deadband':.02}
-            if not rows:raise ValueError('缺少左右爪子配置')
-            value={**leader.mapping,'grippers':rows}
-            value['id']=uuid.uuid4().hex
-            p.db.put("leader","mapping",value);leader.mapping=value;return value
-    route("post","/gripper-mapping",gripper_mapping)
     route("get","/mapping/preview",lambda:preview(leader.state(),leader.mapping))
 
     def start(body:Session,x_idempotency_key:str|None=Header(None)): return leader.start_recording(body.model_dump(),x_idempotency_key)

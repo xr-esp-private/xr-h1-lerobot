@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 import subprocess
-import ssl
 import time
 import signal
 from contextlib import contextmanager
@@ -42,35 +41,29 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("init", "serve", "diagnose", "wait"))
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
-    parser.add_argument("--role", choices=("trainer", "collector"))
     args = parser.parse_args()
     root = Path(args.root).resolve()
     if (root / "config/leader-joint-semantics.json").is_file():
         os.environ["XR_LEROBOT_ROOT"] = str(root)
     if args.command == "init":
         target = root / "config/local.json"
-        if not target.exists():
-            if not args.role:
-                parser.error("init requires --role")
-            atomic_json(target, json.loads((root / f"config/{args.role}.json").read_text()))
+        from .configuration import load
+        atomic_json(target, load(root))
         p = Platform(root)
         print(json.dumps({**p.identity(), "credentials_file": str(p.var / "identity/identity.json")}, ensure_ascii=False))
     elif args.command == "wait":
         import httpx
         p = Platform(root)
         wired_only = direct_enabled(p)
-        context = True if wired_only else ssl.create_default_context(cafile=str(p.cert))
         urls = [f"http://localhost:{p.config['port']}/api/v1/health"]
-        if not wired_only:
-            urls.append(f"https://localhost:{p.config.get('peer_port',8094)}/api/v1/health")
-        with httpx.Client(verify=context, trust_env=False, timeout=2) as client:
+        with httpx.Client(trust_env=False, timeout=2) as client:
             for _ in range(30):
                 try:
                     responses = [client.get(url) for url in urls]
                     for response in responses:
                         response.raise_for_status()
                     if all(response.json()["device_id"] == p.device_id for response in responses):
-                        print("platform ready: " + p.config["role"])
+                        print("workstation ready")
                         return
                 except httpx.HTTPError:
                     pass
@@ -93,9 +86,6 @@ def main():
             app = create_app(p)
             common = dict(app=app, host=p.config.get("bind_host", "0.0.0.0"), lifespan="off", access_log=False, timeout_graceful_shutdown=5)
             servers = [Server(uvicorn.Config(**common, port=p.config["port"]))]
-            if not direct_enabled(p):
-                servers.append(Server(uvicorn.Config(**common, port=p.config.get("peer_port", 8094),
-                    ssl_certfile=str(p.cert), ssl_keyfile=str(p.key))))
             def stop():
                 p.closing.set()  # Finish SSE and passive teaching workers before waiting for HTTP shutdown.
                 for server in servers:

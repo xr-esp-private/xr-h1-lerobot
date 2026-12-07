@@ -1,0 +1,99 @@
+"""Clean-install and migration checks for the single-machine product boundary."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import pytest
+
+from fastapi.testclient import TestClient
+from xr_lerobot.app import create_app
+from xr_lerobot.configuration import DEFAULTS, WIRED, normalize
+from xr_lerobot.core import Platform, atomic_json
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize('name', ['var/private.json', 'config/local.json', '.env',
+    '.venv/lib/secret.py', '.ai/memory/active.md', 'src/xr_lerobot/var/private.json',
+    'assets/.env.production', 'assets/private.key', 'tools/ros/session.log',
+    'src/xr_lerobot/__pycache__/core.pyc', 'frontend/dist/assets/private.pem'])
+def test_release_rejects_machine_state_even_under_runtime_directories(name):
+    spec = importlib.util.spec_from_file_location('release_allowlist', ROOT/'tools/build_release.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert not module.included(name)
+
+
+def test_default_and_old_configuration_keep_calibration_without_network_roles(tmp_path):
+    assert json.loads((ROOT / 'config/default.json').read_text()) == {**DEFAULTS, **WIRED}
+    value = normalize({'role': 'trainer', 'peer_port': 8094, 'ros_teleop_domain': 81,
+                       'ros_direct_wired': False, 'console_url': 'http://old:8088',
+                       'ros_direct_calibration_sha256': 'a' * 64, 'allow_hardware_execution': True})
+    assert not {'role', 'peer_port', 'ros_teleop_domain', 'console_url', 'ros_direct_wired'} & value.keys()
+    assert value['ros_direct_calibration_sha256'] == 'a' * 64
+    assert value['allow_hardware_execution'] is True
+    assert normalize({'role': 'collector', 'allow_hardware_execution': True})['allow_hardware_execution'] is False
+    p = Platform(tmp_path, {**value, 'ros_teleop_enabled': False})
+    assert not p.cert.exists() if hasattr(p, 'cert') else not (p.var / 'identity/cert.pem').exists()
+
+
+def test_local_model_rehearsal_and_wired_execution_share_live_api(tmp_path, monkeypatch):
+    p = Platform(tmp_path, {'ros_teleop_enabled': False})
+    folder = p.var / 'models/test-model'
+    folder.mkdir()
+    atomic_json(folder / 'manifest.json', {'policy': 'act'})
+    app = create_app(p)
+    launched = []
+    monkeypatch.setattr(p, 'launch', lambda job, worker: launched.append(job))
+    with TestClient(app, base_url='http://test:8092') as client:
+        body = {'source': 'policy', 'mode': 'rehearsal', 'transport': 'wired',
+                'model_id': 'test-model', 'ttl_ms': 1000}
+        response = client.post('/api/v1/follow-jobs', json=body)
+        assert response.status_code == 200, response.text
+        assert len(launched) == 1
+        p.update_job(launched[0]['id'], state='SUCCEEDED')
+        response = client.post('/api/v1/follow-jobs', json={**body, 'mode': 'hardware',
+            'target_device_id': 'wired-h1', 'confirm': True})
+        assert response.status_code == 200, response.text
+        assert launched[-1]['spec']['transport'] == 'wired'
+        assert client.get('/api/v1/devices').status_code == 404
+
+
+def test_release_is_self_contained_and_excludes_machine_state(tmp_path):
+    spec = importlib.util.spec_from_file_location('build_workstation_release', ROOT / 'tools/build_release.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    archive = tmp_path / 'release.tar.gz'
+    module.build(ROOT, archive, 'test-tag', 'test-revision')
+    with tarfile.open(archive) as bundle:
+        names = set(bundle.getnames())
+        assert 'xr-h1-lerobot/frontend/dist/index.html' in names
+        assert 'xr-h1-lerobot/src/xr_lerobot/configuration.py' in names
+        for helper in ('install_usb_mapping.py', 'leader_usb_helper.py', 'map_leader_serial.py'):
+            assert 'xr-h1-lerobot/tools/' + helper in names
+        assert not any('/var/' in n or '/.venv' in n or '/config/local.json' in n
+                       or '/tools/release/' in n or '/tests/' in n for n in names)
+        bundle.extractall(tmp_path / 'unpacked', filter='data')
+    source = tmp_path / 'unpacked/xr-h1-lerobot'
+    # Import the extracted code with the lightweight test interpreter, without ROS/ML startup.
+    script = "import sys;sys.path.insert(0,'src');from xr_lerobot.core import Platform;from xr_lerobot.app import create_app;p=Platform('.',{'ros_teleop_enabled':False});assert any(r.path=='/api/v1/follow-jobs' for r in create_app(p).routes)"
+    subprocess.run([__import__('sys').executable, '-c', script], cwd=source, check=True)
+
+
+def test_standard_service_install_configures_usb_helper_first(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('workstation_service', ROOT / 'tools/service.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, 'ROOT', tmp_path)
+    monkeypatch.setattr(module.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(module.sys, 'argv', ['service.py', 'install'])
+    calls = []
+    monkeypatch.setattr(module.subprocess, 'run', lambda command, **kw: calls.append(command))
+    module.main()
+    assert calls[0][:2] == ['sudo', '/usr/bin/python3']
+    assert calls[0][2].endswith('/tools/install_usb_mapping.py')
+    assert calls[0][3] == '--user'
+    assert ['systemctl', '--user', 'restart', 'xr-lerobot.service'] in calls
+    assert module.usb_helper_command(tmp_path/'a path', 'wlab') == [
+        'sudo','/usr/bin/python3',str(tmp_path/'a path/tools/install_usb_mapping.py'),'--user','wlab']

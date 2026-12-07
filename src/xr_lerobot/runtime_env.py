@@ -18,8 +18,6 @@ APP_PACKAGES = (
     'fastapi>=0.115.12',
     'uvicorn>=0.34.2',
     'httpx>=0.28.1',
-    'zeroconf>=0.147.0',
-    'cryptography>=44.0.3',
     'pydantic>=2.11.4',
     'pyserial>=3.5',
 )

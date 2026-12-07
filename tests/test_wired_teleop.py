@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 def load_wire():
-    path = Path(__file__).parents[1] / "tools" / "ros" / "teleop_wire.py"
+    path = Path(__file__).parents[1] / "tools" / "ros" / "wired_position.py"
     spec = importlib.util.spec_from_file_location("wired_teleop_wire", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -45,7 +45,7 @@ def test_position_lease_rejects_stale_input_and_never_repeats_target(monkeypatch
     lease.begin(start, [0.] * 14, 1.)
     update = {"id": "session", "position_rad": [.3] * 14, "seq": 1, "sent_at": 1.01}
     lease.submit(update, 1.02)
-    assert lease.target(1.025, [0.] * 14)[1] == [.05] * 14
+    assert lease.target(1.025, [0.] * 14)[1] == pytest.approx([.075] * 14)
     assert lease.target(1.045, [0.] * 14) is None
     with pytest.raises(ValueError, match="过期"):
         lease.submit(update, 1.045)
@@ -54,6 +54,18 @@ def test_position_lease_rejects_stale_input_and_never_repeats_target(monkeypatch
     lease.stop()
     with pytest.raises(ValueError, match="已结束"):
         lease.submit({**update, "seq": 2, "sent_at": 1.18}, 1.18)
+
+    paced = PositionLease()
+    paced.begin(start, [0.] * 14, 2.)
+    paced.submit({"id": "session", "position_rad": [.02] * 14, "seq": 1, "sent_at": 2.0,
+                  "velocity_rad_s": [.2] * 14}, 2.0)
+    assert paced.target(2.01, [0.] * 14)[1] == pytest.approx([.02] * 14)
+    paced.submit({"id": "session", "position_rad": [1.] * 14, "seq": 2, "sent_at": 2.01,
+                  "velocity_rad_s": [6.] * 14}, 2.01)
+    assert paced.target(2.02, [0.] * 14)[1] == pytest.approx([.095] * 14)
+    paced.submit({"id": "session", "position_rad": [.09] * 14, "seq": 3, "sent_at": 2.02,
+                  "velocity_rad_s": [1.] * 14}, 2.02)
+    assert paced.target(2.03, [.075] * 14)[1] == pytest.approx([.09] * 14)
 
 
 def test_direct_wired_transport_does_not_use_legacy_discovery(monkeypatch, tmp_path):
@@ -142,6 +154,8 @@ def test_direct_wired_capture_reports_published_target_and_stops_on_feedback_los
     session = target.begin({**SPEC, "mode": "hardware", "confirm": True, "handheld_capture": True,
                             "speed_mode": "source", "velocity_mode": "adaptive",
                             "action_contract": target.driver_state()["contract"]}, "key")
+    assert session['spec']['velocity_mode']=='position'
+    assert target.driver_state()['stream_velocity_protocol']==0
     sid = session["id"]
     hold_frame = body(capture_generation=0, velocity_rad_s=[0.] * 14)
     result = target.update(sid, hold_frame)
@@ -153,7 +167,7 @@ def test_direct_wired_capture_reports_published_target_and_stops_on_feedback_los
                 {"action": "resume", "position_rad": [0.] * 14, "event_id": "resume"})
     assert not target.update(sid, hold_frame)["accepted"]
     assert p.ros_transport.calls == ["wired_begin", "wired_target"]
-    follow_frame = body(2, capture_generation=1, velocity_rad_s=[0.] * 14,
+    follow_frame = body(2, capture_generation=1,
                         leader_observation={"seq": 2, "joint_names": JOINT_NAMES,
                                             "position_rad": [0.] * 14, "raw_motor_rad": [0.] * 14,
                                             "feedback_age_max_s": .01, "frame_span_s": .01})
@@ -245,7 +259,8 @@ def test_direct_recording_uses_published_positions_in_local_dataset(tmp_path, mo
     cameras = ["left", "right", "head"]
     local_images = LocalTarget(p).observation(cameras)["images"]
     jpegs = {name: base64.b64decode(local_images[name]) for name in cameras}
-    monkeypatch.setattr("xr_lerobot.action_recording.httpx.Client",
+    import httpx
+    monkeypatch.setattr(httpx, "Client",
                         lambda *a, **kw: pytest.fail("direct recording must not create a console HTTP client"))
 
     class Feed:
@@ -360,7 +375,7 @@ def test_handheld_job_cannot_fall_back_to_http_or_legacy_dds(monkeypatch, tmp_pa
                "handheld_capture": True, "continuous": True, "confirm": True,
                "speed_mode": "source", "velocity_mode": "adaptive"}
     with TestClient(app, base_url="http://test:8092") as client:
-        assert client.post("/api/v1/follow-jobs", json=payload).status_code == 404
+        assert client.post("/api/v1/follow-jobs", json=payload).status_code == 409
         for transport in ("http", "ros2"):
             with pytest.raises(ValueError):
                 p.start_follow_job({**payload, "transport": transport}, capture.token)
@@ -393,13 +408,13 @@ def test_wired_app_exposes_local_workflows_and_rejects_historical_peer_access(tm
     app = create_app(p)
     monkeypatch.setattr(p.ros_transport, "start", lambda: None)
     with TestClient(app, base_url="http://test:8092") as web:
-        assert p.discovery is None and p.ros_transport.wire is None
+        assert p.discovery is None and not hasattr(p.ros_transport, "wire")
         cap = web.get("/api/v1/capabilities").json()
         assert cap["wired_only"] is True and "peer_url" not in cap
         routes = web.get("/openapi.json").json()["paths"]
         for root in ("bootstrap", "devices", "pairing-code", "pairings", "uploads", "batch-pull",
                      "transfers", "pending-transfers", "rsync-status", "collections",
-                     "cameras", "follow-jobs", "follow-sessions", "follow-driver-state",
+                     "cameras", "follow-sessions", "follow-driver-state",
                      "model-installations", "local-policy-jobs", "leader/teleop-link"):
             assert all(path != f"/api/v1/{root}" and not path.startswith(f"/api/v1/{root}/") for path in routes)
         for route in ("datasets", "datasets/{did}/archive", "dataset-trash", "training-jobs",
@@ -581,3 +596,128 @@ def test_saved_pose_replay_holds_wrist_until_six_axes_arrive(tmp_path):
                                   "position_rad": goal})["capture_generation"] == 3
     finally:
         target.engine.close()
+
+
+def test_fast_position_follow_does_not_wait_for_slave_feedback_or_integrate_velocity():
+    import math
+    import pytest
+    wire=load_wire();lease=wire.PositionLease()
+    lease.begin({'id':'fast','position_rad':[0.]*14,'limits':[(-1.,1.)]*14},[0.]*14,0.)
+    previous=[0.]*14
+    for i in range(1,81):
+        now=i*.01;goal=[.4*math.sin(2*math.pi*1.5*now)]*14
+        # Deliberately stationary feedback separates command shaping from
+        # the slave plant. This taught trajectory is inside the OEM step cap.
+        lease.submit({'id':'fast','seq':i,'sent_at':now,'position_rad':goal},now)
+        _,command=lease.target(now,[0.]*14)
+        assert command==pytest.approx(goal)
+        assert max(abs(q-p) for q,p in zip(command,previous))<.1
+        assert not lease.last_diagnostics['clipped_joint_indices']
+        previous=command
+    assert lease.last_diagnostics['feedback_position_rad']==[0.]*14
+    assert lease.last_diagnostics['velocity_feedforward'] is False
+
+
+def test_fast_reversal_respects_previous_command_and_burst_timing():
+    import pytest
+    wire=load_wire();lease=wire.PositionLease()
+    lease.begin({'id':'reverse','position_rad':[0.]*14,'limits':[(-1.,1.)]*14},[0.]*14,0.)
+    for seq,now,goal in ((1,.01,.3),(2,.02,-.3),(3,.022,-.3)):
+        previous=lease.command[:]
+        lease.submit({'id':'reverse','seq':seq,'sent_at':now,'position_rad':[goal]*14},now)
+        _,command=lease.target(now,[0.]*14)
+        assert max(abs(q-p) for q,p in zip(command,previous))<=wire.MAX_COMMAND_STEP_RAD+1e-9
+        if seq==2:assert command==pytest.approx([0.]*14)  # old actual-window code jumped +.075 -> -.075
+        if seq==3:assert command==pytest.approx([-.015]*14)  # 2ms burst cannot spend another full 10ms step
+    assert lease.last_diagnostics['clipped_joint_indices']==list(range(14))
+
+
+def test_consumer_coalescing_at_any_phase_keeps_oem_step_legal():
+    import pytest
+    wire=load_wire()
+    lease=wire.PositionLease()
+    lease.begin({'id':'coalesce','position_rad':[0.]*14,'limits':[(-2.,2.)]*14},[0.]*14,0.)
+    times=[.010,.018,.028,.036,.046,.054,.064,.072,.082,.090,.100]
+    publications=[(0.,[0.]*14)]
+    for seq,now in enumerate(times,1):
+        lease.submit({'id':'coalesce','seq':seq,'sent_at':now,'position_rad':[1.5]*14},now)
+        publications.append((now,lease.target(now,[0.]*14)[1]))
+    assert publications[2][1]==pytest.approx([.095]*14)  # .135 used to pass only adjacent-publish checks
+    for phase_index in range(100):
+        consumed=[0.]*14
+        for tick in range(12):
+            at=phase_index*.0001+tick*.01
+            latest=next(q for stamp,q in reversed(publications) if stamp<=at+1e-12)
+            assert max(abs(a-b) for a,b in zip(latest,consumed))<.1
+            consumed=latest
+
+
+def test_wired_hold_freezes_published_angle_when_requested_target_was_shaped(tmp_path):
+    from test_follow_execution import SPEC,body,platform
+    from xr_lerobot.follow_driver import FakeDriver
+    from xr_lerobot.follow_execution import Execution
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    class ShapedDriver(FakeDriver):
+        def update(self,sid,seq,positions,velocities=None,gripper=None):
+            ack=super().update(sid,seq,positions,velocities,gripper)
+            return {**ack,'delivery':'published','published_position_rad':[.075]*14}
+    p=platform(tmp_path,allow_hardware_execution=True)
+    d=ShapedDriver();engine=Execution(p,factory=lambda:d)
+    session=engine.begin({**SPEC,'transport':'wired','wired_h1':True,'mode':'hardware','confirm':True,
+        'speed_mode':'source','handheld_capture':True,'action_contract':d.contract},'admin','hold-published')
+    sid=session['id']
+    resumed=engine.capture_control(sid,{'action':'resume','event_id':'resume','position_rad':[0.]*14},'admin')
+    ack=engine.update(sid,body(position_rad=[.3]*14,capture_generation=resumed['capture_generation'],
+        leader_observation={'seq':1,'joint_names':JOINT_NAMES,'position_rad':[.3]*14,'raw_motor_rad':[.3]*14,
+                            'feedback_age_max_s':.01,'frame_span_s':.01}),'admin',origin='wired')
+    assert ack['position_rad']==[.3]*14
+    held=engine.capture_control(sid,{'action':'hold','event_id':'save'},'admin')
+    assert held['capture_hold']['position_rad']==[.075]*14
+    engine.close()
+
+
+def test_wired_sender_keeps_current_position_when_velocity_is_unavailable(tmp_path,monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from test_follow_execution import platform
+    from xr_lerobot import follow_sender
+    from xr_lerobot.wired_teleop import WiredTarget
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+    p=platform(tmp_path);sent=[]
+    class Leader:
+        lock=threading.RLock();following=None;recording=None;seq=0
+        home=SimpleNamespace(active=False)
+        mapping={'id':'map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+        def state(self):
+            self.seq+=1;q=.02*self.seq
+            return {'valid':True,'control_raw_ready':True,'seq':self.seq,'source_layout':HANDHELD_LAYOUT,
+                'leader_profile_version':'leader','mapping_version':'map','frame_span_s':.01,
+                'joint_names':JOINT_NAMES,'position_rad':[q]*14,
+                'joints':[{'name':n,'position_rad':q,'raw_rad':q,'raw_valid':True,
+                           'velocity_rad_s':None,'logical_velocity_rad_s':None,'feedback_age_s':.01} for n in JOINT_NAMES]}
+    class Target(WiredTarget):
+        def __init__(self):pass
+        def driver_state(self):return {'valid':True,'position_rad':[0.]*14,'contract':{'coordinate_space':'vendor_joint'}}
+        def begin(self,spec,key):
+            assert spec['velocity_mode']=='position'
+            return {'id':'s','last_target_rad':[0.]*14,'spec':{'held_joint_names':[]},
+                    'joint_limits':[{'minimum_rad':-2.,'maximum_rad':2.}]*14}
+        def update(self,sid,payload):
+            sent.append(payload)
+            if len(sent)==2:p.stops[job['id']].set()
+            return {'seq':payload['seq'],'driver':{'delivery':'published'}}
+        def stop(self,sid):return {'state':'STOPPED'}
+        def close(self):pass
+    p.leader=Leader()
+    monkeypatch.setattr(follow_sender,'preview_velocity',lambda *a,**k:(_ for _ in ()).throw(AssertionError('unused speed cannot stall position samples')))
+    monkeypatch.setattr(follow_sender,'OfficialArmFilter',lambda:(_ for _ in ()).throw(AssertionError('record_data EMA must not filter wired position samples')))
+    job,_=p.new_job('follow-control',{'mode':'hardware','source':'leader','transport':'wired','velocity_mode':'adaptive',
+        'speed_mode':'source','continuous':True,'start_mode':'absolute','record':False,'duration_s':1.,'fps':5,'cameras':['left']})
+    follow_sender.run(p,job,target_factory=Target)
+    done=p.db.get('job',job['id'])
+    assert done['state']=='CANCELLED',done.get('error')
+    assert len(sent)==2
+    for payload in sent:
+        assert payload['position_rad']==payload['leader_observation']['raw_motor_rad']
+        assert 'velocity_rad_s' not in payload

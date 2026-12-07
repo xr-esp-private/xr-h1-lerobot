@@ -9,3 +9,5 @@ config/local.json
 dist/
 config/xr-lerobot.service
 .env*
+.vitepress/cache/
+.vitepress/dist/

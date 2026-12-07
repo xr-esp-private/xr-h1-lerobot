@@ -1,74 +1,55 @@
-"""Portable installation from a clean checkout; no stored device identity is copied."""
+"""Install the teaching workstation into its existing official H1 environment."""
 import argparse
 import json
-import platform
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from xr_lerobot.configuration import load
+from xr_lerobot.core import atomic_json
+from xr_lerobot.runtime_env import official_python
 
 
-def commands(role, root=ROOT, python=None, source_url=None, device="auto"):
-    del source_url
-    sys.path.insert(0, str(ROOT / "src"))
-    from xr_lerobot.runtime_env import official_python
+def commands(root=ROOT, python=None, device="auto"):
     py = str(python or official_python())
-    return [[py, str(root / "tools/install_ml.py"), "--role", role, "--device", device]]
-
-
-def verify_vendor(root=ROOT):
-    source = json.loads((ROOT / "config/source.json").read_text())
-    actual = subprocess.check_output(["git", "-C", str(root / "vendor/lerobot"), "rev-parse", "HEAD"], text=True).strip()
-    if actual != source["commit"]:
-        raise RuntimeError("LeRobot 源码提交不一致；请核对 config/source.json，不继续安装")
+    return [[py, str(root / "tools/install_ml.py"), "--device", device],
+            [py, "-c", "from xr_lerobot.leader.native import build; print(build())"]]
 
 
 def main():
-    parser = argparse.ArgumentParser(description="从干净仓库安装采集端或训练端")
-    parser.add_argument("--role", choices=("collector", "trainer"), required=True)
-    parser.add_argument("--host", help="优先使用的局域网 IPv4，可省略")
-    parser.add_argument("--interface", help="多网卡时指定用于设备发现的网卡名")
-    parser.add_argument("--console-url", default="http://127.0.0.1:8088")
-    parser.add_argument("--source-url", help="案例仓库镜像 URL；仍必须包含固定提交")
-    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"), help="默认自动选择训练设备")
+    parser = argparse.ArgumentParser(description="安装单机有线示教与训练平台")
+    parser.add_argument("--host", help="网页显示的本机 IPv4 地址")
+    parser.add_argument("--interface", help="连接原厂整机的有线网卡")
+    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--skip-ui", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    import ipaddress
     if args.host:
+        import ipaddress
         ipaddress.IPv4Address(args.host)
     if sys.version_info[:2] != (3, 12):
-        parser.error("精确锁要求 Python 3.12")
-    machine = platform.machine()
-    if (args.role == "trainer" and machine != "x86_64") or (args.role == "collector" and machine not in ("aarch64", "arm64")):
-        parser.error("trainer 锁用于 x86_64 CPU/CUDA，collector 锁用于 ARM64")
-    config = ROOT / "config/local.json"
-    if config.exists() and json.loads(config.read_text())["role"] != args.role:
-        parser.error("已有设备角色不同；请使用独立目录，避免复用另一角色的身份")
-    steps = commands(args.role, source_url=args.source_url, device=args.device)
-    py = steps[0][0]
-    if args.role == "trainer":
-        steps += [[py, "-c", "from xr_lerobot.leader.native import build; print(build())"]]
+        parser.error("官方 H1 环境需要 Python 3.12")
+    steps = commands(device=args.device)
     if not args.skip_ui:
-        steps += [["npm", "ci", "--prefix", str(ROOT / "frontend")], ["npm", "run", "build", "--prefix", str(ROOT / "frontend")]]
+        steps += [["npm", "ci", "--prefix", str(ROOT / "frontend")],
+                  ["npm", "run", "build", "--prefix", str(ROOT / "frontend")]]
     if args.dry_run:
-        print(json.dumps({"root": str(ROOT), "role": args.role, "commands": steps}, indent=2))
+        print(json.dumps({"root": str(ROOT), "commands": steps}, indent=2))
         return
     for argv in steps:
         subprocess.run(argv, cwd=ROOT, check=True)
-    config = ROOT / "config/local.json"
-    if not config.exists():
-        value = json.loads((ROOT / f"config/{args.role}.json").read_text())
-        value.pop("host", None)
-        if args.host:
-            value["host"] = args.host
-        if args.interface:
-            value["discovery_interface"] = args.interface
-        value.update(console_url=args.console_url, ml_device=args.device if args.role=="trainer" else "cpu")
-        config.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    subprocess.run([py, "-m", "xr_lerobot.cli", "init", "--root", str(ROOT), "--role", args.role], check=True)
-    print("安装完成；使用 tools/service.py 安装服务，或相邻 ROS tools/xrctl lerobot apply。")
+    value = load(ROOT)
+    value["ml_device"] = args.device
+    value.setdefault("leader_layout", "vendor-handheld-v1")
+    if args.host:
+        value["host"] = args.host
+    if args.interface:
+        value["ros_direct_interface"] = args.interface
+    atomic_json(ROOT / "config/local.json", value)
+    subprocess.run([steps[0][0], "-m", "xr_lerobot.cli", "init", "--root", str(ROOT)], check=True)
+    print("安装完成；使用 tools/service.py install 启动用户服务。")
 
 
 if __name__ == "__main__":

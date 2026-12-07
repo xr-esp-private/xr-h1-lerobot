@@ -44,13 +44,9 @@ def choose_backend(requested='auto', root=ROOT, run=subprocess.run):
     return 'cpu'
 
 
-def commands(role, device, root=ROOT, python=None):
-    if role not in ('trainer', 'collector'):
-        raise ValueError('未知角色')
+def commands(device, root=ROOT, python=None):
     if device not in ('cpu', 'cuda'):
         raise ValueError('需已解析的cpu/cuda')
-    if role == 'collector' and device != 'cpu':
-        raise ValueError('collector使用CPU依赖')
     py = str(python or official_python())
     pip = [py, '-m', 'pip', 'install', '--upgrade-strategy', 'only-if-needed',
            '--constraint', 'config/official-ml-constraints.txt']
@@ -61,22 +57,21 @@ def commands(role, device, root=ROOT, python=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--role', required=True, choices=['trainer', 'collector'])
     parser.add_argument('--device', default='auto', choices=['auto', 'cpu', 'cuda'])
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     python = official_python()
     if not python.is_file():
         raise SystemExit('未找到官方环境 ' + str(python) + '。请先完成官方安装并 source ~/h1_env.sh')
-    device = 'cpu' if args.role == 'collector' else choose_backend(args.device)
-    steps = commands(args.role, device, python=python)
-    print(json.dumps({'role': args.role, 'requested_device': args.device, 'install_backend': device,
+    device = choose_backend(args.device)
+    steps = commands(device, python=python)
+    print(json.dumps({'requested_device': args.device, 'install_backend': device,
                       'python': str(python), 'commands': steps}, ensure_ascii=False), flush=True)
     if args.dry_run:
         return
     for argv in steps:
         subprocess.run(argv, cwd=ROOT, check=True)
-    env = {**os.environ, 'XR_ML_DEVICE': args.device if args.role == 'trainer' else 'cpu'}
+    env = {**os.environ, 'XR_ML_DEVICE': args.device}
     subprocess.run([str(python), str(ROOT / 'tools/probe_ml.py')], cwd=ROOT, env=env, check=True)
 
 

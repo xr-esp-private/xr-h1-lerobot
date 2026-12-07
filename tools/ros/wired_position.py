@@ -1,10 +1,35 @@
 """Guard the direct position lease in the process that owns the ROS publishers."""
 
-from teleop_wire import split_wired_position
+import math
+from collections import deque
+
+
+def split_wired_position(payload):
+    """Split the 14-axis logical target into official left/right 7-axis topics."""
+    if not isinstance(payload, dict):
+        raise ValueError('wired payload required')
+    positions = payload.get('position_rad')
+    if not isinstance(positions, list) or len(positions) != 14:
+        raise ValueError('wired 14-axis position required')
+    if any(isinstance(q, bool) or not isinstance(q, (int, float)) for q in positions):
+        raise ValueError('wired position must be numeric')
+    if not all(-100.0 < float(q) < 100.0 for q in positions):
+        raise ValueError('wired position out of protocol range')
+    return [float(q) for q in positions[:7]], [float(q) for q in positions[7:]]
 
 SIDES = ("left", "right")
 FEEDBACK_MAX_AGE = .2
 TARGET_MAX_AGE = .15
+# Verified against the running OEM ELF (SHA256 2490140b5550...): streamingLoop
+# rejects changes from its PREVIOUS SUCCESSFUL COMMAND, not measured feedback.
+# Keep consecutive published targets within that 0.10rad step contract.
+MAX_COMMAND_STEP_RAD = .075
+COMMAND_PERIOD_S = .01
+# One verified 100Hz OEM cycle plus the worker's 2ms scheduling quantum.
+# Include the predecessor at the window boundary: ROS may coalesce two of
+# our publications before the OEM consumes its next latest target.
+CONSUMER_GUARD_S = .012
+MAX_CONSUMED_STEP_RAD = .095
 
 COMMAND_QUIET_S = .75
 POSITION_TOPICS = tuple(f"/{side}_arm/joint_position_command" for side in SIDES)
@@ -74,8 +99,11 @@ class PositionLease:
         self.last_seq = 0
         self.last_target_at = 0.
         self.command = None
+        self.command_at = None
+        self.command_history = deque()
         self.limits = ()
         self.position_publish_attempted = False
+        self.last_diagnostics = None
 
     def begin(self, packet, actual, now):
         if self.id is not None or not isinstance(packet.get("id"), str):
@@ -94,6 +122,8 @@ class PositionLease:
         self.id = packet["id"]
         self.limits = limits
         self.command = actual[:]
+        self.command_at = now
+        self.command_history.append((now,actual[:]))
         self.last_target_at = now
 
     def submit(self, packet, now):
@@ -115,8 +145,14 @@ class PositionLease:
         left, right = split_wired_position(packet)
         if any(not a <= q <= b for q, (a, b) in zip(left + right, self.limits)):
             raise ValueError("直连目标超过整机软限位")
+        velocities = packet.get("velocity_rad_s")
+        if velocities is not None and (
+                not isinstance(velocities, list) or len(velocities) != 14
+                or any(isinstance(v, bool) or type(v) not in (int, float) or not math.isfinite(v)
+                       for v in velocities)):
+            raise ValueError("示教速度不合法")
         replaced = self.pending
-        self.pending = (packet, left + right)
+        self.pending = (packet, left + right, None if velocities is None else [float(v) for v in velocities])
         self.last_seq = sequence
         self.last_target_at = packet["sent_at"]
         return replaced
@@ -128,18 +164,40 @@ class PositionLease:
             raise ValueError("示教目标断流，请人工重新接管")
         if self.pending is None:
             return None
-        packet, goal = self.pending
+        packet, goal, _velocities = self.pending
         self.pending = None
         command = []
-        for old, desired, q, (lo, hi) in zip(self.command, goal, actual, self.limits):
-            # Both the requested rate and the OEM positional acceptance window
-            # must be met. An empty intersection requires stopping.
-            lower = max(old-.05, q-.075, lo)
-            upper = min(old+.05, q+.075, hi)
+        elapsed = max(0., now-self.command_at)
+        # Sampling/IPC jitter can deliver two fresh targets inside one OEM
+        # cycle. Bound their cumulative step too, using elapsed publication
+        # time, never the leader's delayed velocity estimate or slave feedback.
+        step = MAX_COMMAND_STEP_RAD * min(1., elapsed/COMMAND_PERIOD_S)
+        cutoff = now-CONSUMER_GUARD_S
+        while len(self.command_history)>1 and self.command_history[1][0]<=cutoff:
+            self.command_history.popleft()
+        for index,(desired, previous, (lo, hi)) in enumerate(zip(goal, self.command, self.limits)):
+            # Follow the latest taught angle, bounding command discontinuities
+            # only. Feedback remains authoritative for health and tracking
+            # diagnostics; anchoring each target to it adds a lag-dependent
+            # ceiling and can create a 2*window jump on reversal.
+            possible_previous = [positions[index] for _,positions in self.command_history]
+            lower = max(previous-step, lo, max(possible_previous)-MAX_CONSUMED_STEP_RAD)
+            upper = min(previous+step, hi, min(possible_previous)+MAX_CONSUMED_STEP_RAD)
             if lower > upper:
                 raise ValueError("整机跟踪偏差超出位置流范围")
             command.append(max(lower, min(upper, desired)))
+        self.last_diagnostics = {
+            'requested_position_rad': goal[:], 'feedback_position_rad': actual[:],
+            'tracking_error_rad_max': max(abs(q-a) for q,a in zip(goal,actual)),
+            'clipped_joint_indices': [i for i,(q,c) in enumerate(zip(goal,command)) if abs(q-c)>1e-9],
+            'clipping_error_rad_max': max(abs(q-c) for q,c in zip(goal,command)),
+            'ipc_age_s': now-packet['sent_at'], 'velocity_feedforward': False,
+            'command_interval_s':elapsed, 'command_step_limit_rad':step,
+            'consumer_guard_s':CONSUMER_GUARD_S,
+        }
         self.command = command
+        self.command_at = now
+        self.command_history.append((now,command[:]))
         return packet, command
 
     def stop(self):

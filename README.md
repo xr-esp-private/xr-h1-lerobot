@@ -44,3 +44,11 @@ journalctl --user -u xr-lerobot
 ```
 
 训练日志在 `var/jobs/<id>/output.log`，数据在 `var/`。`config/local.json` 不进 Git，也不进安装包。
+
+## 架构与使用
+
+这是单机平台，采集和训练不区分部署角色，整机无需安装本项目。
+
+- [架构与模块边界](docs/architecture.md)
+- [配置与旧配置迁移](docs/configuration.md)
+- [有线示教采集](docs/handheld-capture-guide.md)

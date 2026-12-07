@@ -186,15 +186,17 @@ def publish_trained_model(p, job, dataset, manifest, info, output, source=None, 
     environment.mkdir()
     reload_info=json.loads((output/"reload.json").read_text())
     actual_device=reload_info.get("device","cuda")
-    lock = p.root / ("config/locks/trainer-cpu-ml.txt" if "+cpu" in reload_info.get("torch","") else "config/locks/trainer-ml.txt")
-    if lock.exists():
-        shutil.copyfile(lock, environment / "requirements.txt")
-    shutil.copyfile(p.root / "config/source.json", environment / "lerobot-source.json")
     from .policy_schema import validate_model
     validate_model(model,{'action_schema':info['features']['action'],'observation_schema':info['features']})
     runtime_environment=json.loads((p.var/"ml-status.json").read_text()) if (p.var/"ml-status.json").exists() else {}
-    runtime_environment.update(device=actual_device,torch=reload_info.get("torch"),requirements_lock=lock.name)
+    runtime_environment.update({k:reload_info[k] for k in ("lerobot_version","torchvision") if k in reload_info})
+    runtime_environment.update(device=actual_device,torch=reload_info.get("torch"))
     if actual_device=="cpu":runtime_environment["gpu"]=None
+    # Record worker evidence, never a source revision copied from an old template.
+    revision = reload_info.get("lerobot_revision") or runtime_environment.get("lerobot_version")
+    atomic_json(environment / "runtime.json", runtime_environment)
+    atomic_json(environment / "lerobot-source.json", {"version": runtime_environment.get("lerobot_version"),
+               "revision": revision, "provider": "official-h1-environment"})
     # Same-dataset continuation must retain verified deployment metadata, e.g.
     # converted return paths and recorded task-entry alignment.
     deployment_environment=source[1].get('environment',manifest.get('environment')) if source else manifest.get('environment')
@@ -202,7 +204,7 @@ def publish_trained_model(p, job, dataset, manifest, info, output, source=None, 
         "robot_model": manifest.get("robot_model", "unverified"), "calibration_version": manifest.get("calibration_version", "unverified"),"active_side":manifest.get("active_side","both"),
         "policy": spec["preset"], "policy_fps":info['fps'], "training": {**spec,"device":actual_device,"total_steps":source_steps+spec["steps"]}, "action_contract": manifest.get("action_contract"), "execution_authorized": False, "architecture": "pytorch-portable", "provenance": manifest.get("provenance"), "installation": "STAGED",
         "observation_schema": {k: v for k, v in info["features"].items() if k.startswith("observation.")}, "action_schema": info["features"]["action"],
-        "lerobot_revision": "5e0d14b4244264187964f39540823d46d4014f72", "runtime_environment": runtime_environment})
+        "lerobot_revision": revision, "runtime_environment": runtime_environment})
     evaluation_path=output/'evaluation.json'
     result={'execution':False,'diagnostics':json.loads(evaluation_path.read_text())} if evaluation_path.exists() else None
     p.update_job(job["id"], state="SUCCEEDED", progress=100, model_id=job["id"], result=result, error=None)
@@ -231,46 +233,3 @@ def infer(p, job):
         if not result.get("ok") or not result.get("actions_postprocessed"):
             raise ValueError("推理结果未通过校验")
         p.update_job(job["id"], state="SUCCEEDED", progress=100, result=result)
-
-
-def install_model(p, body):
-    mid = safe_id(body["model_id"])
-    folder = p.var / "models" / mid
-    manifest = json.loads((folder / "manifest.json").read_text())
-    if manifest.get('engine') == 'onero-official-0.6.1':
-        from .official_training import install
-        return install(p, mid)
-    validate_manifest(manifest)
-    if manifest.get("kind") != "model":
-        raise ValueError("不是模型包")
-    for f in manifest["files"]:
-        if digest(safe_file(folder, f["path"])) != f["sha256"]:
-            raise ValueError("模型哈希错误")
-    expected = p.config.get("robot_model")
-    from .policy_schema import validate_model,POLICY_NAMES
-    calibration = p.config.get("calibration_version")
-    if not expected or not calibration or calibration == "unverified" or manifest.get("robot_model") != expected or manifest.get("calibration_version") != calibration:
-        raise ValueError("模型/标定绑定未验证或不兼容，保留 STAGED，禁止激活")
-    dim=validate_model(folder,manifest)
-    import copy
-    expected_obs=copy.deepcopy(p.config.get('observation_schema'));expected_action=copy.deepcopy(p.config.get('action_schema'))
-    if dim==16 and expected_obs and expected_action:
-        from .action_adapter import JOINT_NAMES
-        if expected_action.get('names')==JOINT_NAMES and expected_obs.get('observation.state',{}).get('names')==JOINT_NAMES:
-            expected_action.update(shape=[16],names=POLICY_NAMES)
-            expected_obs['observation.state'].update(shape=[16],names=POLICY_NAMES)
-    obs_ok = manifest.get("observation_schema") == expected_obs
-    if not obs_ok and manifest.get("active_side") in ("left", "right"):
-        # 2026-11-10 单臂模型合法缺少非活动侧相机：允许模型schema为板端schema
-        # 去掉非活动侧相机后的子集；state/action仍须逐字段相等。
-        inactive_cam = "observation.images.right" if manifest["active_side"] == "left" else "observation.images.left"
-        trimmed = {k: v for k, v in expected_obs.items() if k != inactive_cam}
-        obs_ok = manifest.get("observation_schema") == trimmed
-    if not expected_obs or not expected_action or not obs_ok or manifest.get("action_schema") != expected_action or manifest.get("architecture") != "pytorch-portable":
-        raise ValueError("观测/动作 schema 或运行架构不兼容")
-    # Installation only, no inference service and no motion. Immutable bundles retained.
-    prior = p.db.get("installation", "current")
-    value = {"model_id": mid, "state": "INSTALLED", "at": utc(), "previous_model_id": prior.get("model_id") if prior else None, "execution_authorized": False}
-    p.db.put("installation", "current", value)
-    p.db.put("installation-history", str(time.time_ns()), value)
-    return value

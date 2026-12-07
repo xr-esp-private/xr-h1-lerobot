@@ -17,8 +17,8 @@ from xr_lerobot.follow_sender import LocalTarget,run
 from xr_lerobot.action_recording import ActionRecorder
 from xr_lerobot.demonstrations import bundle,inspect
 
-SPEC={'mode':'rehearsal','source':'leader','task':'测试','leader_profile_version':'leader-v1','mapping_version':'map-v1','record':False,'ttl_ms':500}
-def platform(tmp_path,role='collector',**extra):return Platform(tmp_path,{'role':role,'name':'test','host':'192.168.5.47','port':8092,'min_free_bytes':0,**extra})
+SPEC={'transport':'local','mode':'rehearsal','source':'leader','task':'测试','leader_profile_version':'leader-v1','mapping_version':'map-v1','record':False,'ttl_ms':500}
+def platform(tmp_path,role='trainer',**extra):return Platform(tmp_path,{'role':role,'name':'test','host':'192.168.5.47','port':8092,'min_free_bytes':0,**extra})
 def body(seq=1,**extra):return {'seq':seq,'joint_names':JOINT_NAMES,'position_rad':[.02]*14,'unit':'rad','leader_profile_version':'leader-v1','mapping_version':'map-v1',**extra}
 
 
@@ -103,12 +103,8 @@ def test_rehearsal_sender_and_api_roles(tmp_path):
     result=p.db.get('job',j['id']);assert result['state']=='SUCCEEDED' and result['result']['sent']>=2 and not result['result']['execution']
     assert not list((p.var/'datasets').iterdir())
     c=TestClient(create_app(p,False),base_url='http://testserver:8092')
-    assert c.post('/api/v1/follow-sessions',json=SPEC).status_code==403
+    assert c.post('/api/v1/follow-sessions',json=SPEC).status_code==404
     assert c.post('/api/v1/follow-jobs',json={**spec,'duration_s':1,'mode':'hardware'}).status_code==409
-    collector=platform(tmp_path/'collector');c=TestClient(create_app(collector,False),base_url='http://testserver:8092')
-    assert c.post('/api/v1/follow-jobs',json={}).status_code==403
-    assert c.post('/api/v1/follow-sessions',json=SPEC,headers={'X-Idempotency-Key':'k'}).status_code==200
-    collector.follow_execution.close()
 
 
 def test_policy_sender_uses_same_stream(tmp_path):
@@ -202,36 +198,8 @@ def test_sender_cancel_does_not_leave_active_session(tmp_path):
     assert p.db.get('job',j['id'])['state']=='CANCELLED' and target.engine.live_id is None
 
 
-def test_system_bridge_partial_rejection_halts_both_sides(monkeypatch):
-    import hashlib,importlib.util
-    from pathlib import Path
-    root=Path(__file__).parents[1]
-    module_spec=importlib.util.spec_from_file_location('bridge',root/'tools/driver_bridge.py')
-    bridge=importlib.util.module_from_spec(module_spec);module_spec.loader.exec_module(bridge)
-    profile=json.dumps({'applied':True,'joints':{n:{'direction':1,'motor_reference_rad':0} for n in JOINT_NAMES}}).encode()
-    state={'backend':'vendor_ros','coordinate_space':'logical_joint','execution_limits':{'maximum_effort_nm':1},'calibration':{'command_ready':True},'contract_version':3,'stream_protocol':1,'calibration_sha256':hashlib.sha256(profile).hexdigest(),
-        'joints':[{'side':side,'index':i,'valid':True,'feedback_age_us':0,'joint_position_rad':0,'rated_effort_nm':1} for side in ('left','right') for i in range(1,8)]}
-    monkeypatch.setattr(Path,'read_bytes',lambda path:profile)
-    calls=[]
-    class Backend:
-        def call(self,method,signature=None,values=()):
-            calls.append((method,signature,values))
-            if method=='GetState':return (json.dumps(state),)
-            return (False,'busy','') if method=='BeginJointStream' and values[1]=='right' else (True,'ok','')
-    with pytest.raises(ValueError,match='right'):
-        bridge.stream_operation(Backend(),{'operation':'stream_begin','id':'test','positions':[0]*14,'velocity':.05,'ttl_ms':500})
-    assert [v[2][0] for v in calls if v[0]=='Halt']==['test-left','test-right']
-    assert next(v[1] for v in calls if v[0]=='BeginJointStream')=='(ssa(yddd)u)'
-    state['calibration_sha256']='changed'
-    assert bridge.stream_operation(Backend(),{'operation':'snapshot'})['contract']['calibration_sha256']=='changed'
 
 
-def test_rehearsal_observation_never_opens_system_driver(tmp_path,monkeypatch):
-    import xr_lerobot.follow_execution_api as module
-    monkeypatch.setattr(module,'SystemDriver',lambda p:pytest.fail('no real driver reads'))
-    p=platform(tmp_path);c=TestClient(create_app(p,False),base_url='http://testserver:8092')
-    result=c.get('/api/v1/follow-observation?mode=rehearsal')
-    assert result.status_code==200 and result.json()['synthetic'] is True
 
 
 def test_sender_policy_cancel_and_rejection_states(tmp_path):
@@ -298,18 +266,6 @@ def test_begin_persistence_failure_stops_started_recorder(tmp_path,monkeypatch):
     assert recorders[0].stopped and driver.active is None and e.live_id is None
 
 
-def test_finish_bridge_attempts_both_even_when_left_fails():
-    import importlib.util
-    from pathlib import Path
-    spec=importlib.util.spec_from_file_location('bridge',Path(__file__).parents[1]/'tools/driver_bridge.py')
-    bridge=importlib.util.module_from_spec(spec);spec.loader.exec_module(bridge);calls=[]
-    class Backend:
-        def call(self,method,signature=None,values=()):
-            calls.append(values[0])
-            if values[0].endswith('left'):raise ValueError('bus timeout')
-            return (True,'ok','')
-    with pytest.raises(ValueError,match='left'):bridge.stream_operation(Backend(),{'operation':'stream_finish','id':'test'})
-    assert calls==['test-left','test-right']
 
 
 @pytest.mark.parametrize('fault',['stale','version'])
@@ -361,19 +317,6 @@ def test_audit_latency_does_not_extend_driver_lease(tmp_path,monkeypatch):
     e.close()
 
 
-def test_driver_state_endpoint_only_reads_and_closes_without_images(tmp_path,monkeypatch):
-    calls=[]
-    class Driver:
-        def __init__(self,p):calls.append('construct')
-        def snapshot(self):calls.append('snapshot');return {'valid':True,'contract':{'fixture':True}}
-        def close(self):calls.append('close')
-    monkeypatch.setattr('xr_lerobot.follow_execution_api.SystemDriver',Driver)
-    p=platform(tmp_path)
-    with TestClient(create_app(p,False),base_url='http://testserver:8092') as c:
-        r=c.get('/api/v1/follow-driver-state');assert r.status_code==200 and r.json()['valid']
-    assert calls==['construct','snapshot','close'] and p.db.all('job')==[]
-    p=platform(tmp_path/'trainer','trainer')
-    with TestClient(create_app(p,False),base_url='http://testserver:8092') as c:assert c.get('/api/v1/follow-driver-state').status_code==403
 
 
 def test_dynamic_recording_segments_within_session(tmp_path):
@@ -491,26 +434,6 @@ def test_stream_gap_resume_finishes_dead_stream_and_rebegins(tmp_path,monkeypatc
     e.close()
 
 
-def test_lift_state_reads_console_with_cache(tmp_path,monkeypatch):
-    # 2026-10-27 用户要求：整机控制台读取升降高度，1秒缓存，失败时缺省
-    from xr_lerobot import follow_execution_api
-    p=platform(tmp_path);calls=[]
-    class Reply:
-        def json(self):return {'position_m':1.29,'fresh':True,'received':True}
-    class Client:
-        def __init__(self,**k):pass
-        def __enter__(self):return self
-        def __exit__(self,*a):pass
-        def get(self,path):calls.append(path);return Reply()
-    monkeypatch.setattr(follow_execution_api.httpx,'Client',Client)
-    assert follow_execution_api.lift_state(p)=={'lift_position_m':1.29,'lift_fresh':True}
-    follow_execution_api.lift_state(p)
-    assert len(calls)==1  # 缓存生效
-    class Broken(Client):
-        def get(self,path):raise OSError('console down')
-    monkeypatch.setattr(follow_execution_api.httpx,'Client',Broken)
-    p._lift_cache=(0.,None)  # 过期缓存强制重取
-    assert follow_execution_api.lift_state(p)=={}
 
 
 def test_stream_gap_resume_begins_at_actual_position_after_drift(tmp_path):
@@ -550,53 +473,18 @@ def test_robot_return_deadline_stops_in_place_without_killing_session(tmp_path):
     # 2026-10-27 用户要求：整机返回起点超时就地停止保持，不杀会话
     p=platform(tmp_path);clock=[10.];p.ros_transport=SimpleNamespace(ready=True)
     e=Execution(p,clock=lambda:clock[0])
-    s=e.begin({**SPEC,'handheld_capture':True,'continuous':True,'speed_mode':'source','transport':'ros2','velocity_mode':'adaptive'},'peer','r1');sid=s['id']
+    s=e.begin({**SPEC,'handheld_capture':True,'continuous':True,'speed_mode':'source','transport':'local','velocity_mode':'adaptive'},'peer','r1');sid=s['id']
     goal=[0.]*14;goal[6]=.729;goal[13]=-.391
-    assert e.update(sid,body(1,position_rad=goal,capture_generation=0,velocity_rad_s=[0.]*14),'peer',origin='ros2')['seq']==1
+    assert e.update(sid,body(1,position_rad=goal,capture_generation=0,velocity_rad_s=[0.]*14),'peer',origin='local')['seq']==1
     e.capture_control(sid,{'action':'hold','event_id':'h1'},'peer')
     e.capture_control(sid,{'action':'return','event_id':'r1','pose_id':'pid','position_rad':[.2]*14},'peer')
     clock[0]+=600.  # 远超返回deadline
-    ack=e.update(sid,body(2,position_rad=goal,capture_generation=2,velocity_rad_s=[0.]*14),'peer',origin='ros2')
+    ack=e.update(sid,body(2,position_rad=goal,capture_generation=2,velocity_rad_s=[0.]*14),'peer',origin='local')
     assert ack['seq']==2 and e.get(sid,'peer')['state']=='ACTIVE'      # 会话未死
     assert 'capture_return' not in e.get(sid,'peer')                    # 返回已就地停止
     e.close()
 
 
-def test_body_restore_lift_skip_head_restore(tmp_path,monkeypatch):
-    # 2026-10-29 用户要求:启用已存起点自动恢复初始环境(先升降后头部)。
-    # 升降404(能力不支持)按skipped放行;头部移动后轮询到位。
-    import xr_lerobot.follow_execution_api as fea
-    collector=platform(tmp_path/'collector')
-    class Reply:
-        def __init__(self,status_code,json_data):self.status_code=status_code;self._j=json_data;self.text=str(json_data)
-        def json(self):return self._j
-    class Client:
-        head_calls=[]
-        def __init__(self,**k):pass
-        def __enter__(self):return self
-        def __exit__(self,*a):return False
-        def get(self,path):
-            if path=='/api/lift/status':return Reply(200,{'position_m':1.20,'fresh':True,'received':True,'busy':False,'session':{'status':'idle','message':''}})
-            if path=='/api/body/head/status':
-                Client.head_calls.append(path)
-                n=len(Client.head_calls)
-                return Reply(200,{'pitch_deg':20. if n<2 else 10.,'yaw_deg':-9. if n<2 else -5.,'fresh':True,'commands_enabled':True})
-            raise AssertionError(path)
-        def post(self,path,json=None,headers=None):
-            if path=='/api/lift/move':return Reply(404,{'code':'unsupported_product'})
-            if path=='/api/body/head/move':
-                assert headers=={'X-XR-Body-Intent':'head-motion'} and json['mode']=='absolute' and json['confirm'] is True
-                return Reply(200,{'ok':True})
-            raise AssertionError(path)
-    monkeypatch.setattr(fea.httpx,'Client',Client)
-    c=TestClient(create_app(collector,False),base_url='http://testserver:8092')
-    assert c.post('/api/v1/body-restore',json={'confirm':False}).status_code==409
-    r=c.post('/api/v1/body-restore',json={'confirm':True,'lift':{'position_m':1.2},'head':{'pitch_deg':10.,'yaw_deg':-5.}})
-    assert r.status_code==200
-    body=r.json()
-    assert body['lift']=={'skipped':True,'message':'整机不支持升降控制'}
-    assert body['head']['pitch_deg']==10. and body['head']['yaw_deg']==-5.
-    collector.follow_execution.close()
 
 
 def test_inspect_fast_path_skips_hash(tmp_path):
@@ -608,78 +496,44 @@ def test_inspect_fast_path_skips_hash(tmp_path):
 
 
 def test_hardware_observation_prefers_ros_feed(tmp_path,monkeypatch):
-    # 2026-11-03 用户要求:策略观测优先ROS直订阅(与录制同一条feed);未订阅时
-    # 先补开订阅再取帧,帧龄用采集时刻估计,不再走HTTP。
-    from xr_lerobot import follow_driver,camera_feed
-    import base64 as _b64
-    p=platform(tmp_path);jpeg=b'\xff\xd8ros-frame'
-    class Driver:
-        def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14,
-            'gripper_feedback_age_s':[.05,.05],'gripper_valid':[True,True],'gripper_opening':[.2,.8]}
-        def close(self):pass
-    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
+    from xr_lerobot import wired_teleop
+    p=platform(tmp_path)
     class Feed:
-        def __init__(self):self.subscribed=0
-        def set_subscription(self,on,timeout=3.0,cameras=None):
-            if on:self.subscribed+=1
-        def frame(self,camera,timeout=1.5):
-            if self.subscribed==0:return None  # 未订阅:首次取帧失败,触发补开
-            return {'jpeg':jpeg,'seq':1,'stamp_ns':0,'recv_mono':time.monotonic()-.01,'pipeline_s':.02}
-    feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
-    obs=follow_driver.hardware_observation(p,['left'])
-    assert obs['observation_transport']=='ros' and feed.subscribed==1
-    assert _b64.b64decode(obs['images']['left'])==jpeg
-    assert 0.<=obs['image_age_s']['left']<=.2
-    assert obs['gripper_feedback_age_s'][0]>=.05  # elapsed计入夹爪龄
+        ready=True
+        subscribed=False
+        def set_subscription(self,on,**kwargs):self.subscribed=on
+        def frame(self,name,timeout=.4):
+            assert self.subscribed
+            return {'jpeg':b'\xff\xd8ros-frame','seq':7,'recv_mono':time.monotonic()-.01,'pipeline_s':.02}
+    feed=Feed();monkeypatch.setattr(wired_teleop,'camera_feed',lambda p:feed)
+    target=object.__new__(wired_teleop.WiredTarget);target.p=p
+    target.driver_state=lambda:{'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14}
+    obs=target.observation(['left'])
+    assert obs['observation_transport']=='wired' and feed.subscribed
+    assert base64.b64decode(obs['images']['left'])==b'\xff\xd8ros-frame'
+    assert obs['image_seq']=={'left':7} and max(obs['image_age_s'].values())<.2
 
 
-def test_hardware_observation_falls_back_to_http_without_feed(tmp_path,monkeypatch):
-    # feed不可用时回退HTTP控制台缓存,行为与旧路径一致
-    from xr_lerobot import follow_driver,camera_feed
-    import xr_lerobot.follow_execution_api as fea
-    p=platform(tmp_path,console_url='http://127.0.0.1:8088')
-    monkeypatch.setattr(camera_feed,'ensure',lambda p:None)
-    class Driver:
-        def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14}
-        def close(self):pass
-    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
-    class Reply:
-        headers={'X-XR-Frame-Age':'0'}
-        content=b'\xff\xd8httpjpeg'
-        def raise_for_status(self):pass
-    class Client:
-        def __init__(self,**k):pass
-        def __enter__(self):return self
-        def __exit__(self,*a):return False
-        def get(self,path):return Reply()
-    monkeypatch.setattr(fea.httpx,'Client',Client)  # 全局同一httpx模块,惰性导入同样生效
-    obs=follow_driver.hardware_observation(p,['left'])
-    assert obs['observation_transport']=='http' and obs['images']['left']
 
 
 @pytest.mark.parametrize('age,valid,passes',[(.01,True,True),(.3,True,False),(.01,False,False)])
 def test_processed_images_keep_fresh_state_and_reject_bad_gripper(tmp_path,monkeypatch,age,valid,passes):
-    from xr_lerobot import follow_driver
+    from xr_lerobot import follow_driver,wired_teleop
     from xr_lerobot.policy_schema import feedback
     clock=[10.]
-    monkeypatch.setattr(follow_driver,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+    monkeypatch.setattr(wired_teleop,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+    monkeypatch.setattr(follow_driver,'_feed_frames',lambda feed,names:({n:{'jpeg':b'jpeg','seq':1} for n in names},{n:.02 for n in names}))
     def resize(jpeg,size):clock[0]+=.1;return jpeg
     monkeypatch.setattr(follow_driver,'_resize_jpeg',resize)
-    class Driver:
-        def __init__(self,p):pass
-        def snapshot(self):
-            assert clock[0]==pytest.approx(10.3)
-            clock[0]+=.01
-            return {'valid':True,'feedback_age_s':.01,'gripper_valid':[valid,valid],
+    monkeypatch.setattr(wired_teleop,'camera_feed',lambda p:SimpleNamespace(ready=True,set_subscription=lambda *a,**k:None))
+    target=object.__new__(wired_teleop.WiredTarget);target.p=platform(tmp_path)
+    def state():
+        assert clock[0]==pytest.approx(10.3)
+        return {'valid':True,'feedback_age_s':.01,'gripper_valid':[valid,valid],
                 'gripper_feedback_age_s':[age,age],'gripper_opening':[.2,.8]}
-        def close(self):clock[0]+=.01
-    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
-    obs=follow_driver._finish_observation(platform(tmp_path),{n:b'jpeg' for n in ['left','right','head']},
-        {n:.02 for n in ['left','right','head']},10.,10.,'ros',(640,480))
-    assert obs['image_age_s']['left']==pytest.approx(.33)
-    assert obs['gripper_feedback_age_s']==pytest.approx([age+.01,age+.01])
+    target.driver_state=state
+    obs=target.observation(['left','right','head'],(640,480))
+    assert obs['image_age_s']['left']==pytest.approx(.32)
     if passes:assert feedback(obs)==[.2,.8]
     else:
         with pytest.raises(ValueError,match='夹爪反馈'):feedback(obs)
@@ -758,16 +612,6 @@ def test_first_slow_chunk_reports_timing_without_unbound_variable(tmp_path,monke
 
 
 
-def test_peer_observation_counts_transit_without_cross_machine_clocks(monkeypatch):
-    from xr_lerobot import follow_sender
-    clock=iter([10.,10.15]);monkeypatch.setattr(follow_sender,'time',SimpleNamespace(monotonic=lambda:next(clock)))
-    target=follow_sender.PeerTarget.__new__(follow_sender.PeerTarget)
-    target.mode='hardware';target.session_id=None
-    target.call=lambda query:{'observation_elapsed_s':.1,'gripper_feedback_age_s':[.01,.02],
-        'feedback_age_s':.01,'image_age_s':{'left':.1}}
-    obs=target.observation(['left'])
-    assert obs['gripper_feedback_age_s']==pytest.approx([.06,.07])
-    assert obs['image_age_s']['left']==pytest.approx(.15)
 
 
 def test_observation_feed_idle_expiry_keeps_active_recording(monkeypatch):
@@ -796,25 +640,18 @@ def test_inference_checks_source_and_pipeline_ages_independently(source,received
 
 
 def test_camera_reopens_subscription_with_old_cached_frames_after_return(tmp_path,monkeypatch):
-    from xr_lerobot import follow_driver,camera_feed
-    p=platform(tmp_path)
+    from xr_lerobot import wired_teleop
     class Feed:
+        ready=True
         subscribed=False
-        def set_subscription(self,on,timeout=3.,cameras=None):self.subscribed=on
+        def set_subscription(self,on,**kwargs):self.subscribed=on
         def frame(self,name,timeout=.4):
             return {'jpeg':b'\xff\xd8ros-frame','recv_mono':time.monotonic()-(.01 if self.subscribed else 30.),'pipeline_s':.02}
-    feed=Feed();monkeypatch.setattr(camera_feed,'ensure',lambda p:feed)
-    class Driver:
-        def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14}
-        def close(self):pass
-    monkeypatch.setattr(follow_driver,'SystemDriver',Driver)
-    import httpx
-    def no_http(*a,**kw):raise AssertionError('Old ROS cache must resubscribe instead of using HTTP')
-    monkeypatch.setattr(httpx,'Client',no_http)
-    obs=follow_driver.hardware_observation(p,['left','right','head'])
-    assert feed.subscribed and obs['observation_transport']=='ros'
-    assert max(obs['image_age_s'].values())<.2
+    feed=Feed();monkeypatch.setattr(wired_teleop,'camera_feed',lambda p:feed)
+    target=object.__new__(wired_teleop.WiredTarget);target.p=platform(tmp_path)
+    target.driver_state=lambda:{'valid':True,'feedback_age_s':.01,'position_rad':[0.]*14}
+    obs=target.observation(['left','right','head'])
+    assert feed.subscribed and max(obs['image_age_s'].values())<.2
 
 
 @pytest.mark.parametrize('begin_delay,infer_s,duration',[(2.3,.65,1.6),(0.,2.1,4.4),(58.,.05,2.)])
@@ -976,31 +813,8 @@ def test_stop_during_home_verification_prevents_peripheral_restore(tmp_path):
 
 
 
-def test_preparation_stop_keeps_slot_until_original_call_has_finished(tmp_path,monkeypatch):
-    from xr_lerobot import follow_execution_api as api
-    p=platform(tmp_path);engine=Execution(p);p.follow_execution=engine
-    p.park_active=('ret-test','owner');p.preparation_running={'ret-test'}
-    class Driver:
-        def __init__(self,p):pass
-        def call(self,*a,**kw):return {'accepted':True,'stopped':True}
-        def snapshot(self):return {'state':{'active_commands':{}}}
-        def close(self):pass
-    monkeypatch.setattr(api,'SystemDriver',Driver)
-    assert api.stop_preparation(p,{'request_id':'ret-test'},'owner')['stopped'] is True
-    assert p.park_active==('ret-test','owner')
-    api.release_preparation(p,engine,Driver(p),'ret-test')
-    assert p.park_active is None and not p.preparation_running
 
 
-def test_unconfirmed_preparation_release_keeps_execution_blocked(tmp_path):
-    from xr_lerobot.follow_execution_api import release_preparation
-    p=platform(tmp_path);engine=Execution(p)
-    p.park_active=('ret-test','owner');p.preparation_running={'ret-test'}
-    class Driver:
-        def snapshot(self):return {'state':{'active_commands':{'left':{'request_id':'ret-test-left'}}}}
-        def close(self):pass
-    with pytest.raises(ValueError,match='停止未确认'):release_preparation(p,engine,Driver(),'ret-test')
-    assert p.park_active==('ret-test','owner') and not p.preparation_running
 
 
 def test_capture_control_work_pose_merges_over_session_scope(tmp_path):
@@ -1009,7 +823,7 @@ def test_capture_control_work_pose_merges_over_session_scope(tmp_path):
     # 拒绝整个capture-control——会话开始时已带夹爪,增量更新保留兜底。
     p=platform(tmp_path);e=Execution(p)
     p.ros_transport=SimpleNamespace(ready=True)
-    spec=SPEC|{'handheld_capture':True,'continuous':True,'speed_mode':'source','transport':'ros2','velocity_mode':'adaptive',
+    spec=SPEC|{'handheld_capture':True,'continuous':True,'speed_mode':'source','transport':'local','velocity_mode':'adaptive',
         'active_side':'left','work_pose':{'position_rad':[.1]*14,'gripper_opening':[.3,.6]}}
     s=e.begin(spec,'peer','scope');sid=s['id']
     goal=[0.]*14;goal[6]=.5;goal[13]=.5
@@ -1229,29 +1043,7 @@ def test_hardware_policy_defers_claw_until_actual_feedback_settles(tmp_path,stal
         assert done['grasp_sync_wait_ms']>=500
     assert target.stopped
 
-def test_motion_only_state_does_not_read_lift_or_head(tmp_path,monkeypatch):
-    import xr_lerobot.follow_execution_api as module
-    p=platform(tmp_path)
-    fake=FakeDriver();fake.close=lambda:None
-    monkeypatch.setattr(module,'SystemDriver',lambda p:fake)
-    def unexpected(*a):raise AssertionError('slow body query on motion-only path')
-    monkeypatch.setattr(module,'lift_state',unexpected);monkeypatch.setattr(module,'head_state',unexpected)
-    with TestClient(create_app(p,False),base_url='http://testserver:8092') as client:
-        r=client.get('/api/v1/follow-driver-state?motion_only=true')
-        assert r.status_code==200,r.text
-        assert r.json()['position_rad']==[0.]*14
 
-def test_motion_only_reuses_session_bridge(tmp_path,monkeypatch):
-    import xr_lerobot.follow_execution_api as module
-    p=platform(tmp_path);app=create_app(p,False)
-    fake=FakeDriver();p.follow_execution.driver=fake
-    def unexpected(*a):raise AssertionError('starting another driver bridge')
-    monkeypatch.setattr(module,'SystemDriver',unexpected)
-    with TestClient(app,base_url='http://testserver:8092') as client:
-        r=client.get('/api/v1/follow-driver-state?motion_only=true')
-        assert r.status_code==200,r.text
-        assert r.json()['position_rad']==[0.]*14
-    p.follow_execution.driver=None
 
 @pytest.mark.parametrize('cancel',[False,True])
 def test_policy_restores_recorded_gripper_before_post_begin_inference(tmp_path,cancel):
@@ -1339,54 +1131,8 @@ def test_leader_sample_skew_skips_bad_frames_and_recovers(tmp_path,persistent):
         assert any(x['position_rad']==[.01]*14 for _,x in accepted)
 
 
-@pytest.mark.parametrize('payload',[
-    {'confirm':True,'workspace_clear':True},
-    {'confirm':True,'workspace_clear':True,'plan_from_current':True},
-])
-def test_home_rejects_planning_when_no_recorded_path(tmp_path,monkeypatch,payload):
-    import xr_lerobot.follow_execution_api as module
-    from xr_lerobot import guarded_home
-    p=platform(tmp_path,'collector')
-    class Driver:
-        def __init__(self,p):pass
-        def snapshot(self):return {'valid':True,'position_rad':[.7]+[0.]*13}
-        def close(self):pass
-    monkeypatch.setattr(module,'SystemDriver',Driver)
-    monkeypatch.setattr(guarded_home,'run_guarded_home',lambda *args:pytest.fail('must use recorded paths'))
-    monkeypatch.setattr(module,'robot_return_safe',lambda *args:pytest.fail('missing path must not move'))
-    c=TestClient(create_app(p,False),base_url='http://testserver:8092')
-    result=c.post('/api/v1/robot-home',json=payload)
-    assert result.status_code==409
-    assert '轨迹' in result.text
-    assert not getattr(p,'park_active',None)
 
 
-def test_execution_reuses_warm_observation_driver_without_cold_restart(tmp_path,monkeypatch):
-    import xr_lerobot.follow_execution as fe_mod
-    p=platform(tmp_path,'collector')
-    p.config['allow_hardware_execution']=True
-    created=[];closed=[]
-    class WarmDriver(FakeDriver):
-        def __init__(self,plat):
-            super().__init__()
-            self.proc=None;self.closed=False
-            created.append(self)
-        def close(self):
-            self.closed=True;closed.append(self)
-    monkeypatch.setattr(fe_mod,'SystemDriver',WarmDriver)
-    warm=WarmDriver(p);p.observation_driver=warm
-    engine=Execution(p)
-    spec={'mode':'hardware','source':'leader','task':'warm-test','fps':5,'velocity':.05,'ttl_ms':1000,
-          'cameras':['left'],'record':False,'confirm':True,'leader_profile_version':'p1','mapping_version':'m1',
-          'action_contract':warm.contract}
-    s1=engine.begin(spec,'admin','k1')
-    assert engine.driver is warm and len(created)==1
-    engine.stop(s1['id'],'admin')
-    assert warm.closed is False and p.observation_driver is warm and len(closed)==0
-    s2=engine.begin(spec,'admin','k2')
-    assert engine.driver is warm and len(created)==1
-    engine.close()
-    assert warm.closed is True and p.observation_driver is None
 
 
 def test_execution_auto_resumes_when_driver_reports_stream_not_active_before_local_deadline(tmp_path):

@@ -11,7 +11,7 @@ def test_setup_needs_confirmation_but_not_saved_pose(pose_context):
     p,l,_,_=pose_context;p.leader=l
     l.capture_hold=SimpleNamespace(public=lambda:{'state':'RELEASED'},active=False)
     c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{'available':True}))
-    c.config={'target_device_id':'robot'}
+    c.config={'target_device_id':'wired-h1'}
     with pytest.raises(ValueError,match='确认'):c.enable({'setup_pose':True})
     with pytest.raises(ValueError,match='参数'):c.enable({'setup_pose':'yes','confirm':True,'supported':True})
     s=c.enable({'setup_pose':True,'confirm':True,'supported':True})
@@ -22,7 +22,7 @@ def test_setup_needs_confirmation_but_not_saved_pose(pose_context):
 
 def test_setup_follow_save_and_record_in_same_session(pose_context,monkeypatch):
     p,l,robot,_=pose_context;p.leader=l;l.recording=None;events=[];local={'state':'RELEASED'};remote={'holding':True,'generation':0}
-    monkeypatch.setattr(p,'paired',lambda did:{'role':'collector'})
+
     source=l.state()
     def hold():
         events.append('local-hold');local['state']='HELD'
@@ -46,7 +46,7 @@ def test_setup_follow_save_and_record_in_same_session(pose_context,monkeypatch):
             if path=='jobs/segment':return {'recording_ready':True}
             raise AssertionError(path)
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda name,*a:events.append('voice:'+name),status=lambda:{'available':True}),target_factory=Peer)
-    c.config={'target_device_id':'robot','task':'apples','cameras':['left']}
+    c.config={'target_device_id':'wired-h1','task':'apples','cameras':['left']}
     # 回零先行步骤由专门用例覆盖；此处打桩以聚焦同会话保存/录制流程
     monkeypatch.setattr(c,'home_leader_to_zero',lambda token:events.append('home-zero'))
     def follow(spec,key):
@@ -80,13 +80,13 @@ def test_held_pose_record_checks_ownership_alignment_and_no_j7_gate(pose_context
     for j in source['joints']:j['status']=1
     l.state=lambda:copy.deepcopy(source)
     robot['position_rad']=[.2]*14;robot['position_rad'][6]=.8
-    with pytest.raises(ValueError,match='本轮'):capture_pose.record(p,l,'robot',robot,following_job='other')
+    with pytest.raises(ValueError,match='本轮'):capture_pose.record(p,l,'wired-h1',robot,following_job='other')
     robot['position_rad'][0]=.3
     assert not capture_pose.motors_aligned(l,robot)
     # 2026-10-27 用户要求：即使整机未跟到示教姿态，也直接记录整机当前实际角度。
     # 越出软件限位的轴记在限位上，不因此拒绝保存。
     robot['position_rad'][5]=-1.509
-    pose=capture_pose.record(p,l,'robot',robot,following_job='own')
+    pose=capture_pose.record(p,l,'wired-h1',robot,following_job='own')
     assert pose['position_rad'][0]==.3 and pose['position_rad'][5]==-1. and pose['position_rad'][6]==.8
     assert p.db.get('leader','capture-start-pose')['id']==pose['id']
 
@@ -95,7 +95,7 @@ def test_cancel_while_saving_does_not_persist_pose(pose_context,monkeypatch):
     p,l,robot,_=pose_context;p.leader=l
     l.capture_hold=SimpleNamespace(hold=lambda:None,public=lambda:{'state':'HELD'})
     c=HandheldCapture(p,voice=SimpleNamespace())
-    c.enabled=True;c.setting_pose=True;c.token='token';c.config={'target_device_id':'robot'}
+    c.enabled=True;c.setting_pose=True;c.token='token';c.config={'target_device_id':'wired-h1'}
     c.target=SimpleNamespace(driver_state=lambda:robot)
     def cancel(*a,**k):
         c.enabled=False
@@ -118,7 +118,7 @@ def test_setup_sender_starts_held_then_follows_without_saved_pose(pose_context):
     l.capture_hold=SimpleNamespace(public=lambda:{'state':'HELD'})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,interrupt=lambda:None))
     p.handheld_capture=c;c.enabled=True;c.setting_pose=True;c.token='t'
-    spec={'mode':'rehearsal','source':'leader','transport':'ros2','velocity_mode':'adaptive',
+    spec={'mode':'rehearsal','source':'leader','transport':'local','velocity_mode':'adaptive',
           'speed_mode':'source','continuous':True,'start_mode':'absolute','record':False,
           'handheld_capture':True,'duration_s':1,'fps':5,'cameras':['left']}
     job,_=p.new_job('follow-control',spec);c.job_id=job['id']

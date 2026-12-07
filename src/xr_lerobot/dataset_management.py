@@ -63,7 +63,7 @@ def blockers(p, did):
     with p.lock:
         result = []
         for j in p.db.all("job"):
-            if j.get("deleted_at"):
+            if j.get("deleted_at") or j["kind"] in ("transfer","receive"):
                 continue
             spec = j.get("spec", {})
             related = did in spec.get("dataset_ids", []) or spec.get("dataset_id") == did or (spec.get("episode_id") == did and spec.get("kind", "dataset") == "dataset") or (j["kind"] in ("sample", "collection", "leader-recording", "follow-recording", "dataset-export") and j["id"] == did)
@@ -71,11 +71,7 @@ def blockers(p, did):
                 model = p.var / "models" / safe_id(spec["model_id"]) / "manifest.json"
                 related = model.exists() and json.loads(model.read_text()).get("dataset_id") == did
             if related and j["state"] not in TERMINAL:
-                result.append({"kind": "job", "id": j["id"], "state": j["state"], "reason": "活动或待续传任务正在使用数据"})
-        for u in p.db.all("upload"):
-            m = u.get("manifest", {})
-            if m.get("episode_id") == did and m.get("kind", "dataset") == "dataset" and u["state"] not in ("READY", "FAILED"):
-                result.append({"kind": "upload", "id": u["id"], "reason": "上传尚未结束"})
+                result.append({"kind": "job", "id": j["id"], "state": j["state"], "reason": "活动任务正在使用数据"})
         for f in (p.var / "models").glob("*/manifest.json"):
             m = json.loads(f.read_text())
             if m.get("dataset_id") == did:

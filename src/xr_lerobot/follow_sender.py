@@ -38,183 +38,38 @@ def policy_action_intervals(goals,current,minimum_s,velocity):
     return intervals
 
 
-class PeerTarget:
-    def __init__(self,p,did,mode="hardware"):
-        peer=p.paired(safe_id(did))
-        if peer['role']!='collector':raise ValueError('目标必须为已配对采集端')
-        self.client=p.peer_client(peer,timeout=5);self.mode=mode;self.session_id=None
-    def call(self,path,body=None,key=None,timeout=None):
-        # Lost responses are ambiguous for writes. Only replay reads or the two
-        # capture endpoints whose event_id is deduplicated by the collector.
-        parts=path.split('/')
-        replayable=body is None or (len(parts)==3 and parts[0]=='follow-sessions'
-            and parts[2] in ('recording','capture-control') and isinstance(body.get('event_id'),str) and bool(body['event_id']))
-        # 2026-10-27 用户要求：连接/TLS握手瞬断自动重试（请求未发出的失败重放是安全的），
-        # 网络抖动不再直接导致操作失败；仍失败时给出明确中文原因。
-        delay=.3
-        for attempt in range(3):
-            try:
-                r=self.client.get('/api/v1/'+path,**({'timeout':timeout} if timeout else {})) if body is None else self.client.post('/api/v1/'+path,json=body,
-                    headers={'X-Idempotency-Key':key} if key else {},**({'timeout':timeout} if timeout else {}))
-                break
-            except (httpx.ConnectError,httpx.ConnectTimeout) as exc:
-                if attempt==2:raise ValueError('连接整机失败（已自动重试3次，请检查整机是否在线）：'+str(exc)[:300])
-                time.sleep(delay);delay*=2
-            except (httpx.RemoteProtocolError,httpx.ReadError) as exc:
-                if replayable and attempt<2:
-                    time.sleep(.1*(attempt+1))
-                    continue
-                detail='已重试3次，仍无法确认响应' if replayable else '操作结果未确认，未自动重复下发'
-                raise ValueError('整机控制连接响应中断（'+detail+'）：'+path) from exc
-        if r.is_error:
-            try:detail=r.json().get('detail',r.text)
-            except ValueError:detail=r.text
-            raise ValueError('整机拒绝: '+str(detail)[:700])
-        return r.json()
-    def begin(self,body,key):
-        s=self.call('follow-sessions',body,key,timeout=20);self.session_id=s['id'];return s
-    def update(self,sid,body):return self.call('follow-sessions/'+sid+'/targets',body)
-    def stop(self,sid,fault=None):
-        r=self.client.post('/api/v1/follow-sessions/'+sid+'/stop',json={'fault':fault} if fault else {},timeout=8);r.raise_for_status();return r.json()
-    def get(self,sid):return self.call('follow-sessions/'+sid)
-    def state(self,sid):return self.call('follow-sessions/'+sid+'/state')
-    def driver_state(self):return self.call('follow-driver-state',timeout=20)
-    def motion_state(self):
-        started=time.monotonic();state=self.call('follow-driver-state?motion_only=true',timeout=20)
-        elapsed=time.monotonic()-started
-        state['feedback_source_age_s']=state.get('feedback_age_s')
-        if isinstance(state.get('feedback_age_s'),(int,float)):state['feedback_age_s']+=elapsed
-        state['feedback_roundtrip_s']=elapsed
-        if isinstance(state.get('gripper_feedback_age_s'),list):
-            state['gripper_feedback_age_s']=[v+elapsed if isinstance(v,(int,float)) else None for v in state['gripper_feedback_age_s']]
-        return state
-    def observation(self,cameras,size=None):
-        query='follow-observation?cameras='+','.join(cameras)+'&mode='+self.mode+('&sid='+self.session_id if self.session_id else '')
-        if size is not None:query+=f'&size={size[0]}x{size[1]}'
-        started=time.monotonic();obs=self.call(query)
-        # Subtract measured collector processing from the request round trip.
-        # The residual conservatively includes response transit and JSON parsing;
-        # never compare monotonic clocks belonging to different machines.
-        elapsed=time.monotonic()-started
-        transport=max(0.,elapsed-float(obs.get('observation_elapsed_s',0.)))
-        obs['observation_roundtrip_s']=elapsed;obs['observation_transfer_s']=transport
-        if obs.get('gripper_feedback_age_s') is not None:
-            obs['gripper_feedback_age_s']=[v+transport if isinstance(v,(int,float)) else None for v in obs['gripper_feedback_age_s']]
-        if isinstance(obs.get('feedback_age_s'),(int,float)):obs['feedback_age_s']+=transport
-        obs['image_age_s']={n:a+transport for n,a in obs.get('image_age_s',{}).items()}
-        return obs
-    def body_restore(self,body):return self.call('body-restore',{'confirm':True,**body},timeout=150)
-    def cancel_preparation(self,rid):return self.call('robot-park-stop',{'request_id':rid})
-    def return_safe(self,sides,rid=None):
-        total=max(max(sides[s]['times']) for s in ('left','right'))
-        return self.call('robot-return-safe',{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,
-            'request_id':rid or 'ret-'+os.urandom(6).hex()},timeout=total+50)
-    def close(self):self.client.close()
-
-
-class RosPeerTarget(PeerTarget):
-    """HTTP only starts/stops the lease; targets and confirmations use ROS2."""
-    ack_timeout=.8  # 仅作为"确认超时"提示阈值；断流不再结束会话
-    def __init__(self,p,did,mode='hardware'):
-        super().__init__(p,did,mode);self.platform=p;self.ros=p.ros_transport;self.did=did;self.first_sent=None;self.last_seq=0;self.sent_times={}
-    def begin(self,body,key):
-        generation = self.ros.ensure_peer(self.did)
-        client = self.platform.peer_client(self.platform.paired(self.did), timeout=5)
-        self.client.close()
-        self.client = client
-        s = super().begin(body, key)
-        try:
-            if not s.get('ros_key'):
-                raise ValueError('整机没有返回ROS2会话授权')
-            self.ros.register(s['id'], s['ros_key'], self.did, generation)
-        except ValueError:
-            super().stop(s['id'])
-            raise
-        return s
-    def update(self,sid,body):
-        now=time.monotonic();ack=self.ros.latest_ack(sid)
-        if ack and not ack.get('accepted'):
-            # 2026-10-27 用户要求：断流恢复期的瞬态驱动拒绝不杀会话（整机端会自动重开流），
-            # 持续发布等待自愈；其余真实拒绝仍立即失败。
-            transient=('stream_ended','stream expired','driver_busy','parked hold','stream_not_active','no_active_goal','stream_stale_sequence')
-            if not any(code in str(ack.get('error')) for code in transient):
-                raise ValueError('ROS2整机拒绝: '+str(ack.get('error')))
-        # 2026-10-27 用户要求：确认暂时中断不结束跟随，持续发布等待链路恢复后自动继续；
-        # 断流期间整机保持受力，真实拒绝/会话结束仍立即上报。
-        stale=bool(self.first_sent is not None and (not ack or now-ack['received_at']>self.ack_timeout))
-        self.ros.publish(self.did,sid,body);self.last_seq=body['seq'];self.sent_times[body['seq']]=now
-        while len(self.sent_times)>128:self.sent_times.pop(next(iter(self.sent_times)))
-        if self.first_sent is None:self.first_sent=now
-        return {'seq':body['seq'],'queued':True,'ack_stale':stale,'ack_seq':ack['seq'] if ack else 0,'velocity_limited':ack.get('velocity_limited',False) if ack else False,'joint_limit_names':ack.get('joint_limit_names',[]) if ack else [],'receive_hz':ack.get('received_count',0)/max(.001,now-self.first_sent) if ack else 0.,'ack_rtt_ms':(ack['received_at']-self.sent_times[ack['seq']])*1000 if ack and ack['seq'] in self.sent_times else None,'update_ms':ack.get('update_ms') if ack else None,
-            'feedback_snapshot_ms':ack.get('feedback_snapshot_ms') if ack else None}
-    def stop(self,sid,fault=None):
-        try:self.ros.publish(self.did,sid,{'seq':self.last_seq+1,'stop':True,**({'fault':fault} if fault else {})})
-        except ValueError:pass
-        return super().stop(sid,fault)
-    def close(self):
-        if self.session_id:self.ros.unregister(self.session_id)
-        super().close()
-
-
 def capture_target(p,did,mode='hardware',transport=None):
-    from .wired_teleop import WiredTarget, direct_enabled
-    wired=direct_enabled(p)
-    if transport is None:transport='wired' if wired else 'http'
-    if wired and mode!='hardware':
+    from .wired_teleop import WiredTarget
+    if mode == 'rehearsal':
         return LocalTarget(p)
-    if transport=='wired' and wired and mode=='hardware':
-        return WiredTarget(p,did)
-    if transport=='wired' or wired:
-        raise ValueError('跟随任务与当前配置的通信方式不匹配')
-    return (RosPeerTarget if transport=='ros2' else PeerTarget)(p,did,mode)
+    if transport not in (None, 'wired'):
+        raise ValueError('本机硬件会话仅支持原厂有线连接')
+    return WiredTarget(p,did)
 
 
 class LocalTarget:
-    """In-process target. Rehearsal on the trainer; real onboard execution on the
-    collector (allow_hardware=True) — the whole robot runs the policy itself."""
-    def __init__(self,p,allow_hardware=False):
+    """Software rehearsal only; hardware always uses WiredTarget."""
+    def __init__(self,p):
         from .follow_execution import Execution
         self.p=p
-        # Reuse the platform engine singleton: a second instance would desync live-session tracking.
         self.engine=getattr(p,'follow_execution',None) or Execution(p)
-        self.allow_hardware=allow_hardware;self.mode='hardware' if allow_hardware else 'rehearsal';self.closed=False
+        self.mode='rehearsal'
+        self.closed=False
     def begin(self,body,key):
-        if body.get('mode')=='hardware' and not self.allow_hardware:raise ValueError('本机运行未启用真机模式')
-        return self.engine.begin({**body,'record':False},'admin',key)
+        if body.get('mode') != 'rehearsal':raise ValueError('本机演练不允许硬件执行')
+        return self.engine.begin({**body,'transport':'local','record':False},'admin',key)
     def update(self,sid,body):return self.engine.update(sid,body,'admin')
-    def stop(self,sid):return self.engine.stop(sid,'admin')
-    def get(self,sid):self.engine.poll();return self.engine.get(sid,'admin')
+    def stop(self,sid,fault=None):return self.engine.stop(sid,'admin',fault or 'user_stop')
+    def get(self,sid):
+        self.engine.poll()
+        return self.engine.get(sid,'admin')
     def state(self,sid):return self.engine.snapshot()
-    def driver_state(self):
-        from .follow_driver import SystemDriver,lift_state,head_state
-        driver=SystemDriver(self.p)
-        try:return {**driver.snapshot(),**lift_state(self.p),**head_state(self.p)}
-        finally:driver.close()
-    def motion_state(self):
-        if not self.allow_hardware:return self.engine.snapshot()
-        from .follow_driver import SystemDriver
-        driver=SystemDriver(self.p)
-        try:return driver.snapshot()
-        finally:driver.close()
+    def driver_state(self):return self.engine.snapshot()
+    def motion_state(self):return self.engine.snapshot()
     def observation(self,cameras,size=None):
-        if not self.allow_hardware:
-            # Embedded JPEG is only for exercising the worker protocol, never a real observation.
-            from .follow_driver import rehearsal_observation
-            return rehearsal_observation(self.engine.snapshot()['position_rad'] if self.engine.driver else [0.]*14,cameras)
-        from .follow_driver import hardware_observation
-        return hardware_observation(self.p,cameras,size)
-    def body_restore(self,body):
-        from .follow_execution_api import body_restore
-        return body_restore(self.p,{'confirm':True,**body})
-    def cancel_preparation(self,rid):
-        from .follow_execution_api import stop_preparation
-        return stop_preparation(self.p,{'request_id':rid},engine=self.engine)
-    def return_safe(self,sides,rid=None):
-        from .follow_execution_api import robot_return_safe
-        return robot_return_safe(self.p,self.engine,{'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,**({'request_id':rid} if rid else {})})
-    def close(self):
-        # The engine singleton stays with the platform; only close private engines.
-        if self.engine is not getattr(self.p,'follow_execution',None):self.engine.close()
+        from .follow_driver import rehearsal_observation
+        return rehearsal_observation(self.engine.snapshot()['position_rad'] if self.engine.driver else [0.]*14,cameras)
+    def close(self):self.engine.close()
 
 
 class ModelInputRecorder:
@@ -331,9 +186,10 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
     trajectory_test=spec.get('handheld_capture') and spec.get('purpose')=='debug'
     try:
         target=target_factory() if target_factory else (capture_target(p,spec['target_device_id'],spec['mode'],spec.get('transport','http')) if spec.get('target_device_id') else LocalTarget(p))
-        if isinstance(target,RosPeerTarget):target.ack_timeout=spec.get('ttl_ms',500)/1000+.3
         from .wired_teleop import WiredTarget
         wired=isinstance(target,WiredTarget)
+        if wired and spec['source']=='leader':
+            spec={**spec,'velocity_mode':'position'}
         body={**spec,'record':spec.get('record',False),'leader_profile_version':'synthetic-v1','mapping_version':'identity-v1'}
         model_contract=None
         native_source=False
@@ -563,10 +419,6 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         if spec['mode']=='hardware' and not policy:
             # 2026-11-03 用户要求:观测走ROS直订阅——提前预热相机feed(首次
             # 启动worker最多约12秒),避免首帧观测超时。
-            if p.config.get('role')=='collector':
-                from .camera_feed import ensure as _ensure_feed
-                _feed=_ensure_feed(p)
-                if _feed is not None:_feed.set_subscription(True,cameras=spec['cameras'])
             # 2026-11-03 现场修正:轨迹回位刚结束时Driver1反馈可能瞬时陈旧——
             # 启动期观测带重试(跟随中失败仍按原语义结束会话)。
             obs=None
@@ -653,10 +505,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                     latest, _=execution_input(leader.state(),leader.mapping,native_source)
                     if not latest.get('valid') or latest['leader_profile_version']!=body['leader_profile_version'] or latest['mapping_version']!=body['mapping_version']:raise ValueError('；'.join(latest.get('readiness_errors') or ['起始对齐时示教状态或版本失效']))
                     if spec.get('speed_mode')=='source':initial_goal=bounded_goal(preview(latest,execution_mapping,hold_positions)['position_rad'])
-                if isinstance(target,RosPeerTarget):
-                    latest_ack=target.ros.latest_ack(sid)
-                    state={'valid':latest_ack.get('accepted',False),'active_id':sid,'position_rad':latest_ack['position_rad']} if latest_ack else {'valid':True,'active_id':sid,'position_rad':current}
-                else:state=target.state(sid)
+                state=target.state(sid)
                 if not state.get('valid') or state.get('active_id')!=sid:raise ValueError('起始对齐时驱动结束')
                 current=vector(state['position_rad'])
                 scale=min(1,.2/max(.000001,max(abs(a-b) for a,b in zip(initial_goal,current))))
@@ -737,7 +586,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
             log(p,jid,'并行闭环：运动中持续取实测角度/图像并推理，单槽保留最新结果；短前缀交接，旧结果丢弃')
         if policy:
             log(p,jid,'策略动作按所选限速匹配播放时长，执行短块后重新观测；等待期间保持目标，可随时停止')
-        arm_filter=OfficialArmFilter() if native_source and spec.get('source')=='leader' and spec.get('speed_mode')=='source' and not trajectory_test else None
+        arm_filter=OfficialArmFilter() if not wired and native_source and spec.get('source')=='leader' and spec.get('speed_mode')=='source' and not trajectory_test else None
         while not stop.is_set() and not p.closing.is_set() and time.monotonic()-began<duration:
             cycle_started=time.monotonic()
             if spec['source']=='leader':
@@ -760,7 +609,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 if frame_skew_deadline is not None:
                     log(p,jid,'示教采样已重新对齐，继续跟随')
                     frame_skew_deadline=None
-                goals=[[q+offset for q,offset in zip(mapped['position_rad'],offsets)]];interval=.02 if spec.get('transport') in ('ros2','wired') else .05
+                goals=[[q+offset for q,offset in zip(mapped['position_rad'],offsets)]];interval=.01 if spec.get('transport')=='wired' else .02 if spec.get('transport')=='ros2' else .05
                 capture_channel=p.handheld_capture.channel() if spec.get('handheld_capture') else None
                 if spec.get('velocity_mode')=='adaptive':
                     frozen=[s for s in ('left','right') if capture_channel and (capture_channel.get('holding') or capture_channel.get('sides_held',{}).get(s))]
@@ -1020,11 +869,6 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 except Exception as exc:cleanup_errors.append(str(exc)[:200])
         # 策略/演练观测可能开启了相机直订阅;空闲时关闭,worker零CPU
         # (录制会话由录制器自行管理订阅,不受影响——策略运行不录制)。
-        if spec['mode']=='hardware' and p.config.get('role')=='collector' and spec['source']=='policy':
-            _feed=getattr(p,'camera_feed',None)
-            if _feed is not None:
-                try:_feed.set_subscription(False)
-                except Exception:pass
         if cleanup_errors:
             log(p,jid,'资源回收失败：'+'；'.join(cleanup_errors))
             p.update_job(jid,state='FAILED',error='资源回收失败：'+'；'.join(cleanup_errors))
