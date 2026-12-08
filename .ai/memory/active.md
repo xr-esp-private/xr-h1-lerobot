@@ -1,7 +1,7 @@
 # Active Context
 
 - current: 2026-12-08 修复v0.2.1 systemd WorkingDirectory引号导致3.12安装失败，拟发布v0.2.2。
-- status: in-progress；用户3.12实际安装v0.2.1失败。根因已复现并修复，65项检查通过，待review及v0.2.2发布。此前真实USB/调姿效果仍待用户验证。
+- status: awaiting-confirmation；v0.2.2已正式发布并设latest，修复用户3.12的unit路径引号及回滚停服误判；65项检查、独立review、干净检出构建验包及Action通过，待用户实际重装验证。此前真实USB/调姿效果仍待用户验证。
 - authorization: 用户确认双臂已承托且结束任务，允许安装重启；后续明确继续完成标准升级。当前升级只作用于3.204，不重启整机原厂驱动，不自动USB连接/补偿/回零/示教运动；凭据不记入文件。
 - running: 3.204 ~/xr-h1-lerobot-run；实例1c2480067c3d9c886d6ddba041a60960，官方Python不变，NoNewPrivileges=yes。
 - pose-fix: leader/calibration.py.native_mirror_gains只按标定版本、归档及方向/比例证据取左右参数，不再比较当前/姿态USB路径；归档内部证据一致性仍校验。handheld_capture调用同步。现场双侧6轴归档读取通过；标定/姿态/配置记录哈希不变。镜像补丁备份~/deploy-backups/mirror-usb-reuse-20261207-1796612286014150685。
@@ -37,3 +37,5 @@
 - upgrade-release-v0.2.1: 用户授权的原目录升级已推送main，正式标签源码b9f51463cdd1230022ea7d3f3a749564f06288dc；Actions47966767033成功。latest=v0.2.1且draft/prerelease=false，四项公开资产已重新下载、核对SHA256SUMS和GitHub digest；公开包126条目，SHA256=43d6708198ec14889b232b7acf0fe7e7ca473b591c2ec86e5d0ea4d4ef6a4c76，release.json版本/commit正确，var/local.json/course/node_modules/环境/密钥条目0。干净worktree58项检查、npm ci/build、解包API/native编译通过；CI54项发布检查通过。证据var/checks/stable-release-v0.2.1/verification.json。没有部署现场、停止现场服务或发送硬件目标；用户实际原目录升级和回滚体验尚未确认，不写journal/progress。
 
 - upgrade-v0.2.1-field-failure: 192.168.3.12/xrrobot只读日志证实WorkingDirectory外层引号被当成路径字符；unit bad-setting。旧root/venv/unit已回滚，但stop返回5被记rollback_errors而未启动旧服务。当前MainPID=0/ControlPID=0/ControlGroup空、inactive；本轮未改变现场文件或服务。修复scalar路径不加引号，安装前真实systemd-analyze verify；badunit stop非零仅在明确无进程时接受，其余失败保持拒绝。新增真实unit新装/升级/legacy验证和4类stop状态测试；旧纯文本mock漏检不再作为systemd验收。
+
+- upgrade-release-v0.2.2: 源码336952351c5808896f267a07afee8d0598525610已推送main，Actions47968773572成功，正式latest/draft=false/prerelease=false。四项公开资产重下后核对SHA256SUMS和GitHub digest通过；安装包126条目，SHA256=8c616503d68a2c2fa5e7182a2924c5cb671ee559e1c0c53149e7b91d30f076d0，receipt版本/commit正确。unit两处写入前使用systemd-analyze --user verify，真实用户依赖回归通过；无DBus/XDG环境下的CI测试使用临时runtime隔离，65项通过，前端构建与解包API/native通过。证据var/checks/stable-release-v0.2.2/verification.json。本轮3.12仅只读排查，未远程安装、改unit或启停服务，待用户重新运行latest命令验证。
