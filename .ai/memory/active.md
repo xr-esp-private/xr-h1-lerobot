@@ -1,7 +1,7 @@
 # Active Context
 
 - current: 2026-12-08 实现原目录一键升级、完整状态与官方环境备份回滚，拟正式发布v0.2.1。
-- status: in-progress；原目录事务升级和58项相关检查已通过，独立review通过，待干净检出验包、main推送及v0.2.1正式Action。此前真实USB/调姿效果仍待用户验证。
+- status: awaiting-confirmation；原目录升级v0.2.1已发布，58项相关检查、干净检出构建验包、独立review及正式Action通过，等待用户实际升级验证。此前真实USB/调姿效果仍待用户验证。
 - authorization: 用户确认双臂已承托且结束任务，允许安装重启；后续明确继续完成标准升级。当前升级只作用于3.204，不重启整机原厂驱动，不自动USB连接/补偿/回零/示教运动；凭据不记入文件。
 - running: 3.204 ~/xr-h1-lerobot-run；实例1c2480067c3d9c886d6ddba041a60960，官方Python不变，NoNewPrivileges=yes。
 - pose-fix: leader/calibration.py.native_mirror_gains只按标定版本、归档及方向/比例证据取左右参数，不再比较当前/姿态USB路径；归档内部证据一致性仍校验。handheld_capture调用同步。现场双侧6轴归档读取通过；标定/姿态/配置记录哈希不变。镜像补丁备份~/deploy-backups/mirror-usb-reuse-20261207-1796612286014150685。
@@ -33,3 +33,5 @@
 
 - upgrade-authorization 2026-12-08: 用户明确不要活动任务拦截、承托确认，默认执行者已安全，安装直接停已有服务。已更新部署规则。此授权仅用于用户执行安装，不授权自动验收发真机动作。
 - upgrade-implementation: install.sh先固定latest标签并校验engine和包SHA、安全解包，下载安装引擎固定自身版本v0.2.1支持目标tag独立；引擎tools/install_release.py在原路径事务切换，先停服再保存全官方venv和旧安装树，完整var和local.json/自定义配置复用，新代码不叠加旧模块。失败恢复root/venv/系统助手文件和socket/用户unit及原active状态；失败新数据保留。相对内部cache链接可用，外链/挂载/磁盘不足提前拒绝。sudo凭据只经终端getpass一次、内存-S传递，不存文件；安装/build进程失败杀进程组后再回滚。helper已由事务统一更新，service跳过重复sudo，保留客户unit设置。新服务以版本/commit/device_id/source_root检查，官方核心ML三包版本变化即回滚。
+
+- upgrade-release-v0.2.1: 用户授权的原目录升级已推送main，正式标签源码b9f51463cdd1230022ea7d3f3a749564f06288dc；Actions47966767033成功。latest=v0.2.1且draft/prerelease=false，四项公开资产已重新下载、核对SHA256SUMS和GitHub digest；公开包126条目，SHA256=43d6708198ec14889b232b7acf0fe7e7ca473b591c2ec86e5d0ea4d4ef6a4c76，release.json版本/commit正确，var/local.json/course/node_modules/环境/密钥条目0。干净worktree58项检查、npm ci/build、解包API/native编译通过；CI54项发布检查通过。证据var/checks/stable-release-v0.2.1/verification.json。没有部署现场、停止现场服务或发送硬件目标；用户实际原目录升级和回滚体验尚未确认，不写journal/progress。
