@@ -57,7 +57,7 @@ def build(root, output, version, revision):
                      'vendor/xr_arm_reference/source.json', 'config/leader-joint-semantics.json',
                      'src/xr_lerobot/configuration.py', 'tools/service.py',
                      'tools/install_usb_mapping.py', 'tools/leader_usb_helper.py',
-                     'tools/map_leader_serial.py', 'tools/install_release.py'):
+                     'tools/map_leader_serial.py', 'tools/install_release.py', 'tools/ros/wired_base.py'):
         if root / required not in files:
             raise ValueError('发布文件缺失：' + required)
     output.parent.mkdir(parents=True, exist_ok=True)

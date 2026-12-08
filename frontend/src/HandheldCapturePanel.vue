@@ -7,7 +7,13 @@ const props=defineProps<{state:Item;peers:Item[];wiredOnly?:boolean}>()
 const emit=defineEmits<{enabled:[value:boolean],data:[device:string]}>()
 const status=ref<Item>({state:'DISABLED',voice:{},holding:{state:'RELEASED'}})
 const task=ref('苹果按颜色分类'),target=ref(''),cameras=ref(['left','right','head']),startSide=ref('left'),startBit=ref(0),stopSide=ref('left'),stopBit=ref(1),saveSide=ref('left'),saveBit=ref(2),activeHigh=ref(true),singleSide=ref(props.wiredOnly===true),toggleBit=ref(3),showMap=ref(false),gravityComp=ref(true)
-const activeSide=ref('both')
+const activeSide=ref('both'),toggleSide=ref('left')
+const MOTIONS=['forward','backward','turn_left','turn_right'] as const
+const motionNames:Record<string,string>={forward:'前进',backward:'后退',turn_left:'原地左转',turn_right:'原地右转'}
+const motionBindings=ref<Record<string,{side:string;direction:string}>>(Object.fromEntries(MOTIONS.map(name=>[name,{side:'',direction:'上'}])))
+const motionBits=ref<Record<string,number>>({})
+const linearSpeed=ref(.1),angularSpeed=ref(.4),publishHz=ref(10)
+const sideName=(side:string)=>side==='left'?'左手柄':'右手柄'
 const busy=ref(false),error=ref(''),confirmed=ref(false),heard=ref(false),supported=ref(false)
 const stoppingPark=ref(false)
 const startDir=ref('上'),testDirection=ref('return'),stopDir=ref('下'),saveDir=ref('左'),toggleDir=ref('右')
@@ -15,13 +21,14 @@ const DIRS=['上','下','左','右','中']
 const GLYPH2DIR:Record<string,string>={'上':'up','下':'down','左':'left','右':'right','中':'center'}
 const DEFAULT_DIR_BITS:Record<string,number>={up:0,down:1,left:2,right:3,center:4}
 const scopeLabel=computed(()=>activeSide.value==='left'?'左臂':activeSide.value==='right'?'右臂':'双臂')
-watch(activeSide,side=>{if(side!=='both'){singleSide.value=true;startSide.value=side;stopSide.value=side;saveSide.value=side;startDir.value='上';stopDir.value='下';saveDir.value='左';toggleDir.value='右';cameras.value=['head',side]}else cameras.value=['left','right','head']},{flush:'sync'})
+watch(activeSide,side=>{if(side!=='both'){singleSide.value=true;cameras.value=['head',side]}else cameras.value=['left','right','head']},{flush:'sync'})
 const labels:Record<string,string>={DISABLED:'未启用',PREPARING:'准备跟随会话',ADJUSTING:'跟随调姿中 · 拖臂自动录轨迹',SAVING_POSE:'正在记录作业姿态',RETURNING:'返回固定作业姿态 · 请配合',GOING_SAFE:'沿轨迹前往作业姿态 · 整机跟随',HOLDING:'已受力保持 · 等待录制',STARTING:'准备本段录制',RECORDING:'正在录制',STOPPING:'结束本段并保持',SEALING:'保存片段中',FAULT:'采集已中断'}
 const bitLabel=(side:string,bit:number)=>{
   if(startSide.value===side&&startBit.value===bit)return '开始'
   if(stopSide.value===side&&stopBit.value===bit)return '结束'
   if(saveSide.value===side&&saveBit.value===bit)return '记录'
-  if(toggleBit.value===bit)return '切换'
+  if(singleSide.value&&toggleSide.value===side&&toggleBit.value===bit)return '切换'
+  for(const name of MOTIONS){const b=motionBindings.value[name];if(b.side===side&&bitOf(side,b.direction)===bit)return motionNames[name]}
   return ''
 }
 const gripCollapsed=ref(localStorage.getItem('grip-card-collapsed')==='1')
@@ -29,13 +36,13 @@ const calib=computed(()=>status.value.button_calibration)
 const calibrated=computed(()=>!!(calib.value?.left&&calib.value?.right))
 const bitOf=(side:string,glyph:string)=>{const c=calib.value?.[side];const d=GLYPH2DIR[glyph];return typeof c?.[d]==='number'?c[d]:DEFAULT_DIR_BITS[d]}
 const glyphOf=(side:string,bit:number)=>{const c=calib.value?.[side];return DIRS.find(g=>(typeof c?.[GLYPH2DIR[g]]==='number'?c[GLYPH2DIR[g]]:DEFAULT_DIR_BITS[GLYPH2DIR[g]])===bit)||''}
-const syncDirsFromBits=()=>{startDir.value=glyphOf(startSide.value,startBit.value)||startDir.value;stopDir.value=glyphOf(stopSide.value,stopBit.value)||stopDir.value;saveDir.value=glyphOf(saveSide.value,saveBit.value)||saveDir.value;toggleDir.value=glyphOf('left',toggleBit.value)||toggleDir.value}
+const syncDirsFromBits=()=>{startDir.value=glyphOf(startSide.value,startBit.value)||startDir.value;stopDir.value=glyphOf(stopSide.value,stopBit.value)||stopDir.value;saveDir.value=glyphOf(saveSide.value,saveBit.value)||saveDir.value;toggleDir.value=glyphOf(toggleSide.value,toggleBit.value)||toggleDir.value}
 let calibSynced=''
 watch(calib,v=>{const j=v?JSON.stringify(v):'';if(j===calibSynced)return
  const first=calibSynced==='';calibSynced=j
  if(first)return
  const nb=[bitOf(startSide.value,startDir.value),bitOf(stopSide.value,stopDir.value),bitOf(saveSide.value,saveDir.value)]
- if(nb[0]===startBit.value&&nb[1]===stopBit.value&&nb[2]===saveBit.value&&bitOf('left',toggleDir.value)===toggleBit.value)return
+ if(nb[0]===startBit.value&&nb[1]===stopBit.value&&nb[2]===saveBit.value&&bitOf(toggleSide.value,toggleDir.value)===toggleBit.value&&!MOTIONS.some(name=>{const b=motionBindings.value[name];return b.side&&bitOf(b.side,b.direction)!==motionBits.value[name]}))return
  void(async()=>{try{await configure()}catch{syncDirsFromBits()}})()})
 const gripConnected=computed(()=>!!((props.state.handheld?.left?.buttons||[]).length||(props.state.handheld?.right?.buttons||[]).length))
 const toggleGripCard=()=>{gripCollapsed.value=!gripCollapsed.value;localStorage.setItem('grip-card-collapsed',gripCollapsed.value?'1':'0')}
@@ -47,11 +54,8 @@ const nextHint=computed(()=>{
  if(!status.value.enabled)return '选择采集范围，设置或使用已存作业姿态，再启用本轮'
  if(st==='PREPARING'&&status.value.setting_pose&&wiredTarget.value)return '示教臂先回零，整机再从当前位置限速跟到示教姿态。请托住示教臂并让开整机运动区域。'
  if(AUTO_STATES.includes(st))return '自动流程进行中，请托住示教臂等待（可随时点“结束会话”）'
- if(singleSide.value&&activeSide.value==='both'){const tg=`切换（${toggleDir.value}键）`
-  if(st==='ADJUSTING')return `单按【${tg}】卸力一侧，从HOME拖到作业姿态（自动录轨迹），到位再按同键锁定；长按记录键1秒=保存作业姿态与轨迹`
-  if(st==='HOLDING')return `两侧${tg}同按0.5秒=开始录制；网页【沿轨迹去作业姿态】可前往作业位置`
-  if(st==='RECORDING')return `两侧${tg}同按0.5秒=结束本段并保存`
-  return ''
+ if(singleSide.value){const tg=`${sideName(toggleSide.value)}·${toggleDir.value}键`
+  if(st==='ADJUSTING')return `按【${tg}】切换示教侧，先保持当前侧再卸力另一侧；长按记录键1秒保存作业姿态与轨迹`
  }
  if(st==='ADJUSTING')return '摆好姿态后长按【记录】键1秒保存起点'
  if(st==='HOLDING')return status.value.work_pose_ready?'长按开始键 1 秒开录':'尚未回到固定作业姿态，请点击回作业姿态'
@@ -61,13 +65,12 @@ const nextHint=computed(()=>{
 const highlightBits=(side:'left'|'right')=>{
  if(!gripConnected.value||!status.value.enabled||(activeSide.value!=='both'&&side!==activeSide.value))return []
  const st=status.value.state
- if(singleSide.value){
-    if(st==='ADJUSTING'){
-      const pts=(status.value.trajectory?.points?.left??0)+(status.value.trajectory?.points?.right??0)
-      return pts>0?(side===saveSide.value?[saveBit.value]:[]):[toggleBit.value]
-    }
-    return ['HOLDING','RECORDING'].includes(st)?[toggleBit.value]:[]
-  }
+ if(singleSide.value&&st==='ADJUSTING'){
+  const keys=side===toggleSide.value?[toggleBit.value]:[]
+  const pts=(status.value.trajectory?.points?.left??0)+(status.value.trajectory?.points?.right??0)
+  if(pts>0&&side===saveSide.value)keys.push(saveBit.value)
+  return keys
+ }
  if(st==='ADJUSTING')return side===saveSide.value?[saveBit.value]:[]
  if(st==='HOLDING')return side===startSide.value?[startBit.value]:[]
  if(st==='RECORDING')return side===stopSide.value?[stopBit.value]:[]
@@ -110,7 +113,7 @@ const path='leader/handheld-capture'
 async function refresh(){if(loading)return;loading=true;try{
  status.value=await api(path);emit('enabled',status.value.enabled||status.value.holding?.state!=='RELEASED')
  if(!initialized){const c=status.value.config
-  if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;if(!props.wiredOnly)target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=props.wiredOnly===true||!!c.single_side;if(c.toggle)toggleBit.value=c.toggle.bit;gravityComp.value=c.gravity_compensation!==undefined?!!c.gravity_compensation:!!status.value.holding?.gravity_available;syncDirsFromBits()}
+  if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;if(!props.wiredOnly)target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=props.wiredOnly===true||!!c.single_side;if(c.toggle){toggleSide.value=c.toggle.side||'left';toggleBit.value=c.toggle.bit};const motion=c.base_motion||{};linearSpeed.value=motion.linear_speed_m_s??.1;angularSpeed.value=motion.angular_speed_rad_s??.4;publishHz.value=motion.publish_hz??10;for(const name of MOTIONS){const b=motion[name];motionBindings.value[name]={side:b?.side||'',direction:b?glyphOf(b.side,b.bit):'上'};if(b)motionBits.value[name]=b.bit};gravityComp.value=c.gravity_compensation!==undefined?!!c.gravity_compensation:!!status.value.holding?.gravity_available;syncDirsFromBits()}
   else chooseInitialTarget.value=true
   const direct=props.peers.find(p=>p.direct_wired)
   if(direct&&!status.value.enabled)target.value=direct.device_id
@@ -130,9 +133,12 @@ async function stopRobotReturn(){stoppingPark.value=true;error.value='';try{awai
 async function configure(){if(activeSide.value!=='both'&&status.value.active_side==null)throw Error('当前服务尚未加载单臂模式，请使用已更新设备的工作台');const start={side:startSide.value,bit:bitOf(startSide.value,startDir.value),active_high:activeHigh.value}
  const stop={side:stopSide.value,bit:bitOf(stopSide.value,stopDir.value),active_high:activeHigh.value}
  const save={side:saveSide.value,bit:bitOf(saveSide.value,saveDir.value),active_high:activeHigh.value}
- const toggle={bit:bitOf('left',toggleDir.value),active_high:true}
- const r=await api(path+'/configure','POST',{task:task.value,target_device_id:target.value,cameras:cameras.value,active_side:activeSide.value,start,stop,save,gravity_compensation:gravityComp.value&&!!status.value.holding?.gravity_available,...(singleSide.value?{single_side:true,toggle}:{})})
+ const toggle={side:toggleSide.value,bit:bitOf(toggleSide.value,toggleDir.value),active_high:activeHigh.value}
+ const base_motion:Item={linear_speed_m_s:linearSpeed.value,angular_speed_rad_s:angularSpeed.value,publish_hz:publishHz.value}
+ for(const name of MOTIONS){const b=motionBindings.value[name];base_motion[name]=b.side?{side:b.side,bit:bitOf(b.side,b.direction),active_high:activeHigh.value}:null}
+ const r=await api(path+'/configure','POST',{task:task.value,target_device_id:target.value,cameras:cameras.value,active_side:activeSide.value,start,stop,save,base_motion,gravity_compensation:gravityComp.value&&!!status.value.holding?.gravity_available,...(singleSide.value?{single_side:true,toggle}:{})})
  startBit.value=start.bit;stopBit.value=stop.bit;saveBit.value=save.bit;toggleBit.value=toggle.bit
+ for(const name of MOTIONS)if(base_motion[name])motionBits.value[name]=base_motion[name].bit
  return r}
 async function savePose(){await perform(async()=>{await api(path+'/start-pose','POST',{})})}
 async function enable(setupPose=false){await perform(async()=>{
@@ -161,7 +167,10 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
      <div class="pose-box"><div class="pose-heading"><strong>固定作业姿态</strong><span :class="{error:!poseReady}">{{poseReady?'已记录 · '+poseTime(status.start_pose.saved_at)+poseEnv:poseBlocker}}</span></div>
         <p class="hint">先进入下方“跟随调姿”（示教臂自动回HOME），按切换键从HOME拖到作业姿态（自动录轨迹），再长按记录键或点击记录按钮同时保存作业姿态与轨迹。调姿不录制，J7滚轮仍手动。</p></div>
      <div class="inline-row cameras"><span class="field-caption">录制相机</span><label v-for="c in ['left','right','head']" :key="c" class="check"><input type="checkbox" v-model="cameras" :value="c">{{cameraNames[c]}}</label></div>
-     <div class="inline-row map-summary"><span class="hint">按键绑定：开始 {{startSide==='left'?'左':'右'}}手柄·{{startDir}}键 · 结束 {{stopSide==='left'?'左':'右'}}手柄·{{stopDir}}键 · 记录 {{saveSide==='left'?'左':'右'}}手柄·{{saveDir}}键<template v-if="singleSide"> · 单条切换 {{toggleDir}}键（两侧同键）</template><template v-if="!calibrated"> · <em class="cal-flag">未标定·默认键位</em></template></span><button class="secondary" :disabled="!target" @click="error='';showMap=true">按键映射配置…</button></div>
+     <div class="inline-row map-summary"><span class="hint">按键绑定：开始 {{startSide==='left'?'左':'右'}}手柄·{{startDir}}键 · 结束 {{stopSide==='left'?'左':'右'}}手柄·{{stopDir}}键 · 记录 {{saveSide==='left'?'左':'右'}}手柄·{{saveDir}}键<template v-if="singleSide"> · 单条切换 {{sideName(toggleSide)}}·{{toggleDir}}键</template><template v-if="!calibrated"> · <em class="cal-flag">未标定·默认键位</em></template></span><button class="secondary" :disabled="!target" @click="error='';showMap=true">按键映射配置…</button></div>
+     <p v-if="status.base_motion?.active" class="hint">底盘：{{motionNames[status.base_motion.direction]}} · 按住持续发送，松开停止</p>
+     <p v-if="status.base_motion?.error" class="capture-error" role="alert">底盘：{{status.base_motion.error}}；请松开全部运动键后重试。</p>
+     <p v-if="status.base_motion?.stop_pending" class="capture-error" role="alert">底盘停止消息待补发，请检查有线连接和底盘订阅；恢复连接后只补发零速，不恢复运动。</p>
      
      <div class="inline-row voice-row"><button class="secondary" @click="perform(async()=>{await api(path+'/voice-test','POST',{});heard=true})">试听声音</button><label class="check"><input type="checkbox" v-model="heard">已听到训练端声音</label><span class="hint">提示音已增强 · 不录音</span></div>
      <div class="prepare-box"><label class="check safety-check"><input type="checkbox" v-model="confirmed"><span>我已站到示教臂旁并托住、让开双方运动区域。跟随调姿及录制卸力期间不离开；启用已存作业姿态及片段结束会自动返回固定作业姿态。</span></label><div class="fields"><button class="prepare-button" :disabled="!confirmed||!heard||!target||!cameras.length" @click="enable(true)">{{poseReady?'重新跟随调姿 · 设置作业姿态':'进入跟随调姿 · 设置作业姿态'}}</button><button class="prepare-button secondary" :disabled="!confirmed||!heard||!target||!cameras.length||!poseReady" @click="enable(false)">使用已存作业姿态 · 启用本轮</button></div></div>
@@ -183,7 +192,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
     <div v-if="status.enabled&&!status.trajectory_test?.active&&!status.home_release?.active" class="active-controls">
      <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。按<em>切换键</em>卸力一侧，从HOME拖到作业姿态——<strong>此过程自动录成轨迹</strong>（第一帧=HOME、末帧=作业姿态），到位后按同键锁定；<em>长按记录键1秒</em>同时保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide!=='both'?'另一侧保持。':'只拖一侧时，回放会按标定镜像到另一侧；两侧都拖过时，各自回放实录轨迹。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
      <p v-else-if="status.state==='HOLDING'" class="session-info">{{status.work_pose_ready?(status.config?.gravity_compensation && status.holding?.gravity_available?'已回到固定作业姿态。开始本段时，参与采集的示教臂会自动进入零重力。':'已回到固定作业姿态。'):'当前仅受力保持，尚未确认作业姿态。请点击回作业姿态。'}}</p>
-     <p v-if="activeSide==='both'" class="hint">手势：单键=切换该侧卸力/锁定（互不影响）；两侧键同按住0.5秒=下一步（保存起点 / 开录 / 停录）；轨迹录制中长按保存键1秒完成。</p>
+     <p v-if="activeSide==='both'" class="hint">手势：指定的切换键交替选择左右示教臂，先保持当前侧再卸力另一侧；开始、结束、记录各用独立按键，记录键长按1秒保存姿态和轨迹。</p>
      <p v-if="activeSide!=='both'" class="note">本轮仅{{scopeLabel}}参与示教；另一侧关节及夹爪保持作业姿态。切换键=卸力/保持，开始与结束键仅使用活动侧手柄。</p>
      <div class="inline-row"><button v-if="status.setting_pose" :disabled="busy||status.state!=='ADJUSTING'" @click="savePose">保存作业姿态并保持</button><button :disabled="busy||status.state!=='HOLDING'||!status.work_pose_ready" @click="perform(()=>api(path+'/action','POST',{action:'start'}))">开始本段</button><button :disabled="busy||status.state!=='HOLDING'" @click="perform(()=>api(path+'/action','POST',{action:'return_work'}))">回作业姿态</button><button :disabled="busy||status.state!=='RECORDING'" @click="perform(()=>api(path+'/action','POST',{action:'stop'}))">结束并保存</button><button class="danger" :disabled="busy" @click="perform(()=>api(path+'/abort','POST',{}))">停止全部</button></div>
      <p class="session-info">已保存 <strong>{{status.saved_segments}}</strong> 段<span v-if="status.session_id"> · 会话 {{status.session_id.slice(0,8)}}</span></p>
@@ -241,8 +250,9 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
  
      <div v-if="showMap" class="map-overlay" @click.self="showMap=false">
       <div class="map-dialog">
+       <div class="map-content">
        <h4>按键映射配置</h4>
-       <p class="hint">一处配好全部功能键，保存后采集流程直接绑定。开始/记录键长按1秒触发，结束与单条切换键按下即生效。</p>
+       <p class="hint">一处配好全部功能键，保存后采集流程直接绑定。开始/记录键长按1秒触发，结束键按下生效，切换键交替切换左右示教臂。底盘键按住0.3秒后持续发送，松开停止。</p>
        <p v-if="!calibrated" class="hint map-warn">手柄按键未标定：以下方向按默认键位换算。建议先到「首次对接与完整标定 → 手柄按键标定」，之后这里直接用真实键位。</p>
        <p v-if="!(state.handheld?.left?.buttons||[]).length && !(state.handheld?.right?.buttons||[]).length" class="hint map-warn">未收到手柄反馈：请先在示教页连接两侧示教臂；连接后此处会显示按键 1–5 的实时状态灯，按一下就能对上号。</p>
        <div class="signals"><div v-for="side in ['left','right']" :key="side" class="signal-row"><span>{{side==='left'?'左':'右'}}手柄</span><span v-for="(v,i) in state.handheld?.[side]?.buttons||[]" :key="i" class="signal" :class="{pressed:!!v}">{{Number(i)+1}}<b>{{v?1:0}}</b></span></div><label class="check polarity"><input type="checkbox" v-model="activeHigh">按下为1</label></div>
@@ -251,13 +261,21 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
         <GripDiagram v-for="side in (['left','right'] as const)" :key="'map-'+side" :side="side"
           :buttons="state.handheld?.[side]?.buttons" :bit-label="bitLabel" :bit-of="bitOf"/>
        </div>
-       <p class="hint">按实物绘制：顶部为J7滚轮（第七轴·手动），下方梅花五键=上/下/左/右+中心。完成「手柄按键标定」后图示与实体一一对应；键N为协议按键编号，供对照。绿色=当前按下；切换键两侧同键，同按住0.5秒=“下一步”（保存起点/完成轨迹/开录/停录）。</p>
+       <p class="hint">按实物绘制：顶部为J7滚轮（第七轴·手动），下方梅花五键=上/下/左/右+中心。完成「手柄按键标定」后图示与实体一一对应；键N为协议按键编号，供对照。绿色=当前按下；切换键只占所选手柄的一个键，不再使用双键手势；开始、结束和记录使用各自的按键。</p>
        <div class="fields">
         <label>开始录制 · 长按1秒<div class="select-pair"><select v-model="startSide"><option value="left">左手柄</option><option value="right">右手柄</option></select><select v-model="startDir"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></div></label>
         <label>结束保存<div class="select-pair"><select v-model="stopSide"><option value="left">左手柄</option><option value="right">右手柄</option></select><select v-model="stopDir"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></div></label>
         <label>记录姿态 · 长按1秒<div class="select-pair"><select v-model="saveSide"><option value="left">左手柄</option><option value="right">右手柄</option></select><select v-model="saveDir"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></div></label>
-        <label>单条示教切换键 · 两侧同键<select v-model="toggleDir"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></label>
-        <p v-if="calibrated&&bitOf('left',toggleDir)!==bitOf('right',toggleDir)" class="hint map-warn">该方向两侧手柄对应的按键不同（左·键{{bitOf('left',toggleDir)+1}} / 右·键{{bitOf('right',toggleDir)+1}}），双键手势以左侧为准。</p>
+        <label>单条切换 · 左右臂交替<div class="select-pair"><select v-model="toggleSide"><option value="left">左手柄</option><option value="right">右手柄</option></select><select v-model="toggleDir"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></div></label>
+       </div>
+       <h4 class="motion-heading">整机底盘 · 长按持续移动</h4>
+       <p class="hint">本轮已启用且处于调姿、保持或录制时可用。每个动作选择手柄侧和按键；按住0.3秒后持续发送，松开立即发送零速。多键同时按下停止，须全部松开后重按。</p>
+       <div class="fields">
+        <label v-for="name in MOTIONS" :key="name">{{motionNames[name]}}<div class="select-pair"><select v-model="motionBindings[name].side"><option value="">不绑定</option><option value="left">左手柄</option><option value="right">右手柄</option></select><select v-model="motionBindings[name].direction" :disabled="!motionBindings[name].side"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></div></label>
+        <label>前后速度 · m/s<input type="number" v-model.number="linearSpeed" min="0.01" max="0.2" step="0.01"></label>
+        <label>转向速度 · rad/s<input type="number" v-model.number="angularSpeed" min="0.01" max="0.5" step="0.05"></label>
+        <label>持续发送频率 · Hz<input type="number" v-model.number="publishHz" min="5" max="20" step="1"></label>
+       </div>
        </div>
        <p v-if="error" class="capture-error" role="alert">{{error}}</p>
        <div class="inline-row map-actions"><button :disabled="!target||busy" @click="perform(async()=>{await configure();showMap=false})">保存并绑定</button><button class="secondary" @click="showMap=false">取消</button></div>
@@ -266,8 +284,9 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
 </section>
 </template>
 <style scoped>
-.handheld-capture{position:relative}.map-overlay{position:fixed;inset:0;background:rgba(20,30,25,.45);display:flex;align-items:center;justify-content:center;z-index:50}.map-dialog{background:#fff;border:1px solid #a5bca0;border-radius:10px;padding:18px 20px;width:min(560px,94vw);max-height:90vh;overflow:auto;box-shadow:0 12px 40px rgba(0,0,0,.25)}.map-dialog h4{margin:0 0 8px}.map-warn{color:#8a5a17;background:#fdf6e3;border:1px solid #ead9ad;border-radius:5px;padding:7px 9px}.grip-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
+.handheld-capture{position:relative}.map-overlay{position:fixed;inset:0;background:rgba(20,30,25,.45);display:flex;align-items:center;justify-content:center;z-index:50}.map-dialog{background:#fff;border:1px solid #a5bca0;border-radius:10px;padding:18px 20px;width:min(560px,94vw);max-height:90vh;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,.25)}.map-dialog h4{margin:0 0 8px}.map-dialog .motion-heading{margin-top:18px;padding-top:14px;border-top:1px solid #e7ece4}.map-warn{color:#8a5a17;background:#fdf6e3;border:1px solid #ead9ad;border-radius:5px;padding:7px 9px}.grip-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0}
 .cal-flag{font-style:normal;color:#8a5a17}
+.map-content{overflow:auto;min-height:0}.map-dialog .map-actions{flex:none;background:#fff;padding:12px 0 0;margin-top:12px}.map-dialog>.capture-error{flex:none}
 .traj-dir{height:32px;font-size:12px;padding:4px 6px}.cal-flag-line{color:#8a5a17}
 .traj-test-row{margin:10px 0 0}
 .grip-op-card{border:1px solid #cfe0c8;background:#fbfdf9;border-radius:8px;padding:16px;margin:0}

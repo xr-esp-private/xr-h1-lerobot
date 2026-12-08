@@ -15,6 +15,8 @@ from .leader.mapping import held_names, is_control_frame_skew, LeaderFrameSkew, 
 from .action_adapter import JOINT_NAMES, finite
 from . import capture_pose
 from .capture_scope import active_side, sides as capture_sides, capture_positions, work_environment
+from .handheld_buttons import binding, motion_config, unique_bindings
+from .handheld_base import HandheldBase
 from .policy_schema import feedback as gripper_feedback
 from .work_trajectory import (safe_home_trajectory, playback_trajectory, PREPARATION_VELOCITY,
                               mapped_trajectory, portable_trajectory, robot_trajectory_limits)
@@ -64,7 +66,7 @@ class HandheldCapture:
         self.leader_test_thread=None
         self.unpower_busy=False;self.unpower_error=None
         self._traj=None;self._traj_thread=None;self._replay=False
-        self._dual={'since':None,'latched':False}
+        self.base_motion=HandheldBase(self)
         self.work_pose_ready=False;self.switching=False;self._work_grippers=None
         self.segments=[]
         self.button_calibration=None
@@ -230,18 +232,21 @@ class HandheldCapture:
     def save_key_press(self):
         return self.save_pose({})
 
-    def dual_action(self):
-        """双键同按0.5s=“下一步”，按当前状态分派。"""
-        with self.lock:state=self.state
-        if state=='ADJUSTING' and self.setting_pose:
-            self.save_pose({})
-        elif state=='HOLDING':
-            self.command('start')
-        elif state=='RECORDING':
-            self.command('stop')
-        else:
-            raise ValueError('当前状态不支持该操作（'+state+'）')
-        self._say_async('dual_ack')
+    def switch_active_side(self):
+        """One selected input key alternates the free arm, locking its predecessor first."""
+        self.base_motion.stop()
+        scope=capture_sides(self.config)
+        if len(scope)==1:
+            return self.toggle_side(scope[0])
+        with self.lock:
+            free=[side for side in scope if not self._sides_held[side]]
+        selected='right' if free==['left'] else 'left'
+        for side in scope:
+            if side!=selected and not self._sides_held[side]:
+                self.toggle_side(side)
+        if self._sides_held[selected]:
+            self.toggle_side(selected)
+        return self.status()
 
     def attach(self,s):
         with self.lock:
@@ -267,10 +272,10 @@ class HandheldCapture:
                                    'direction':self.linked_test['direction'] if self.linked_test and not home_release else None},
                 'home_release':{'active':home_release,'result':self.home_release_result,'error':self.home_release_error},
                 'unpower':{'busy':self.unpower_busy,'error':self.unpower_error},
-                'button_calibration':self.button_calibration}
+                'button_calibration':self.button_calibration,'base_motion':self.base_motion.public()}
 
     def start_threads(self):
-        for name,fn in (('capture-buttons',self.monitor),('capture-actions',self.work)):
+        for name,fn in (('capture-buttons',self.monitor),('capture-actions',self.work),('capture-base',self.base_motion.monitor)):
             t=threading.Thread(target=fn,daemon=True,name=name);self.threads.append(t);t.start()
 
     def configure(self,body:dict):
@@ -286,22 +291,20 @@ class HandheldCapture:
             if name=='save' and not b:continue
             if b.get('side') not in ('left','right') or type(b.get('bit')) is not int or not 0<=b['bit']<5 or type(b.get('active_high',True)) is not bool:raise ValueError('请指定有效手柄按键')
             buttons[name]={'side':b['side'],'bit':b['bit'],'active_high':b.get('active_high',True)}
-        if len({(b['side'],b['bit']) for b in buttons.values()})!=len(buttons):raise ValueError('记录姿态、开始和结束不能使用同一按键')
         single_side=bool(body.get('single_side',False));toggle=None
         side=active_side(body.get('active_side'))
         if side!='both' or direct_enabled(self.p):single_side=True
         t=body.get('toggle')
         if t is not None:
-            if type(t.get('bit')) is not int or not 0<=t['bit']<5 or type(t.get('active_high',True)) is not bool:raise ValueError('请指定单条示教切换按键')
-            toggle={'bit':t['bit'],'active_high':t.get('active_high',True)}
-            used={(b['side'],b['bit']) for b in buttons.values()}
-            if ('left',toggle['bit']) in used or ('right',toggle['bit']) in used:raise ValueError('单条示教切换键不能与开始/结束/记录键相同')
+            toggle=binding(t,'单条示教切换',legacy_side='left')
         elif single_side:raise ValueError('请指定单条示教切换按键')
+        motion=motion_config(body.get('base_motion',self.config.get('base_motion')))
+        unique_bindings(buttons,toggle,motion)
         gravity_comp=body.get('gravity_compensation', self.config.get('gravity_compensation', False))
         if type(gravity_comp) is not bool:raise ValueError('零重力模式参数错误')
         self.config={'task':task,'cameras':cameras,'target_device_id':target,'active_side':side,**buttons,
             **({'toggle':toggle} if toggle else {}),**({'single_side':True} if single_side else {}),
-            **({'gravity_compensation':True} if gravity_comp else {})}
+            **({'gravity_compensation':True} if gravity_comp else {}),'base_motion':motion}
         self.p.db.put('leader','handheld-capture',self.config)
         return self.status()
 
@@ -328,7 +331,10 @@ class HandheldCapture:
     def button_map(self):
         """独立按键映射视图：所有手柄功能键一处读。"""
         c=self.config
-        return {'start':c.get('start'),'stop':c.get('stop'),'save':c.get('save'),'toggle':c.get('toggle'),'single_side':bool(c.get('single_side'))}
+        toggle=c.get('toggle')
+        return {'start':c.get('start'),'stop':c.get('stop'),'save':c.get('save'),
+                'toggle':binding(toggle,'单条切换',legacy_side='left') if toggle else None,
+                'single_side':bool(c.get('single_side')),'base_motion':motion_config(c.get('base_motion'))}
 
     def configure_buttons(self,body:dict):
         """独立按键映射配置：一次配好全部功能键，采集流程直接绑定使用。"""
@@ -342,6 +348,8 @@ class HandheldCapture:
         if body.get('toggle') is not None:merged['toggle']=body['toggle']
         merged['single_side']=bool(body.get('single_side',self.config.get('single_side',False)))
         merged['active_side']=body.get('active_side',self.config.get('active_side','both'))
+        merged['base_motion']=body.get('base_motion',self.config.get('base_motion'))
+        merged['gravity_compensation']=self.config.get('gravity_compensation',False)
         return self.configure(merged)
 
     def _sanitize_pose_trajectory(self,pose):
@@ -992,31 +1000,14 @@ class HandheldCapture:
                     if job and job['state'] in TERMINAL:self.fault(job.get('error') or '跟随会话已结束','failed');continue
                 if self.linked_test is not None:continue
                 if self.config.get('single_side') and self.config.get('toggle'):
-                    # v3 统一手势：单键=切换该侧（另一侧状态不受影响，防抖0.2s）；
-                    # 两侧键同时按住≥0.5s=“下一步”（保存起点/完成或跳过轨迹/开录/停录），
-                    # 双键按住期间不派发单键事件，触发一次后锁存至双键全部松开。
-                    toggle=self.config['toggle'];presses={}
-                    for side in ('left','right'):
-                        h=samples.get(side,{})
-                        presses[side]=(h.get('buttons',[False]*5)[toggle['bit']]==toggle.get('active_high',True))
-                    if all(presses.values()) and active_side(self.config.get('active_side'))=='both':
-                        if self._dual['since'] is None:self._dual['since']=now
-                        if not self._dual['latched'] and now-self._dual['since']>=.5:
-                            self._dual['latched']=True
-                            try:self.dual_action()
-                            except ValueError as exc:
-                                with self.lock:self.error='同按操作未生效：'+str(exc)
-                                self._say_async('failed')
-                        for side in ('left','right'):  # 双键期间不累计单键
-                            self.buttons.feed('toggle-'+side,False,samples.get(side,{}).get('seq'),now,.2)
-                    else:
-                        if not any(presses.values()):self._dual={'since':None,'latched':False}
-                        for side in capture_sides(self.config):
-                            if self.buttons.feed('toggle-'+side,presses[side],samples.get(side,{}).get('seq'),now,.2):
-                                try:self.toggle_side(side)
-                                except ValueError as exc:
-                                    with self.lock:self.error=f'{side}侧切换未生效：{exc}'
-                                    self._say_async('failed')
+                    toggle=binding(self.config['toggle'],'单条切换',legacy_side='left')
+                    sample=samples.get(toggle['side'],{})
+                    pressed=sample.get('buttons',[False]*5)[toggle['bit']]==toggle['active_high']
+                    if self.buttons.feed('toggle',pressed,sample.get('seq'),now,.2):
+                        try:self.switch_active_side()
+                        except ValueError as exc:
+                            with self.lock:self.error='左右切换未生效：'+str(exc)
+                            self._say_async('failed')
                 for name,b in self.config.items():
                     if name not in ('start','stop','save'):continue
                     h=samples.get(b['side'],{});pressed=(h.get('buttons',[False]*5)[b['bit']]==b.get('active_high',True))
@@ -1042,6 +1033,7 @@ class HandheldCapture:
             if self.job_id and self.job_id in self.p.stops:self.p.stops[self.job_id].set()
             old_park=self.park_id;old_target=self.target
             old_home=self.leader.home.public().get('id') if getattr(self.leader,'home',None) and self.leader.home.active else None
+        self.base_motion.stop()
         self.voice.interrupt()
         cancel=getattr(self.leader.capture_hold,'cancel_return',None)
         if cancel:cancel()
@@ -1517,6 +1509,7 @@ class HandheldCapture:
         with self.lock:
             if self.linked_test is not None:
                 self.enabled=False
+                self.base_motion.stop()
                 if self.job_id in self.p.stops:self.p.stops[self.job_id].set()
                 self.leader.capture_hold.cancel_return()
                 if self.linked_test.get('home_release') and self.home_release_result != 'completed':
@@ -1524,9 +1517,11 @@ class HandheldCapture:
                     self.home_release_result = 'stopped'
                 return self.status()
             if not self.enabled and not self.job_id and not self.park_id:
+                self.base_motion.stop()
                 self.state='DISABLED';return self.status()
             self.enabled=False;self.state='DISABLED';self._traj=None
             if self.job_id and self.job_id in self.p.stops:self.p.stops[self.job_id].set()
+            self.base_motion.stop()
             old_home=self.leader.home.public().get('id') if getattr(self.leader,'home',None) and self.leader.home.active else None
             old_park=self.park_id;old_target=self.target
         self.voice.interrupt()
@@ -1680,7 +1675,7 @@ class HandheldCapture:
         return playback_trajectory(safe_home_trajectory(trajectory,robot['position_rad'],velocity))
 
     def close(self):
-        self.enabled=False;self.shutdown.set();self.voice.interrupt()
+        self.enabled=False;self.shutdown.set();self.base_motion.stop();self.voice.interrupt()
         if self.job_id in self.p.stops:self.p.stops[self.job_id].set()
         for t in self.threads:t.join(timeout=2)
         if self.target:self.target.close()

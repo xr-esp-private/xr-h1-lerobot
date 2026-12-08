@@ -8,7 +8,7 @@ from types import SimpleNamespace
 ROOT=Path(__file__).resolve().parents[1]
 
 
-def worker_tick(monkeypatch):
+def worker_tick(monkeypatch, base=None):
     monkeypatch.syspath_prepend(str(ROOT/'tools/ros'))
     from wired_position import PositionLease
     source=(ROOT/'tools/ros/teleop_ros_worker.py').read_text()
@@ -31,7 +31,8 @@ def worker_tick(monkeypatch):
         'grip_pub':SimpleNamespace(publish=lambda msg:None),'graph':{},
         'answer':lambda packet,**kw:answers.append((packet,kw,clock[0])),
         'stop_direct':stop,'node':SimpleNamespace(get_logger=lambda:SimpleNamespace(error=lambda msg:None)),
-        'rclpy':SimpleNamespace(shutdown=lambda:None)}
+        'rclpy':SimpleNamespace(shutdown=lambda:None),
+        'base':base or SimpleNamespace(tick=lambda *a:None,close=lambda *a:None)}
     factory='def make_tick():\n    last_publish_at=None\n    published_targets=0\n    last_conflict=None\n    direct_next=0.\n'+textwrap.indent(tick_source,'    ')+'\n    return tick\n'
     exec(compile(factory,'<real-worker-tick>','exec'),namespace)
     return namespace['make_tick'](),clock,incoming,published,answers,stopped

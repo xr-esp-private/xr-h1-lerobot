@@ -37,8 +37,9 @@ jobs:
           python -m pip install -e '.[test]'
           python -m pytest tests/test_workstation_install.py tests/test_release_install_script.py tests/test_install_transaction.py tests/test_leader_usb_binding.py tests/test_leader_serial_mapping.py -q
 
-      - name: Pack the workstation archive
+      - name: Check handheld controls and pack the workstation archive
         run: |
+          python -m pytest tests/test_handheld_base.py tests/test_handheld_capture.py tests/test_wired_publish_clock.py tests/test_wired_teleop.py tests/test_capture_start_pose.py tests/test_capture_pose_setup.py tests/test_capture_scope.py -q
           python tools/build_release.py --output xr-h1-lerobot-trainer.tar.gz \
             --version "$GITHUB_REF_NAME" --revision "$GITHUB_SHA"
           sha256sum xr-h1-lerobot-trainer.tar.gz install.sh > SHA256SUMS
@@ -55,7 +56,7 @@ jobs:
           else
             flags+=(--prerelease=false --latest=true)
           fi
-          notes="示教机安装包。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
+          notes="示教机安装包，支持单键交替左右示教臂、可配置的长按底盘运动键（默认不绑定），松键/断流零速和独立租约。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
 
           curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh | bash -s -- --tag ${GITHUB_REF_NAME}
 

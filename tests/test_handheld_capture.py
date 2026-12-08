@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from xr_lerobot.action_adapter import JOINT_NAMES
 from xr_lerobot.handheld_capture import ButtonEdges,HandheldCapture
+from xr_lerobot.handheld_buttons import motion_config
 from xr_lerobot.leader.capture_hold import CaptureHold
 from xr_lerobot.policy_schema import feedback,grippers,split_action,POLICY_NAMES
 from test_leader_homing import controller,step,spec
@@ -641,7 +642,7 @@ def test_single_side_configure_validation_and_toggle(tmp_path,monkeypatch):
     base={'task':'t','target_device_id':'wired-h1','cameras':['left'],'toggle':{'bit':4},'start':{'side':'left','bit':1},'stop':{'side':'right','bit':1},'save':{'side':'left','bit':2}}
     with pytest.raises(ValueError,match='相同'):c.configure({**base,'single_side':True,'toggle':{'bit':1}})
     s=c.configure({**base,'single_side':True,'toggle':{'bit':3}})
-    assert s['config']['single_side'] and s['config']['toggle']=={'bit':3,'active_high':True}
+    assert s['config']['single_side'] and s['config']['toggle']=={'side':'left','bit':3,'active_high':True}
     sides={'left':True,'right':True}
     class Hold:
         def owns(self,side):return sides[side]
@@ -671,13 +672,13 @@ def test_button_map_standalone_configuration(tmp_path,monkeypatch):
     client=TestClient(create_app(p,False),base_url='http://testserver:8092')
     base={'task':'apples','target_device_id':'wired-h1','cameras':['left'],'start':{'side':'left','bit':0},'stop':{'side':'right','bit':1},'save':{'side':'left','bit':2}}
     assert client.post('/api/v1/leader/handheld-capture/configure',json=base).status_code==200
-    assert client.get('/api/v1/leader/handheld-capture/button-map').json()=={'start':{'side':'left','bit':0,'active_high':True},'stop':{'side':'right','bit':1,'active_high':True},'save':{'side':'left','bit':2,'active_high':True},'toggle':None,'single_side':False}
+    assert client.get('/api/v1/leader/handheld-capture/button-map').json()=={'start':{'side':'left','bit':0,'active_high':True},'stop':{'side':'right','bit':1,'active_high':True},'save':{'side':'left','bit':2,'active_high':True},'toggle':None,'single_side':False,'base_motion':motion_config()}
     r=client.post('/api/v1/leader/handheld-capture/button-map',json={'start':{'side':'right','bit':4},'stop':{'side':'right','bit':1},'save':{'side':'left','bit':2},'toggle':{'bit':3}})
     assert r.status_code==200
     mapping=client.get('/api/v1/leader/handheld-capture/button-map').json()
-    assert mapping['start']=={'side':'right','bit':4,'active_high':True} and mapping['toggle']=={'bit':3,'active_high':True}
+    assert mapping['start']=={'side':'right','bit':4,'active_high':True} and mapping['toggle']=={'side':'left','bit':3,'active_high':True}
     assert mapping['single_side'] is False
-    assert client.post('/api/v1/leader/handheld-capture/button-map',json={'start':{'side':'right','bit':3},'stop':{'side':'right','bit':1},'save':{'side':'left','bit':2},'toggle':{'bit':3}}).status_code==409
+    assert client.post('/api/v1/leader/handheld-capture/button-map',json={'start':{'side':'left','bit':3},'stop':{'side':'right','bit':1},'save':{'side':'left','bit':2},'toggle':{'bit':3}}).status_code==409
     cfg=client.get('/api/v1/leader/handheld-capture').json()['config']
     assert cfg['task']=='apples' and cfg['cameras']==['left']
 
@@ -805,7 +806,7 @@ def test_toggle_allowed_while_adjusting(tmp_path):
     assert sides['left'] is True
 
 
-def _run_dual(tmp_path,press_cycles,hold_cycles):
+def _run_dual(tmp_path,press_cycles,hold_cycles,press_left=True,press_right=True):
     import time as _t
     p=platform(tmp_path,'trainer');events=[]
     left,right,joints,sides=_gesture_env(p,events)
@@ -821,34 +822,37 @@ def _run_dual(tmp_path,press_cycles,hold_cycles):
         left['received_monotonic']=right['received_monotonic']=_t.monotonic()
         for j in joints.values():j['received_monotonic']=_t.monotonic()
     for _ in range(press_cycles):frame(False,False);_t.sleep(.03)
-    for _ in range(hold_cycles):frame(True,True);_t.sleep(.02)
+    for _ in range(hold_cycles):frame(press_left,press_right);_t.sleep(.02)
     frame(False,False);_t.sleep(.15);c.shutdown.set();thread.join(2)
     return c,started,events
 
 
-def test_dual_press_fires_next_step_and_suppresses_single(tmp_path):
-    c,started,events=_run_dual(tmp_path,3,40)   # 同按≈0.8s
-    assert started==['start']
-    assert not any(e.startswith(('free:','lock:')) for e in events)
+def test_same_key_on_other_hand_no_longer_dispatches_next_step(tmp_path):
+    c,started,events=_run_dual(tmp_path,3,40)
+    assert started==[]
+    assert 'free:left' in events and 'free:right' not in events
 
 
-def test_dual_press_below_threshold_does_not_fire(tmp_path):
-    c,started,events=_run_dual(tmp_path,3,20)   # ≈0.4s < 0.5s
-    assert started==[] and not any(e.startswith(('free:','lock:')) for e in events)
+def test_single_selected_toggle_uses_debounce_not_dual_hold_threshold(tmp_path):
+    c,started,events=_run_dual(tmp_path,3,20)
+    assert started==[] and 'free:left' in events and 'free:right' not in events
 
 
-def test_dual_action_dispatch_by_state(tmp_path,monkeypatch):
-    p=platform(tmp_path,'trainer');p.leader=SimpleNamespace(capture_hold=SimpleNamespace(active=False,public=lambda:{'state':'RELEASED'}))
-    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
-    called=[]
-    monkeypatch.setattr(c,'save_pose',lambda b:called.append('save'))
-    monkeypatch.setattr(c,'command',lambda a:called.append(a))
-    c.setting_pose=True;c.state='ADJUSTING';c.dual_action()
-    c.setting_pose=False;c.state='HOLDING';c.dual_action()
-    c.state='RECORDING';c.dual_action()
-    assert called==['save','start','stop']
-    c.state='SEALING'
-    with pytest.raises(ValueError,match='不支持'):c.dual_action()
+def test_one_button_alternates_sides_and_locks_previous_first(tmp_path):
+    p=platform(tmp_path,'trainer')
+    p.leader=SimpleNamespace(capture_hold=SimpleNamespace(public=lambda:{}))
+    c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{}))
+    c.config={'active_side':'both'}
+    events=[]
+    def toggle(side):
+        held=c._sides_held[side]
+        events.append(('free:' if held else 'lock:')+side)
+        c._sides_held[side]=not held
+    c.toggle_side=toggle
+    c.switch_active_side()
+    c.switch_active_side()
+    c.switch_active_side()
+    assert events==['free:left','lock:left','free:right','lock:right','free:left']
 
 
 def test_seal_trajectory_on_adjusting_save(tmp_path):
@@ -1834,3 +1838,36 @@ def test_capture_home_clearance_flag_cannot_request_planning(tmp_path,monkeypatc
     with pytest.raises(ValueError,match='过远' if has_path else '轨迹'):
         c.robot_park({'workspace_clear':True})
     assert c.park_id is None
+
+
+
+def test_unselected_hand_toggle_bit_is_released_for_other_actions(tmp_path):
+    c,started,events=_run_dual(tmp_path,3,40,press_left=False,press_right=True)
+    assert started==[] and events==[]
+
+
+def test_button_map_api_preserves_other_settings_and_validates_motion_conflicts(tmp_path):
+    from fastapi.testclient import TestClient
+    from xr_lerobot.app import create_app
+    p=platform(tmp_path,'trainer')
+    p.leader=SimpleNamespace(capture_hold=SimpleNamespace(active=False,public=lambda:{'state':'RELEASED'}))
+    client=TestClient(create_app(p,False),base_url='http://testserver:8092')
+    body={'task':'keep name','target_device_id':'wired-h1','cameras':['head'],
+          'start':{'side':'left','bit':0},'stop':{'side':'left','bit':1},
+          'save':{'side':'left','bit':2},'toggle':{'side':'left','bit':3},
+          'single_side':True,'gravity_compensation':True,
+          'base_motion':{name:{'side':'right','bit':bit} for bit,name in enumerate(('forward','backward','turn_left','turn_right'))}}
+    response=client.post('/api/v1/leader/handheld-capture/configure',json=body)
+    assert response.status_code==200,response.text
+    stored=client.get('/api/v1/leader/handheld-capture/button-map').json()
+    assert stored['toggle']['side']=='left' and stored['base_motion']['turn_right']['bit']==3
+    response=client.post('/api/v1/leader/handheld-capture/button-map',json={
+        'start':body['start'],'stop':body['stop'],'save':body['save'],
+        'toggle':{'side':'right','bit':4}})
+    assert response.status_code==200,response.text
+    config=response.json()['config']
+    assert config['task']=='keep name' and config['cameras']==['head'] and config['gravity_compensation']
+    assert config['base_motion']==stored['base_motion']
+    bad={**body,'base_motion':{'forward':{'side':'left','bit':3}}}
+    assert client.post('/api/v1/leader/handheld-capture/configure',json=bad).status_code==409
+    assert client.get('/api/v1/leader/handheld-capture/button-map').json()['toggle']['side']=='right'

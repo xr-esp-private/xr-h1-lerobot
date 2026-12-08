@@ -20,13 +20,14 @@
 - mapping: leader/serial_binding.py与frontend/src/LeaderUsbBinding.vue工作台顶部插拔向导；tools/map_leader_serial.py独立CLI；tools/{install_usb_mapping,leader_usb_helper}.py固定root socket助手；docs/leader-serial-mapping.md。
 
 ## 零重力、保持与回放
-- entry: leader/{official_gravity,capture_hold}.py；handheld_capture.py；capture_pose.py；capture_scope.py；work_trajectory.py。
+- entry: leader/{official_gravity,capture_hold}.py；handheld_capture.py；capture_pose.py；capture_scope.py；work_trajectory.py；handheld_buttons.py、handheld_base.py。
 - responsibility: 按键采集编排、作业姿态、片段间回位、原轨迹镜像、联动HOME后卸力。
 - boundary: USB租约、实测HOME/标定档案、停止和反馈保护；J7按既有腕角规则处理。
 
 ## 原厂有线ROS
 - entry: ros_transport.py；wired_teleop.py；wired_teleop_api.py；tools/ros/{teleop_ros_worker,wired_position,wired_samples,camera_worker}.*。
 - data: Zenoh域0，绑定有线端点10.42.0.2:7447；IPC、关节/相机、位置发布记录和控制权。
+- base: tools/ros/wired_base.py独立/cmd_vel速度租约；handheld_base.py独立按键续租，松键/断流补零，不进入手臂action。
 - boundary: 不生成CycloneDDS XML，不启动旧签名DDS target/ACK和配对探针。原厂位置流无速度前馈；上一消费目标步差而非实测角窗口，见docs/wired-follow-timing.md。
 
 ## 执行与策略调度

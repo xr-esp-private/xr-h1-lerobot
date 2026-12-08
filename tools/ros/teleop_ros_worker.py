@@ -2,6 +2,7 @@
 vendor position topics cross a socketpair."""
 import argparse,json,os,secrets,socket,time
 from wired_position import CommandActivity, PositionLease, arm_feedback, SIDES, POSITION_TOPICS, FEEDBACK_MAX_AGE
+from wired_base import BasePublisher
 
 def main():
     import rclpy
@@ -22,6 +23,11 @@ def main():
     name='xr_wired_'+args.device_id.replace('-','')[:8]
     name+='_'+secrets.token_hex(4)
     node=Node(name)
+    from geometry_msgs.msg import Twist
+    base_qos=QoSProfile(history=HistoryPolicy.KEEP_LAST,depth=1,
+                        reliability=ReliabilityPolicy.RELIABLE,durability=DurabilityPolicy.VOLATILE,
+                        lifespan=Duration(seconds=.2))
+    base=BasePublisher(node,Twist,qos=base_qos)
     direct_publishers={}
     direct_stop_publishers={}
     lease=PositionLease()
@@ -149,6 +155,8 @@ def main():
 
     def stop_direct(reason='直连会话已停止', *, publish_stop=True):
         if lease.id is None:return
+        try:base.stop(time.monotonic(),reason=reason)
+        except RuntimeError as exc:node.get_logger().error(str(exc))
         # A reservation alone never actuates the robot. Shared stop messages
         # can cancel another controller, so only send them for our motion.
         should_stop=(publish_stop and lease.position_publish_attempted
@@ -210,9 +218,22 @@ def main():
                             answer(packet,ok=True)
                     except (KeyError,ValueError,TypeError) as exc:
                         answer(packet,ok=False,error=str(exc))
+                elif kind.startswith('base_'):
+                    try:
+                        base.handle(packet,time.monotonic(),lease.id)
+                        answer(packet,ok=True)
+                    except (ValueError,KeyError,TypeError,RuntimeError) as exc:
+                        error=str(exc)
+                        if packet.get('id')==base.lease.id:
+                            try:base.stop(time.monotonic(),reason=error)
+                            except RuntimeError as stop_exc:
+                                error+='；底盘零速发布失败：'+str(stop_exc)
+                                base.error=error
+                        answer(packet,ok=False,error=error)
                 elif kind=='close':
                     try:
                         stop_direct()
+                        base.close(time.monotonic())
                     except ValueError as exc:node.get_logger().error(str(exc))
                     rclpy.shutdown();return
             except (KeyError,ValueError,TypeError):pass
@@ -250,6 +271,7 @@ def main():
                 except ValueError as stop_exc:error+='；'+str(stop_exc)
                 if packet:answer(packet,ok=False,error=error)
                 node.get_logger().error(error)
+        base.tick(time.monotonic(),lease.id)
     def report():
         now=time.monotonic()
         endpoints={topic_name:{bytes(ep.endpoint_gid):ep.node_namespace.rstrip('/')+'/'+ep.node_name
@@ -271,7 +293,7 @@ def main():
                      missing_topics=missing, command_monitor_ready=monitoring,
                      native_motion_active=native_motion, competing_publishers=sources,
                      idle_publishers=activity.idle_publishers(now), last_conflict=last_conflict)
-        send({'kind':'stats','value':{**graph,'active_id':lease.id,'health_ready':health_ready(now),
+        send({'kind':'stats','value':{**graph,**base.status(now),'active_id':lease.id,'health_ready':health_ready(now),
                                        'published_targets':published_targets,
                                        'gripper_ready':grip_pub.get_subscription_count()>0}})
     node.create_timer(.1,report)
@@ -280,6 +302,8 @@ def main():
     try:rclpy.spin(node)
     except (ExternalShutdownException,KeyboardInterrupt):pass
     finally:
+        try:base.close(time.monotonic())
+        except RuntimeError:pass
         samples.close()
         monitor_node.destroy_node()
         node.destroy_node()
