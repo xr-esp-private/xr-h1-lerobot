@@ -1,7 +1,7 @@
 # Active Context
 
 - current: 2026-12-08 按键映射新增底盘前后/原地左右转持续发送，单条切换改指定侧单键交替左右示教臂。
-- status: in-progress；172项按键/底盘/ROS/采集及80项安装发布检查（共252项）和前端build通过，独立review修正续租边界、重连补零和锁链后通过，拟发布v0.2.4。桌面真实浏览器保存/重载/左右不同标定测试通过；390px窄屏无横向溢出。
+- status: awaiting-confirmation；v0.2.4正式发布并设latest，252项相关检查、独立review、干净检出构建验包、Actions及公开镜像下载校验通过；待用户实际配置按键和现场长按/切换体验确认。
 - authorization: 用户明确要求4个底盘动作任选手柄侧和按键长按持续发送；左右=原地转；一个指定键交替左右示教臂。已有main推送/正式发布授权，本轮不操作现场服务或机械臂。
 - installation-confirmed: 用户明确回复v0.2.2在3.12“安装成功，可以打开”；此项已记录journal/progress。数据保留逐项效果未独立确认。
 - download: install.sh内嵌标准库下载器，无额外bootstrap依赖。并行安装包前64KiB测速direct/GHFast/GH-Proxy，单路8秒，按有效下载速度排序；网络/低速/HTML/校验失败切下一通道。
@@ -20,3 +20,5 @@
 - button-motion-ui: 手柄侧+方向键逐功能配置，速度/频率可调，按所选侧校准换算；真实本地API保存right标定up4/right1等并重载回显正确。预览18092使用独立var、lifespan off、禁止其他POST、硬件开关false；未启动ROS/USB/运动。证据var/checks/handheld-base-20261208/，本地预览进程已停止。镜像下载效果仍待用户确认。
 
 - button-motion-final-checks: 独立review最终通过；新增base异常停止时零速publish失败捕获回执并保留pending重试，不打断arm worker。命令QoS为reliable/volatile/depth1、lifespan.2s，避免缓存旧速度。真实浏览器保存并重载已通过左右不同校准，390/1440无横向溢出，操作按钮固定可见；preview-only API白名单且lifespan关闭，硬件开关false。底盘实际停稳无原厂ACK，文档明确只代表本机ROS发布；未发真机动作。待干净检出与v0.2.4正式发布。
+
+- release-v0.2.4: 源码2c800b1666663413cf7c759d2316553aec243838已推送main，Actions48010110116成功；latest=v0.2.4，draft/prerelease=false。公开GHFast入口hash与官方一致，测速选择GHFast44.3KiB/s，engine/包/清单独立官方摘要匹配；129文件，public SHA256=2d06e9c7cd1632b99455887e05677b33aa4c602ca69b7b251c4734f6b04304dc，receipt标签/commit正确，var/local.json/环境/course/依赖缓存/密钥条目0。证据var/checks/stable-release-v0.2.4/verification.json及handheld-base-20261208/ui-verification.json。只做离线/本地隔离预览与公开下载，不执行安装、不重启现场、不发硬件命令；新功能不写journal/progress，待用户反馈。
