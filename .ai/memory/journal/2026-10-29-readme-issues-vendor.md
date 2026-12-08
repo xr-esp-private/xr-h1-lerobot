@@ -10,3 +10,5 @@
 - data: 示教跟随门控、采集起点环境状态、固定 vendor 源码与 SHA256 清单。
 - pitfalls: `vendor/` 不能作为整体忽略；LeRobot 上游检出可重建，但 xr_arm_reference 源码快照会被 native adapter 直接编译，干净克隆必须包含它。本次环境缺少项目虚拟环境与 FastAPI，针对性 pytest 未能重跑；Git 忽略规则和 diff 检查通过。
 - follow-ups: 无。
+
+distilled: 2026-12-08

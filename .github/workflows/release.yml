@@ -59,7 +59,7 @@ jobs:
 
           curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh | bash -s -- --tag ${GITHUB_REF_NAME}
 
-          此命令安装本页对应标签，已有安装支持原目录升级，保留数据和配置；修改前停止服务，失败自动回滚。可加 --dest 指定目录；--no-service 仍停止已有服务，但不安装或启动服务。安装进 ~/.venvs/h1-lerobot，不升级 torch、torchvision、lerobot。网页 USB 绑定助手随服务安装一并配置。"
+          此命令安装本页对应标签，已有安装支持原目录升级，保留数据和配置；修改前停止服务，失败自动回滚。可加 --dest 指定目录；--no-service 仍停止已有服务，但不安装或启动服务。安装进 ~/.venvs/h1-lerobot，不升级 torch、torchvision、lerobot。网页 USB 绑定助手随服务安装一并配置。安装脚本自动测速直连和镜像，失败切换，使用GitHub官方摘要校验下载文件；可用 --direct 禁用镜像。"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --clobber xr-h1-lerobot-trainer.tar.gz install.sh tools/install_release.py SHA256SUMS
           else

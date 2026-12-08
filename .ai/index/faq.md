@@ -49,3 +49,15 @@ auto/cpu/cuda只选择训练设备。旧数据和模型保留原engine、维度�
 用户入口README和docs/README；开发路由code-map。Release Action按tag触发、白名单打包，排除var、本机配置、环境、密钥和产物；安装包自带release.json版本回执。
 
 - files: .github/workflows/release.yml；tools/build_release.py；tests/{test_workstation_install,test_release_install_script}.py；docs/releases.md。
+
+## 升级能否复用原目录，服务安装失败先查什么？
+
+install.sh复用原路径并保存旧代码和环境快照；WorkingDirectory是单值路径，不能套用ExecStart的外层引号。生成unit须真实用户级systemd校验，日志与健康检查核对实际源码和解释器，不能只看工作区或mock。
+
+- files: tools/{install_release,service}.py；tests/test_install_transaction.py、test_workstation_install.py。
+
+## vendor源码是否都能忽略，如何保证干净安装可用？
+
+固定原厂协议源码vendor/xr_arm_reference参与目标机编译，必须跟踪并校验；可重建的上游依赖不等于这份源码。发布用干净检出构建，再解包验证API和native，避免工作区现成环境掩盖缺文件。
+
+- files: tools/build_release.py；src/xr_lerobot/leader/native.py；tests/test_workstation_install.py。

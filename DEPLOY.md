@@ -18,6 +18,31 @@ curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/downl
 
 只安装、不配置或启动服务时加 `--no-service`。即使指定该选项，安装器也会在修改共享官方环境前停止已有网页服务，成功后保持停止；之后可执行 `python3 tools/service.py install` 统一配置和启动。安装包沿用 `xr-h1-lerobot-trainer.tar.gz` 文件名。
 
+## 下载通道与自动切换
+
+远程安装默认并行下载同一安装包的前64KiB，对 GitHub 直连、`https://ghfast.top/` 和 `https://gh-proxy.org/` 按有效下载速度排序。每条测速最多8秒，显示实测耗时，按最快可用通道下载；测速失败的通道列为最后备用。速度包含连接及首段传输耗时，用于选择起始通道，不代表大文件持续带宽；不支持Range的通道列为备用，不会在测速时完整下载大包。
+
+每次文件请求均有连接、总耗时和低速超时；网络错误、错误页面、缺失文件或SHA256不符时自动尝试下一通道，并把失败通道降为后续文件的备用，减少重复等待。镜像只负责传输文件；版本、安装引擎、安装包和校验清单的可信SHA256摘要从直连GitHub官方API获取，镜像清单自身也须匹配官方摘要。无法取得可信元数据、全部通道失败或解包校验失败时退出，不进入停服与升级。
+
+默认使用最新正式标签，解析后固定标签下载，不在各镜像间重新选择版本。公共镜像可能缓存未同步或暂不可用，安装器不会跳过校验来继续安装。此加速只覆盖GitHub Release下载，不改变pip源或官方环境快照复制速度。
+
+如果最开始的入口脚本也无法直连下载，可执行：
+
+```bash
+curl -fsSL --connect-timeout 5 --max-time 30 https://ghfast.top/https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
+```
+
+入口失败时将代理前缀改为 `https://gh-proxy.org/` 再试。入口尚未下载时，脚本里的测速和自动切换还不能运行。
+
+已下载脚本后，可按需限制通道：
+
+```bash
+bash install.sh --direct
+bash install.sh --github-proxy https://你的下载代理
+```
+
+`--direct`只用官方直连；`--github-proxy`使用指定HTTPS代理与直连一起测速，两项互斥。代理采用“代理地址/原GitHub完整URL”的格式。`--local`直接安装本地源码，不测速也不下载Release。
+
 ## 从源码安装与开发
 
 本地开发使用 `main`。已克隆源码后：

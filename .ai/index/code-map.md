@@ -3,7 +3,7 @@
 当前架构：单机有线示教、采集、训练与模型运行；整机仅运行原厂ROS驱动。先读本表和`.ai/memory/active.md`。
 
 ## 安装、配置与发布
-- entry: install.sh；tools/install_release.py（停服/快照/原目录切换/健康检查/回滚）；tools/{setup,install_ml,service}.py；configuration.py。
+- entry: install.sh（镜像测速/切换/官方摘要校验）；tools/install_release.py（停服/快照/原目录切换/健康检查/回滚）；tools/{setup,install_ml,service}.py；configuration.py。
 - data: config/default.json→config/local.json；官方~/.venvs/h1-lerobot；用户服务xr-lerobot。
 - release: .github/workflows/release.yml→tools/build_release.py白名单包；release.json记录标签与提交。
 - docs: DEPLOY.md；docs/configuration.md；docs/releases.md。

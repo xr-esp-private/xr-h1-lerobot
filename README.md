@@ -20,6 +20,14 @@
 curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
 ```
 
+脚本启动后会并行实测 GitHub 直连、GHFast 和 GH-Proxy 的安装包前64KiB下载速度，优先使用最快通道；下载失败或 SHA256 校验失败时自动切换。若入口脚本本身直连下载困难，可使用国内加速入口，仍指向最新正式版：
+
+```bash
+curl -fsSL --connect-timeout 5 --max-time 30 https://ghfast.top/https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
+```
+
+入口下载失败时可把上述 `https://ghfast.top/` 换为 `https://gh-proxy.org/`。测速需先取得入口脚本；版本和可信摘要仍直接查询 GitHub 官方 API。详见 [下载通道](DEPLOY.md#下载通道与自动切换)。
+
 默认安装到 `~/xr-h1-lerobot`，配置用户服务并启动网页：`http://<示教机地址>:8092`。用户无需安装 Git、Node.js 或 GitHub CLI。安装时按提示输入本机 sudo 密码，左右 USB 绑定助手会随服务一并配置。
 
 | 选项 | 用途 |
@@ -28,6 +36,8 @@ curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/downl
 | `--no-service` | 安装后不配置或启动服务；更新共享环境前仍会停止已有网页服务 |
 | `--tag <标签>` | 选择下载的 Release 版本 |
 | `--local` | 安装脚本所在的已有源码，不重新下载 |
+| `--direct` | 只用 GitHub 直连，不访问公共镜像 |
+| `--github-proxy https://镜像地址` | 自定义 HTTPS 下载代理，与直连一起测速，替代默认公共镜像 |
 
 同一条命令既用于首次安装，也用于原目录升级。未指定目录时优先沿用已注册服务的运行目录，否则使用默认目录。安装器直接停止已有网页服务，不检查活动任务或增加承托确认，由执行者自行选择适宜时机。
 
