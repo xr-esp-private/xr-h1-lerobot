@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -70,7 +71,16 @@ class Service:
     def stop(self):
         loaded = self.command('show','xr-lerobot','-p','LoadState','--value',check=False)
         if loaded.stdout.strip() not in ('', 'not-found'):
-            self.command('stop','xr-lerobot')
+            result = self.command('stop','xr-lerobot',check=False)
+            if result.returncode:
+                # A bad unit cannot be stopped, even when it has no processes.
+                state = self.command('show','xr-lerobot','-p','ActiveState','-p','MainPID',
+                                     '-p','ControlPID','-p','ControlGroup').stdout
+                fields = dict(line.split('=',1) for line in state.splitlines() if '=' in line)
+                if (fields.get('ActiveState') not in ('inactive','failed')
+                        or fields.get('MainPID') != '0' or fields.get('ControlPID') != '0'
+                        or fields.get('ControlGroup') != ''):
+                    raise RuntimeError('无法确认网页服务进程已停止：'+state)
         if self.active():
             raise RuntimeError('网页服务未停止，未修改安装目录')
 
@@ -80,7 +90,8 @@ class Service:
 
 def legacy_unit(original, dest, python):
     def quote(value):return '"'+str(value).replace('\\','\\\\').replace('"','\\"').replace('%','%%')+'"'
-    replacement=[f'WorkingDirectory={quote(dest)}',
+    directory=str(dest).replace('%','%%').replace('\\','\\\\').replace('\n',r'\n').replace('\r',r'\r').replace('\t',r'\t')
+    replacement=[f'WorkingDirectory={directory}',
         f'ExecStart={quote(python)} -m xr_lerobot.cli serve --root {quote(dest)}',
         'Environment='+quote('H1_LEROBOT_VENV='+str(python.parent.parent))]
     if '[Service]' not in original:
@@ -225,8 +236,11 @@ def install(package, dest, python, no_service=False, service=None, health=wait_h
                 # Legacy packages predate the split helper/configuration entry.
                 service.unit.parent.mkdir(parents=True,exist_ok=True)
                 old_unit=service.unit.read_text() if service.unit.exists() else ''
-                temporary=service.unit.with_suffix('.service.tmp')
-                temporary.write_text(legacy_unit(old_unit,dest,python));temporary.replace(service.unit)
+                with tempfile.TemporaryDirectory(prefix='.xr-unit-',dir=service.unit.parent) as folder:
+                    temporary=Path(folder)/service.unit.name
+                    temporary.write_text(legacy_unit(old_unit,dest,python))
+                    run(['systemd-analyze','--user','verify','--man=no',temporary])
+                    temporary.replace(service.unit)
                 service.command('daemon-reload');service.command('enable','xr-lerobot');service.start()
             health(dest,receipt,device_id)
         (backup/'result.json').write_text(json.dumps({'state':'SUCCEEDED','root':str(dest),'environment_backup':str(env_backup),'release':receipt}))

@@ -138,7 +138,43 @@ def test_service_upgrade_preserves_customer_settings_and_skips_duplicate_sudo(tm
     assert 'EnvironmentFile=/custom.env' in updated
     assert 'TimeoutStopSec=90' in updated
     assert 'old-command' not in updated and '/old' not in updated
-    assert f'WorkingDirectory="{tmp_path}/new root"' in updated
+    assert f'WorkingDirectory={tmp_path}/new root' in updated
     assert updated.count('ExecStart=') == 1
     assert not any(command[0] == 'sudo' for command in calls)
     assert calls.count(['systemctl','--user','restart','xr-lerobot.service']) == 1
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_generated_unit_passes_real_systemd_verification(tmp_path, monkeypatch, existing):
+    import shutil
+    import sys
+    if not shutil.which('systemd-analyze'):
+        pytest.skip('systemd-analyze unavailable')
+    spec = importlib.util.spec_from_file_location('verified_service', ROOT/'tools/service.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    app = tmp_path/'app with spaces'
+    app.mkdir()
+    monkeypatch.setattr(module, 'ROOT', app)
+    monkeypatch.setattr(module.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(module, 'official_python', lambda: Path(sys.executable))
+    monkeypatch.setattr(module.sys, 'argv', ['service.py','install','--skip-usb-helper'])
+    unit = tmp_path/'.config/systemd/user/xr-lerobot.service'
+    unit.parent.mkdir(parents=True)
+    runtime=tmp_path/'runtime';runtime.mkdir(mode=0o700)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path/'.config'))
+    if existing:
+        (unit.parent/'xr-customer.service').write_text('[Service]\nExecStart=/usr/bin/true\n')
+        unit.write_text('[Unit]\nRequires=xr-customer.service\n[Service]\nExecStart=/usr/bin/true\nWorkingDirectory=/tmp\nEnvironment=CUSTOM=keep\n')
+    real_run = subprocess.run
+    checked = []
+    def command(args, **kwargs):
+        if args[0] == 'systemd-analyze':
+            checked.append(True)
+            return real_run(args, **kwargs)
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(module.subprocess, 'run', command)
+    module.main()
+    assert checked
+    assert f'WorkingDirectory={app}\n' in unit.read_text()

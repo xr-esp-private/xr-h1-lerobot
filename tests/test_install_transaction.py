@@ -184,7 +184,7 @@ def test_legacy_unit_update_preserves_customer_environment_and_settings():
     new=m.legacy_unit(old,Path('/new path'),Path('/official/bin/python'))
     for line in ['Environment="CUSTOM=keep"','EnvironmentFile=/customer.env','Restart=always','TimeoutStopSec=90','After=network.target']:
         assert line in new
-    assert '/old' not in new and 'WorkingDirectory="/new path"' in new
+    assert '/old' not in new and 'WorkingDirectory=/new path' in new
 
 
 def test_fresh_install_failure_restores_environment_and_leaves_no_partial_target(scenario):
@@ -202,3 +202,34 @@ def test_new_install_no_service_has_no_root_helper_or_health_operations(scenario
     shutil.rmtree(dest)
     m.install(pkg,dest,venv/'bin/python',no_service=True,service=service,health=lambda *args:pytest.fail('no health call'))
     assert dest.exists() and not service.live and events==['setup']
+
+
+@pytest.mark.parametrize('state,allowed', [
+    ('ActiveState=inactive\nMainPID=0\nControlPID=0\nControlGroup=\n', True),
+    ('ActiveState=active\nMainPID=123\nControlPID=0\nControlGroup=/running\n', False),
+    ('ActiveState=failed\nMainPID=0\nControlPID=0\nControlGroup=/leftover\n', False),
+    ('', False),
+])
+def test_bad_unit_stop_only_accepted_when_no_service_processes(tmp_path, monkeypatch, state, allowed):
+    m=module()
+    monkeypatch.setattr(m.Path, 'home', lambda: tmp_path)
+    service=m.Service()
+    def command(*args, **kwargs):
+        if args[0]=='stop':return subprocess.CompletedProcess(args,5,'','bad unit')
+        if args[0]=='is-active':return subprocess.CompletedProcess(args,3,'inactive','')
+        if 'LoadState' in args:return subprocess.CompletedProcess(args,0,'bad-setting','')
+        return subprocess.CompletedProcess(args,0,state,'')
+    monkeypatch.setattr(service,'command',command)
+    if allowed:service.stop()
+    else:
+        with pytest.raises(RuntimeError,match='无法确认'):service.stop()
+
+
+def test_legacy_unit_passes_real_systemd_verification(tmp_path, monkeypatch):
+    import shutil
+    if not shutil.which('systemd-analyze'):pytest.skip('systemd-analyze unavailable')
+    runtime=tmp_path/'runtime';runtime.mkdir(mode=0o700)
+    monkeypatch.setenv('XDG_RUNTIME_DIR',str(runtime))
+    m=module();path=tmp_path/'xr-legacy.service'
+    path.write_text(m.legacy_unit('',tmp_path/'app with spaces',Path(sys.executable)))
+    subprocess.run(['systemd-analyze','--user','verify','--man=no',str(path)],check=True)

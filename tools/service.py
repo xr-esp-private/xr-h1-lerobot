@@ -4,6 +4,7 @@ import os
 import pwd
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,11 @@ def quoted(value):
     return '"' + str(value).replace('\\','\\\\').replace('"','\\"').replace('%','%%') + '"'
 
 
+def working_directory(value):
+    # This scalar setting does not accept shell-style surrounding quotes.
+    return str(value).replace("%", "%%").replace("\\", "\\\\").replace("\n", r"\n").replace("\r", r"\r").replace("\t", r"\t")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("install", "start", "stop", "restart", "status"))
@@ -32,7 +38,7 @@ def main():
         print('配置网页 USB 绑定服务（如提示，请输入本机管理员密码）…', flush=True)
         if not args.skip_usb_helper:subprocess.run(usb_helper_command(), check=True)
         unit = "\n".join(["[Unit]", "Description=XR H1 Embodied Intelligence", "After=network-online.target", "[Service]",
-            f"WorkingDirectory={quoted(ROOT)}",
+            f"WorkingDirectory={working_directory(ROOT)}",
             f"ExecStart={quoted(official_python())} -m xr_lerobot.cli serve --root {quoted(ROOT)}",
             'Environment='+quoted('H1_LEROBOT_VENV='+str(official_python().parent.parent)), "Restart=on-failure", "RestartSec=3",
             "TimeoutStopSec=30", "KillMode=control-group", "UMask=0077", "NoNewPrivileges=true", "[Install]",
@@ -47,7 +53,7 @@ def main():
                     skip=line.rstrip().endswith('\\');continue
                 if line.startswith('['):
                     if section=='[Service]':
-                        lines.extend([f'WorkingDirectory={quoted(ROOT)}',
+                        lines.extend([f'WorkingDirectory={working_directory(ROOT)}',
                             f'ExecStart={quoted(official_python())} -m xr_lerobot.cli serve --root {quoted(ROOT)}',
                             'Environment='+quoted('H1_LEROBOT_VENV='+str(official_python().parent.parent))])
                     section=line.strip()
@@ -55,12 +61,15 @@ def main():
                     skip=line.rstrip().endswith('\\');continue
                 lines.append(line)
             if section=='[Service]':
-                lines.extend([f'WorkingDirectory={quoted(ROOT)}',
+                lines.extend([f'WorkingDirectory={working_directory(ROOT)}',
                     f'ExecStart={quoted(official_python())} -m xr_lerobot.cli serve --root {quoted(ROOT)}',
                     'Environment='+quoted('H1_LEROBOT_VENV='+str(official_python().parent.parent))])
             if '[Service]' in old:unit='\n'.join(lines)+'\n'
-        temporary=path.with_suffix('.service.tmp')
-        temporary.write_text(unit);temporary.replace(path)
+        with tempfile.TemporaryDirectory(prefix='.xr-unit-',dir=path.parent) as folder:
+            temporary=Path(folder)/path.name
+            temporary.write_text(unit)
+            subprocess.run(['systemd-analyze','--user','verify','--man=no',str(temporary)],check=True)
+            temporary.replace(path)
         subprocess.run(prefix + ["daemon-reload"], check=True)
         subprocess.run(prefix + ["enable", "xr-lerobot.service"], check=True)
         subprocess.run(prefix + ["restart", "xr-lerobot.service"], check=True)

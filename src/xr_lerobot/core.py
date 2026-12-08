@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 from .artifacts import SCHEMA,digest,safe_id,safe_file,validate_manifest
 from .lan import VIRTUAL_INTERFACE_MARKERS, current_lan
 CHUNK = 4 * 1024 * 1024
