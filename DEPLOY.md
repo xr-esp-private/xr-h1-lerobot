@@ -4,7 +4,7 @@
 
 ## 从 Release 一键安装
 
-示教机需要 Linux/systemd、`curl`、`tar`、`g++` 和 sudo 权限。结束活动任务并承托双臂后执行：
+示教机需要 Linux/systemd、`curl`、`tar`、`g++` 和 sudo 权限。执行者自行确认当前适宜停服和升级，然后执行：
 
 ```bash
 curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
@@ -14,9 +14,9 @@ curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/downl
 
 默认目录为 `~/xr-h1-lerobot`，网页地址为 `http://<示教机地址>:8092`。安装器会配置并重启用户级 `xr-lerobot` 服务，USB 绑定助手一并安装或更新；按提示输入 sudo 密码，无需额外初始化。用户端不需要 GitHub CLI、Git 或 Node.js。
 
-安装到独立目录时，在命令末尾加 `--dest "$HOME/xr-h1-lerobot-test"`。目标目录必须不存在；安装器不会覆盖已有目录，也不会自动迁移旧数据。
+默认优先使用已注册网页服务的运行目录，没有已注册安装时使用 `~/xr-h1-lerobot`。需要明确指定时加 `--dest "$HOME/xr-h1-lerobot-test"`。目标已是本项目安装时原目录升级；普通无关目录会被拒绝，不会覆盖。指定全新目录不会自动迁移另一目录的数据。
 
-只安装、不配置任何服务时加 `--no-service`，之后在安装目录执行 `python3 tools/service.py install` 可统一配置网页和 USB 助手。安装包沿用 `xr-h1-lerobot-trainer.tar.gz` 文件名以兼容下载地址。
+只安装、不配置或启动服务时加 `--no-service`。即使指定该选项，安装器也会在修改共享官方环境前停止已有网页服务，成功后保持停止；之后可执行 `python3 tools/service.py install` 统一配置和启动。安装包沿用 `xr-h1-lerobot-trainer.tar.gz` 文件名。
 
 ## 从源码安装与开发
 
@@ -48,20 +48,27 @@ journalctl --user -u xr-lerobot
 
 `install` 会同时更新系统 USB 助手和网页服务；`start/stop/restart/status` 只管理网页用户服务。网页始终以普通用户运行，保留 `NoNewPrivileges=true`。
 
-服务重启前结束活动任务并承托双臂。重启后需手动只查询连接左右 USB，不自动恢复示教或机械臂运动。首次或换口后，在工作台顶部完成 [左右 USB 绑定](docs/leader-serial-mapping.md)。
+服务重启会结束当前任务，用户自行选择执行时机。重启后需手动只查询连接左右 USB，不自动恢复示教或机械臂运动。首次或换口后，在工作台顶部完成 [左右 USB 绑定](docs/leader-serial-mapping.md)。
 
-## 升级、迁移与回退
+## 原目录自动升级与回滚
 
-1. 结束录制、训练与执行，承托双臂，停止原网页服务。
-2. 保留原安装目录，备份其中的 `config/local.json` 和完整 `var/`。数据库可能使用 WAL，不要在服务运行时单独复制 `platform.sqlite3`。
-3. 将新 Release 解压到独立目录，复制需要沿用的 `config/local.json` 和完整 `var/`，保留文件权限及数据/模型引用关系。
-4. 在新目录执行 `bash install.sh --local`，安装当前代码、更新系统助手并切换用户服务。
-5. 核对网页版本、数据、模型、标定、姿态与有线反馈，再由操作者手动连接 USB 和验证流程。旧目录保留至验证通过。
+以后升级继续执行同一个latest安装命令，不需要每次换目录，也不需要手动复制数据。安装器不进行任务拦截或人工承托确认，直接停服；用户自行负责执行时机。流程为：
 
-若需回退，停止新服务后，在保留的旧目录执行该版本的服务安装命令，切回原运行目录。用户服务定义的 `WorkingDirectory` 决定实际使用哪个目录，可用 `systemctl --user cat xr-lerobot` 核对。系统 USB 助手会随对应版本的标准服务安装同步更新。
+1. 解析最新正式标签，固定版本下载脚本引擎及安装包，核对SHA256并安全解压；失败时尚未停服。
+2. 校验目录和备份空间，停止现有用户服务并确认退出；不查询或拒绝活动调姿、录制、训练任务。
+3. 保存官方虚拟环境快照，将旧安装树移入备份。完整复制原 `var/`，包括身份、SQLite及WAL、数据集、模型、日志、标定、按键与姿态记录。
+4. 在原路径部署新源码；保留 `config/local.json` 的原内容和自定义配置，发行配置随新版更新。旧运行源码不叠加到新源码中，避免保留已删除模块。
+5. 在原路径更新依赖和editable指向、编译协议库；核验官方torch/torchvision/lerobot版本未改变。更新USB助手和服务，检查新版本、提交号、设备身份和源码路径。
+6. 若安装、启动或健康检查失败，停止新服务，恢复旧目录、完整官方环境、系统USB助手和用户服务配置；仅在升级前服务正在运行时启动旧服务。失败的新目录和环境保留供排查。
 
-旧配置在 `setup/init` 时迁移为单机配置，保留标定、姿态和限位；旧整机采集端配置会关闭实体执行。迁移不会把旧双机网络流程重新启用。
+旧安装备份位于安装目录父级 `.xr-h1-backups/<目录名>/<事务ID>/`，官方环境快照位于环境父级 `.xr-h1-env-backups/<事务ID>/`，系统助手快照位于root管理的 `/var/lib/xr-leader-usb-backups/<事务ID>/`。`result.json`记录结果和备份位置。备份不会自动删除；确认新版运行和数据正常后再按需清理。
+
+完整快照可能占用较大空间；支持时使用写时复制，否则复制文件。空间不足会在停服前拒绝。`var`外链、绝对符号链接或外部挂载不能保证隔离回滚时也会提前拒绝；指向 `var`内部的相对缓存链接可保留。
+
+如果回滚本身失败，安装器会报告具体错误和备份位置，并保持服务停止，不能把这种情况当作已恢复。安装器只能处理正常进程中的失败与中断，不能保证断电或强制SIGKILL后的自动恢复。
+
+需要跨机器或外部数据目录迁移时，仍应停服务后备份完整配置和数据，并在新目录核对引用关系，不能只复制运行中的SQLite主文件。服务重启后不会自动恢复机械臂运动或训练任务。
 
 ## 安装包核验
 
-Release 同时提供安装包、`install.sh` 和 `SHA256SUMS`。将三个文件放到同一目录后可执行 `sha256sum -c SHA256SUMS`。安装根目录中的 `release.json` 记录版本标签和源代码提交。包内容和发版检查见 [发布说明](docs/releases.md)。
+Release提供安装包、`install.sh`、事务引擎 `install_release.py` 和 `SHA256SUMS`。将四个文件放到同一目录后可执行 `sha256sum -c SHA256SUMS`。安装根目录中的 `release.json` 记录版本标签和源代码提交。包内容和发版检查见 [发布说明](docs/releases.md)。

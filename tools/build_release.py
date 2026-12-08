@@ -13,7 +13,7 @@ RUNTIME_TOOLS = frozenset((
     'active_state_processor.py', 'dataset_stats.py', 'export_demonstrations.py',
     'import_dataset_archive.py', 'prepare_vla.py', 'metrics_to_tb.py',
     'official_ml_worker.py', 'official_runtime_probe.py', 'map_leader_serial.py',
-    'leader_usb_helper.py', 'install_usb_mapping.py',
+    'leader_usb_helper.py', 'install_usb_mapping.py', 'install_release.py',
 ))
 FORBIDDEN_DIRS = frozenset((
     'var', '.git', '.ai', '.vitepress', 'node_modules', '__pycache__',
@@ -57,7 +57,7 @@ def build(root, output, version, revision):
                      'vendor/xr_arm_reference/source.json', 'config/leader-joint-semantics.json',
                      'src/xr_lerobot/configuration.py', 'tools/service.py',
                      'tools/install_usb_mapping.py', 'tools/leader_usb_helper.py',
-                     'tools/map_leader_serial.py'):
+                     'tools/map_leader_serial.py', 'tools/install_release.py'):
         if root / required not in files:
             raise ValueError('发布文件缺失：' + required)
     output.parent.mkdir(parents=True, exist_ok=True)

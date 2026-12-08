@@ -14,7 +14,7 @@
 
 示教机需先完成官方 H1 环境安装：`~/.venvs/h1-lerobot`，对应 torch 2.8、torchvision 0.23、lerobot 0.6.1；并具备 Linux、systemd、`curl`、`tar`、`g++` 和本机 sudo 权限。
 
-结束示教、采集和训练，将双臂稳固承托后执行：
+安装和后续升级都执行同一条命令：
 
 ```bash
 curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/download/install.sh | bash
@@ -24,12 +24,14 @@ curl -fsSL https://github.com/xr-esp-private/xr-h1-lerobot/releases/latest/downl
 
 | 选项 | 用途 |
 | --- | --- |
-| `--dest "$HOME/xr-h1-lerobot-test"` | 安装到独立测试目录；目标目录必须不存在 |
-| `--no-service` | 只安装，不配置或启动网页及 USB 系统助手 |
+| `--dest "$HOME/xr-h1-lerobot-test"` | 指定安装目录；已有本项目安装时原目录升级 |
+| `--no-service` | 安装后不配置或启动服务；更新共享环境前仍会停止已有网页服务 |
 | `--tag <标签>` | 选择下载的 Release 版本 |
 | `--local` | 安装脚本所在的已有源码，不重新下载 |
 
-安装器不会覆盖已有目标目录。升级和保留旧配置、数据的方法见 [安装与升级](DEPLOY.md)。安装到新目录不会自动迁移旧目录的 `var/` 和 `config/local.json`。
+同一条命令既用于首次安装，也用于原目录升级。未指定目录时优先沿用已注册服务的运行目录，否则使用默认目录。安装器直接停止已有网页服务，不检查活动任务或增加承托确认，由执行者自行选择适宜时机。
+
+升级保留完整 `var/`、本机配置和自定义配置，先保存旧代码与官方环境快照，再切换新版；安装或健康检查失败时回滚。完整快照需要额外磁盘空间，支持时使用写时复制，备份不会自动删除。具体路径和行为见 [安装与升级](DEPLOY.md)。指定新目录不会自动迁移其他目录的数据。
 
 ## 使用流程
 

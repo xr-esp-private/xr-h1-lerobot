@@ -1,0 +1,204 @@
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+
+ROOT=Path(__file__).resolve().parents[1]
+
+
+def module():
+    spec=importlib.util.spec_from_file_location('installer',ROOT/'tools/install_release.py')
+    value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
+
+
+class Service:
+    def __init__(self,root,active=True):
+        self.unit=root/'user.service';self.unit.write_text('old unit')
+        self.live=active;self.events=[]
+    def active(self):return self.live
+    def stop(self):self.events.append('stop');self.live=False
+    def start(self):self.events.append('restore-start');self.live=True
+    def command(self,*args,**kwargs):
+        self.events.append(args[0]);return subprocess.CompletedProcess(args,0,'enabled','')
+
+
+@pytest.fixture
+def scenario(tmp_path,monkeypatch):
+    m=module();dest=tmp_path/'installed';package=tmp_path/'package'
+    for root,version in [(dest,'old'),(package,'new')]:
+        (root/'tools').mkdir(parents=True);(root/'tools/setup.py').write_text(version)
+        (root/'tools/service.py').write_text(version+' --skip-usb-helper')
+        (root/'src/xr_lerobot').mkdir(parents=True);(root/'src/xr_lerobot/core.py').write_text(version)
+        (root/'config').mkdir();(root/'config/default.json').write_text('{}')
+        (root/'release.json').write_text(json.dumps({'version':version,'build_id':version}))
+    (dest/'var/db').mkdir(parents=True);(dest/'var/db/state').write_text('old database')
+    (dest/'var/datasets').mkdir();(dest/'var/datasets/video').write_bytes(b'original video')
+    (dest/'var/identity').mkdir();(dest/'var/identity/identity.json').write_text('{"device_id":"keep"}')
+    (dest/'config/local.json').write_text('{"ml_device":"cpu","private_setting":17}')
+    (dest/'config/customer.json').write_text('{"custom":true}')
+    (dest/'src/retired.py').write_text('removed by upgrade')
+    venv=tmp_path/'official';(venv/'bin').mkdir(parents=True);(venv/'bin/python').write_text('python')
+    (venv/'pyvenv.cfg').write_text('home=/usr/bin');(venv/'dependency').write_text('old dependency')
+    service=Service(tmp_path);original=m.run;mode={'fail':None};events=[]
+    def run(args,**kwargs):
+        args=list(map(str,args))
+        if args[0]=='cp':return original(args,**kwargs)
+        if args[0]=='sudo':events.append(args[-2]);return subprocess.CompletedProcess(args,0)
+        if '-c' in args:return subprocess.CompletedProcess(args,0,'2.8.0|0.23.0|0.6.1\n','')
+        assert not service.live,'Environment changed while service still running'
+        if args[1].endswith('setup.py'):
+            events.append('setup');(venv/'dependency').write_text('new dependency')
+            (dest/'var/db').mkdir(parents=True,exist_ok=True)
+            (dest/'config/local.json').write_text('{"changed":true}')
+            (dest/'var/db/state').write_text('new database')
+            if mode['fail']=='setup':raise RuntimeError('setup failed')
+        elif args[1].endswith('service.py'):
+            events.append('configure');service.unit.write_text('new unit');service.live=True
+            if mode['fail']=='start':raise RuntimeError('start failed')
+        return subprocess.CompletedProcess(args,0)
+    monkeypatch.setattr(m,'run',run)
+    def health(*args):
+        events.append('health')
+        assert args[2]=='keep'
+        if mode['fail']=='health':raise RuntimeError('wrong build')
+    return m,dest,package,venv,service,mode,events,health
+
+
+def test_upgrade_same_path_preserves_data_and_config_and_removes_old_code(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    backup=m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert (dest/'tools/setup.py').read_text()=='new'
+    assert not (dest/'src/retired.py').exists()
+    assert (dest/'var/datasets/video').read_bytes()==b'original video'
+    assert json.loads((dest/'config/local.json').read_text())=={'ml_device':'cpu','private_setting':17}
+    assert (dest/'config/customer.json').exists()
+    assert (backup/'root/var/db/state').read_text()=='old database'
+    assert service.live and events.index('setup')<events.index('health')
+
+
+@pytest.mark.parametrize('phase',['setup','start','health'])
+def test_failure_restores_code_database_config_environment_and_active_service(scenario,phase):
+    m,dest,pkg,venv,service,mode,events,health=scenario;mode['fail']=phase
+    with pytest.raises(RuntimeError,match='已恢复升级前状态'):
+        m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert (dest/'tools/setup.py').read_text()=='old'
+    assert (dest/'var/db/state').read_text()=='old database'
+    assert (dest/'var/datasets/video').read_bytes()==b'original video'
+    assert json.loads((dest/'config/local.json').read_text())['ml_device']=='cpu'
+    assert (venv/'dependency').read_text()=='old dependency'
+    assert service.unit.read_text()=='old unit' and service.live
+    if phase!='setup':assert '--helper-restore' in events
+
+
+def test_no_service_stops_existing_service_but_does_not_restart(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    m.install(pkg,dest,venv/'bin/python',no_service=True,service=service,health=health)
+    assert not service.live and 'configure' not in events and 'health' not in events
+
+
+def test_rejects_unrelated_existing_directory_without_stopping_service(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    (dest/'tools/setup.py').unlink()
+    with pytest.raises(ValueError,match='不是已有'):
+        m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert service.live and not service.events
+
+
+def test_external_state_link_rejected_before_service_stop(scenario,tmp_path):
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    outside=tmp_path/'outside';outside.write_text('untouched')
+    (dest/'var/db/link').symlink_to(outside)
+    with pytest.raises(ValueError,match='外链'):
+        m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert service.live and not service.events and outside.read_text()=='untouched'
+
+
+def test_relative_internal_cache_links_survive_upgrade(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    (dest/'var/cache').mkdir();(dest/'var/cache/link').symlink_to('../datasets/video')
+    m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert (dest/'var/cache/link').read_bytes()==b'original video'
+
+
+def test_failed_upgrade_does_not_start_previously_inactive_service(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario;service.live=False;mode['fail']='health'
+    with pytest.raises(RuntimeError):m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert not service.live and 'restore-start' not in service.events
+
+
+def test_shutdown_changes_are_included_in_rollback_snapshot(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario;mode['fail']='setup'
+    stop=service.stop;count=[]
+    def shutdown():
+        stop()
+        if not count:(dest/'var/db/state').write_text('shutdown saved');count.append(True)
+    service.stop=shutdown
+    with pytest.raises(RuntimeError):m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    assert (dest/'var/db/state').read_text()=='shutdown saved'
+
+
+def test_timeout_terminates_build_descendants_before_rollback(tmp_path):
+    m=module();marker=tmp_path/'late-write'
+    child='import time;from pathlib import Path;time.sleep(.5);Path('+repr(str(marker))+').write_text("bad")'
+    parent='import subprocess,sys,time;subprocess.Popen([sys.executable,"-c",'+repr(child)+']);time.sleep(5)'
+    with pytest.raises(subprocess.TimeoutExpired):m.run([sys.executable,'-c',parent],timeout=.1)
+    time.sleep(.6)
+    assert not marker.exists()
+
+
+def test_root_helper_snapshot_restores_files_and_socket_state(tmp_path,monkeypatch):
+    m=module();files=tuple(str(tmp_path/('file'+str(i))) for i in range(4))
+    for name in files[:3]:Path(name).write_text('original '+name)
+    monkeypatch.setattr(m,'HELPER_FILES',files)
+    monkeypatch.setattr(m.os,'geteuid',lambda:0)
+    monkeypatch.setattr(m.os,'chown',lambda *args:None)
+    calls=[]
+    def command(args,**kwargs):
+        calls.append(list(args));return subprocess.CompletedProcess(args,0,b'',b'')
+    monkeypatch.setattr(m.subprocess,'run',command)
+    # run() itself is also replaced: no system systemctl or privilege changes.
+    monkeypatch.setattr(m,'run',command)
+    token='a'*32;backup=tmp_path/'root-backups'
+    m.helper_state(token,backup_root=backup)
+    for name in files:Path(name).write_text('new')
+    m.helper_state(token,True,backup_root=backup)
+    for name in files[:3]:assert Path(name).read_text()=='original '+name
+    assert not Path(files[3]).exists()
+    assert ['systemctl','start','xr-leader-usb.socket'] in calls
+
+
+def test_config_failure_rolls_back_without_losing_newly_generated_failure_evidence(scenario):
+    m,dest,pkg,venv,service,mode,events,health=scenario;mode['fail']='health'
+    with pytest.raises(RuntimeError):m.install(pkg,dest,venv/'bin/python',service=service,health=health)
+    backups=list((dest.parent/'.xr-h1-backups'/dest.name).iterdir())
+    assert (backups[0]/'failed-root/var/db/state').read_text()=='new database'
+
+
+def test_legacy_unit_update_preserves_customer_environment_and_settings():
+    m=module()
+    old='[Unit]\nAfter=network.target\n[Service]\nExecStart=/old/python run\nWorkingDirectory=/old\nEnvironment="CUSTOM=keep"\nEnvironmentFile=/customer.env\nRestart=always\nTimeoutStopSec=90\n[Install]\nWantedBy=default.target\n'
+    new=m.legacy_unit(old,Path('/new path'),Path('/official/bin/python'))
+    for line in ['Environment="CUSTOM=keep"','EnvironmentFile=/customer.env','Restart=always','TimeoutStopSec=90','After=network.target']:
+        assert line in new
+    assert '/old' not in new and 'WorkingDirectory="/new path"' in new
+
+
+def test_fresh_install_failure_restores_environment_and_leaves_no_partial_target(scenario):
+    import shutil
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    shutil.rmtree(dest);mode['fail']='setup'
+    with pytest.raises(RuntimeError,match='已恢复升级前状态'):
+        m.install(pkg,dest,venv/'bin/python',service=service,health=lambda *args:None)
+    assert not dest.exists() and (venv/'dependency').read_text()=='old dependency'
+
+
+def test_new_install_no_service_has_no_root_helper_or_health_operations(scenario):
+    import shutil
+    m,dest,pkg,venv,service,mode,events,health=scenario
+    shutil.rmtree(dest)
+    m.install(pkg,dest,venv/'bin/python',no_service=True,service=service,health=lambda *args:pytest.fail('no health call'))
+    assert dest.exists() and not service.live and events==['setup']

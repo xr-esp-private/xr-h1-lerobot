@@ -1,7 +1,7 @@
 # Active Context
 
-- current: 2026-12-07 彻底删除残留course、README永久latest入口、发布正式v0.2.0。
-- status: awaiting-confirmation；course本地和GitHub main均已删除，正式v0.2.0的Action成功、latest指向和公开下载验包通过。待用户安装测试；此前USB/调姿实机效果仍待用户确认，不写journal/progress为实机已解决。
+- current: 2026-12-08 实现原目录一键升级、完整状态与官方环境备份回滚，拟正式发布v0.2.1。
+- status: in-progress；原目录事务升级和58项相关检查已通过，独立review通过，待干净检出验包、main推送及v0.2.1正式Action。此前真实USB/调姿效果仍待用户验证。
 - authorization: 用户确认双臂已承托且结束任务，允许安装重启；后续明确继续完成标准升级。当前升级只作用于3.204，不重启整机原厂驱动，不自动USB连接/补偿/回零/示教运动；凭据不记入文件。
 - running: 3.204 ~/xr-h1-lerobot-run；实例1c2480067c3d9c886d6ddba041a60960，官方Python不变，NoNewPrivileges=yes。
 - pose-fix: leader/calibration.py.native_mirror_gains只按标定版本、归档及方向/比例证据取左右参数，不再比较当前/姿态USB路径；归档内部证据一致性仍校验。handheld_capture调用同步。现场双侧6轴归档读取通过；标定/姿态/配置记录哈希不变。镜像补丁备份~/deploy-backups/mirror-usb-reuse-20261207-1796612286014150685。
@@ -30,3 +30,6 @@
 - stable-release-prep: 上轮遗漏Git跟踪的course/node_modules/.package-lock.json，导致GitHub目录仍存在；本轮已从index删除并验证绝对路径后删除本地course全部缓存。新增仓库检查禁止course/依赖缓存重新进入Git。README/DEPLOY/docs索引统一永久latest入口，默认安装测试证明无tag时下载最新正式包；不再要求手改版本。release.yml正式版本显式latest=true/prerelease=false，测试版本仍latest=false。Python包/__init__/core/npm/package-lock版本统一0.2.0。本轮不操作现场服务或机械臂，等待正式发布验证；不得把“正式Release”标记误记成实机效果已确认。
 
 - stable-release-published: v0.2.0正式版，源码d782d6f70ea3019a7c050a37599753fa51836007，Actions run47773727361成功，prerelease=false、latest=true。README永久latest入口已在GitHub main核对；公开latest脚本下载成功，安装包通过断点续传完整下载并验SHA256SUMS及GitHub资产digest。125文件/5132977 bytes，SHA256=e27c04cca08c96e11dbca1d2a3672189522ff1ac796e5810f97feced1104a1ed；course、var、node_modules、本机配置、环境和密钥条目为0，release.json的标签/commit正确。GitHub contents/course?ref=main返回404，本地course不存在。35项发布检查、干净worktree npm ci/build、解包API导入/native编译/版本一致性通过；实际机器人未部署本次正式版，未操作硬件。证据var/checks/stable-release-v0.2.0/{verification.json,archive-files.txt,SHA256SUMS}。
+
+- upgrade-authorization 2026-12-08: 用户明确不要活动任务拦截、承托确认，默认执行者已安全，安装直接停已有服务。已更新部署规则。此授权仅用于用户执行安装，不授权自动验收发真机动作。
+- upgrade-implementation: install.sh先固定latest标签并校验engine和包SHA、安全解包，下载安装引擎固定自身版本v0.2.1支持目标tag独立；引擎tools/install_release.py在原路径事务切换，先停服再保存全官方venv和旧安装树，完整var和local.json/自定义配置复用，新代码不叠加旧模块。失败恢复root/venv/系统助手文件和socket/用户unit及原active状态；失败新数据保留。相对内部cache链接可用，外链/挂载/磁盘不足提前拒绝。sudo凭据只经终端getpass一次、内存-S传递，不存文件；安装/build进程失败杀进程组后再回滚。helper已由事务统一更新，service跳过重复sudo，保留客户unit设置。新服务以版本/commit/device_id/source_root检查，官方核心ML三包版本变化即回滚。

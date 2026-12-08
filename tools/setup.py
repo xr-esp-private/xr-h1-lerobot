@@ -22,7 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description="安装单机有线示教与训练平台")
     parser.add_argument("--host", help="网页显示的本机 IPv4 地址")
     parser.add_argument("--interface", help="连接原厂整机的有线网卡")
-    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    parser.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"))
     parser.add_argument("--skip-ui", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -31,7 +31,9 @@ def main():
         ipaddress.IPv4Address(args.host)
     if sys.version_info[:2] != (3, 12):
         parser.error("官方 H1 环境需要 Python 3.12")
-    steps = commands(device=args.device)
+    saved = load(ROOT)
+    device = args.device or saved.get('ml_device', 'auto')
+    steps = commands(device=device)
     if not args.skip_ui:
         steps += [["npm", "ci", "--prefix", str(ROOT / "frontend")],
                   ["npm", "run", "build", "--prefix", str(ROOT / "frontend")]]
@@ -41,7 +43,7 @@ def main():
     for argv in steps:
         subprocess.run(argv, cwd=ROOT, check=True)
     value = load(ROOT)
-    value["ml_device"] = args.device
+    value["ml_device"] = device
     value.setdefault("leader_layout", "vendor-handheld-v1")
     if args.host:
         value["host"] = args.host

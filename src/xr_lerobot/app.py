@@ -137,7 +137,8 @@ def create_app(p: Platform, discovery=True):
 
     @app.get("/api/v1/health")
     def health():
-        return {"ok": True, **p.identity(), **release, "service_instance": service_instance}
+        return {"ok": True, **p.identity(), **release, "service_instance": service_instance,
+                "source_root": str(Path(__file__).resolve().parents[2])}
 
     @app.get("/api/v1/service/upgrade-readiness", dependencies=[Depends(admin)])
     def upgrade_readiness(request: Request):

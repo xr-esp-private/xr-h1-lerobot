@@ -33,7 +33,7 @@ cd frontend
 npm ci
 npm run build
 cd ..
-python -m pytest tests/test_workstation_install.py tests/test_release_install_script.py tests/test_leader_usb_binding.py tests/test_leader_serial_mapping.py -q
+python -m pytest tests/test_workstation_install.py tests/test_release_install_script.py tests/test_install_transaction.py tests/test_leader_usb_binding.py tests/test_leader_serial_mapping.py -q
 ```
 
 还应在拟发布提交的干净检出中打包、检查包内路径，并验证解压后的 API 导入和原生协议编译。发布验证只做软件检查，不向机械臂发送目标。
@@ -48,6 +48,7 @@ python -m pytest tests/test_workstation_install.py tests/test_release_install_sc
 
 - `xr-h1-lerobot-trainer.tar.gz`：运行安装包，保留既有资产名。
 - `install.sh`：用户的一键安装入口。
-- `SHA256SUMS`：两项安装资产的 SHA256。
+- `install_release.py`：经校验下载的标准库事务引擎，用于原目录升级与回滚；安装包中也包含该工具。
+- `SHA256SUMS`：安装包、入口脚本和事务引擎的 SHA256。
 
 上传后，从公开Release重新下载安装资产，核对 `SHA256SUMS`、包内目录以及 `release.json` 的标签和提交号。正式版还需确认 `/releases/latest` 指向本次发布，默认安装脚本能够下载；README、DEPLOY和文档索引始终保留latest入口，不随发版改成固定版本链接。不要只凭工作流已触发就认定发布成功。

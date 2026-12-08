@@ -23,6 +23,7 @@ def test_release_version_metadata_is_consistent():
     lock = json.loads((ROOT/'frontend/package-lock.json').read_text())
     assert {__version__, VERSION, npm['version'], lock['version'],
             lock['packages']['']['version']} == {version}
+    assert 'INSTALLER_VERSION="v'+version+'"' in (ROOT/'install.sh').read_text()
 
 
 def test_repository_does_not_track_retired_course_or_dependency_caches():
@@ -88,7 +89,7 @@ def test_release_is_self_contained_and_excludes_machine_state(tmp_path):
         names = set(bundle.getnames())
         assert 'xr-h1-lerobot/frontend/dist/index.html' in names
         assert 'xr-h1-lerobot/src/xr_lerobot/configuration.py' in names
-        for helper in ('install_usb_mapping.py', 'leader_usb_helper.py', 'map_leader_serial.py'):
+        for helper in ('install_usb_mapping.py', 'leader_usb_helper.py', 'map_leader_serial.py', 'install_release.py'):
             assert 'xr-h1-lerobot/tools/' + helper in names
         assert not any('/var/' in n or '/.venv' in n or '/config/local.json' in n
                        or '/tools/release/' in n or '/tests/' in n for n in names)
@@ -115,3 +116,29 @@ def test_standard_service_install_configures_usb_helper_first(tmp_path, monkeypa
     assert ['systemctl', '--user', 'restart', 'xr-lerobot.service'] in calls
     assert module.usb_helper_command(tmp_path/'a path', 'wlab') == [
         'sudo','/usr/bin/python3',str(tmp_path/'a path/tools/install_usb_mapping.py'),'--user','wlab']
+
+
+def test_service_upgrade_preserves_customer_settings_and_skips_duplicate_sudo(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('upgrade_service', ROOT/'tools/service.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, 'ROOT', tmp_path/'new root')
+    monkeypatch.setattr(module.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(module.sys, 'argv', ['service.py','install','--skip-usb-helper'])
+    unit = tmp_path/'.config/systemd/user/xr-lerobot.service'
+    unit.parent.mkdir(parents=True)
+    unit.write_text('[Unit]\nDescription=Custom\n[Service]\nWorkingDirectory=/old\n'
+                    'ExecStart=/old/python \\\n  old-command\nEnvironment=SITE=custom\n'
+                    'EnvironmentFile=/custom.env\nTimeoutStopSec=90\n[Install]\nWantedBy=default.target\n')
+    calls = []
+    monkeypatch.setattr(module.subprocess, 'run', lambda command, **kw: calls.append(command))
+    module.main()
+    updated = unit.read_text()
+    assert 'Environment=SITE=custom' in updated
+    assert 'EnvironmentFile=/custom.env' in updated
+    assert 'TimeoutStopSec=90' in updated
+    assert 'old-command' not in updated and '/old' not in updated
+    assert f'WorkingDirectory="{tmp_path}/new root"' in updated
+    assert updated.count('ExecStart=') == 1
+    assert not any(command[0] == 'sudo' for command in calls)
+    assert calls.count(['systemctl','--user','restart','xr-lerobot.service']) == 1

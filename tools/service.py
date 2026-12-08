@@ -16,26 +16,53 @@ def usb_helper_command(root=ROOT, user=None):
     return ['sudo', '/usr/bin/python3', str(root / 'tools/install_usb_mapping.py'), '--user', user]
 
 
+def quoted(value):
+    return '"' + str(value).replace('\\','\\\\').replace('"','\\"').replace('%','%%') + '"'
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("install", "start", "stop", "restart", "status"))
+    parser.add_argument('--skip-usb-helper',action='store_true',help=argparse.SUPPRESS)
     args = parser.parse_args()
     prefix = ["systemctl", "--user"]
     if args.action == "install":
         # Main installer and subsequent upgrades both enter here. sudo handles
         # the OS password prompt once; the web process never gets root access.
         print('配置网页 USB 绑定服务（如提示，请输入本机管理员密码）…', flush=True)
-        subprocess.run(usb_helper_command(), check=True)
+        if not args.skip_usb_helper:subprocess.run(usb_helper_command(), check=True)
         unit = "\n".join(["[Unit]", "Description=XR H1 Embodied Intelligence", "After=network-online.target", "[Service]",
-            f"WorkingDirectory={ROOT}",
-            f"ExecStart={official_python()} -m xr_lerobot.cli serve --root {ROOT}", "Restart=on-failure", "RestartSec=3",
+            f"WorkingDirectory={quoted(ROOT)}",
+            f"ExecStart={quoted(official_python())} -m xr_lerobot.cli serve --root {quoted(ROOT)}",
+            'Environment='+quoted('H1_LEROBOT_VENV='+str(official_python().parent.parent)), "Restart=on-failure", "RestartSec=3",
             "TimeoutStopSec=30", "KillMode=control-group", "UMask=0077", "NoNewPrivileges=true", "[Install]",
             "WantedBy=" + "default.target", ""])
         path = Path.home() / ".config/systemd/user/xr-lerobot.service"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(unit)
+        # Keep customer service settings, replacing only the executable/root.
+        if path.exists():
+            old=path.read_text();section='';lines=[];skip=False
+            for line in old.splitlines():
+                if skip:
+                    skip=line.rstrip().endswith('\\');continue
+                if line.startswith('['):
+                    if section=='[Service]':
+                        lines.extend([f'WorkingDirectory={quoted(ROOT)}',
+                            f'ExecStart={quoted(official_python())} -m xr_lerobot.cli serve --root {quoted(ROOT)}',
+                            'Environment='+quoted('H1_LEROBOT_VENV='+str(official_python().parent.parent))])
+                    section=line.strip()
+                if section=='[Service]' and line.split('=',1)[0].strip() in ('WorkingDirectory','ExecStart'):
+                    skip=line.rstrip().endswith('\\');continue
+                lines.append(line)
+            if section=='[Service]':
+                lines.extend([f'WorkingDirectory={quoted(ROOT)}',
+                    f'ExecStart={quoted(official_python())} -m xr_lerobot.cli serve --root {quoted(ROOT)}',
+                    'Environment='+quoted('H1_LEROBOT_VENV='+str(official_python().parent.parent))])
+            if '[Service]' in old:unit='\n'.join(lines)+'\n'
+        temporary=path.with_suffix('.service.tmp')
+        temporary.write_text(unit);temporary.replace(path)
         subprocess.run(prefix + ["daemon-reload"], check=True)
-        subprocess.run(prefix + ["enable", "--now", "xr-lerobot.service"], check=True)
+        subprocess.run(prefix + ["enable", "xr-lerobot.service"], check=True)
         subprocess.run(prefix + ["restart", "xr-lerobot.service"], check=True)
     else:
         subprocess.run(prefix + [args.action, "xr-lerobot.service", "--no-pager"], check=True)
