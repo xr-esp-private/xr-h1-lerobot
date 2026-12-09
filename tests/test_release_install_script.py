@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -76,7 +77,8 @@ def test_explicit_old_tag_uses_bootstrap_engine_from_its_own_version(tmp_path):
     assert result.returncode==0,result.stderr
     urls=(tmp_path/'curl.log').read_text()
     assert '/v0.2.0/xr-h1-lerobot-trainer.tar.gz' in urls
-    assert '/v0.2.4/install_release.py' in urls
+    installer_version = re.search(r'^INSTALLER_VERSION="([^"]+)"', (ROOT/'install.sh').read_text(), re.M).group(1)
+    assert f'/{installer_version}/install_release.py' in urls
 
 
 def test_unrelated_destination_is_not_overwritten(tmp_path):

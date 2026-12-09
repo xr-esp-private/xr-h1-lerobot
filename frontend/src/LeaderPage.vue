@@ -7,6 +7,7 @@ import HandheldButtonCalibration from './HandheldButtonCalibration.vue'
 import GripperCalibration from './GripperCalibration.vue'
 import LeaderUsbBinding from './LeaderUsbBinding.vue'
 import {key} from './platform-api'
+import {defaultPort,findPort,portConflict,connectBlocker,connectionStatus,type Side,type Inventory,type Port} from './leader-connections'
 type Item=Record<string,any>
 defineEmits<{data:[device:string]}>()
 const props=defineProps<{view:'workspace'|'diagnostics'}>()
@@ -14,19 +15,40 @@ const wiredLink = ref<Item|null>(null)
 const wiredPeers = computed(() => wiredLink.value?.enabled ? [wiredLink.value] : [])
 const wiredCaptureLocked = ref(false), showButtonCalibration = ref(false), showGripperCalibration = ref(false)
 const usbBindingActive=ref(false)
-const state=ref<Item>({joints:[],arms:{}}), inventory=ref<Item>({devices:[],config:{}}), calibration=ref<Item>({draft:{joints:{}},history:[],semantics:{}})
+const state=ref<Item>({joints:[],arms:{}}), inventory=ref<Inventory>({devices:[],config:{}}), calibration=ref<Item>({draft:{joints:{}},history:[],semantics:{}})
 const mapping=ref<Item>({joints:[]}), error=ref(''), notice=ref(''), busy=ref(false), streamStatus=ref('连接中')
 const selected=ref<Record<string,string>>({left:'',right:''}), baud=ref<Record<string,number>>({left:921600,right:921600})
-const sides=['left','right'], names=Array.from({length:14},(_,i)=>`${i<7?'left':'right'}_joint_${i%7+1}`)
+const sides:Side[]=['left','right'], names=Array.from({length:14},(_,i)=>`${i<7?'left':'right'}_joint_${i%7+1}`)
 const title=(s:string)=>s==='left'?'左臂':'右臂'
 const deg=(v:any)=>typeof v==='number'?(v*180/Math.PI).toFixed(2)+'°':'—'
 const hz=(v:any)=>typeof v==='number'?v.toFixed(1)+' Hz':'—'
-const deviceLocked=computed(()=>usbBindingActive.value||!!state.value.following||!!state.value.recording||state.value.homing&&!['IDLE','SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(state.value.homing.state))
+const deviceLocked=computed(()=>wiredCaptureLocked.value||usbBindingActive.value||!!state.value.following||!!state.value.recording||state.value.homing&&!['IDLE','SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(state.value.homing.state))
 const usbBindingLocked=computed(()=>wiredCaptureLocked.value||!!state.value.following||!!state.value.recording||state.value.homing&&!['IDLE','SUCCEEDED','FAILED','CANCELLED','INTERRUPTED'].includes(state.value.homing.state))
 const validAxes=computed(()=>state.value.joints.filter((j:Item)=>j.raw_valid).length)
 const popup=ref(''),calSide=ref('left'),preview=ref<Item>({})
 let events:EventSource|null=null;let timer:ReturnType<typeof setInterval>
 async function api(path:string,method='GET',body?:any){const response=await fetch('/api/v1/leader/'+path,{method,headers:{'Content-Type':'application/json',...(method==='POST'?{'X-Idempotency-Key':key()}: {})},body:body===undefined?undefined:JSON.stringify(body)});const value=await response.json();if(!response.ok)throw Error(typeof value.detail==='string'?value.detail:JSON.stringify(value.detail));return value}
+const manualBaud=ref<Record<Side,boolean>>({left:false,right:false})
+const manualPort=ref<Record<Side,boolean>>({left:false,right:false}),connectionError=ref<Record<Side,string>>({left:'',right:''})
+const pendingPort=ref<{side:Side;action:string}|null>(null)
+const lockReason=computed(()=>usbBindingActive.value?'左右 USB 绑定进行中，请完成或退出绑定':deviceLocked.value?'示教、保持或采集占用设备，请先结束当前流程':'')
+const portStatus=(side:Side)=>connectionStatus(side,inventory.value,state.value,selected.value,connectionError.value[side],pendingPort.value?.side===side?pendingPort.value.action:'')
+const blocked=(side:Side)=>connectBlocker(side,inventory.value,state.value,selected.value)
+const optionConflict=(side:Side,device:Port)=>portConflict(side,device,inventory.value,state.value,selected.value)
+const portLabel=(device:Port)=>`${device.path||device.node||device.id}${device.preferred_side?' · 已绑定'+title(device.preferred_side):''}`
+function changePort(side:Side){manualPort.value[side]=true;connectionError.value[side]=''}
+function syncPorts(){
+ for(const side of sides){
+  const arm=state.value.arms[side]
+  if(arm?.connected){selected.value[side]=arm.device_id;connectionError.value[side]='';if(arm.baudrate)baud.value[side]=arm.baudrate}
+  else if(!manualPort.value[side]){
+   const id=defaultPort(side,inventory.value)
+   if(id!==selected.value[side])connectionError.value[side]=''
+   selected.value[side]=id
+   if(!manualBaud.value[side]&&inventory.value.config[side]?.baudrate)baud.value[side]=inventory.value.config[side].baudrate
+  }
+ }
+}
 async function refresh() {
   const details = true
     ? api('wired-h1').catch((err: Error) => { wiredLink.value = null; throw err })
@@ -34,12 +56,24 @@ async function refresh() {
   const [devices, currentState, configuration] = await Promise.all([api('devices'), api('state'), details])
   inventory.value = devices
   state.value = currentState
+  syncPorts()
   if (true) wiredLink.value = configuration
   else calibration.value = configuration
 }
 async function action(fn:()=>Promise<any>,message='操作已完成'){busy.value=true;error.value='';notice.value='';try{await fn();await refresh();notice.value=message}catch(e:any){error.value=e.message}finally{busy.value=false}}
-async function usbBound(){await action(async()=>{await refresh();for(const side of sides){const config=inventory.value.config[side];selected.value[side]=config?.device_id||'';if(config?.baudrate)baud.value[side]=config.baudrate}},'左右 USB 绑定已更新，可连接示教臂')}
-function connect(side:string){return action(async()=>{if(state.value.arms[side])await api('disconnect','POST',{side});state.value=await api('connect','POST',{side,device_id:selected.value[side],baudrate:baud.value[side],protocol_confirmed:true,passive_only:false,query_only:true})},'连接已提交；请确认关节反馈是否就绪')}
+async function usbBound(){await action(async()=>{manualPort.value={left:false,right:false};manualBaud.value={left:false,right:false};await refresh()},'左右 USB 绑定已更新，请分别手动连接')}
+function connectionAction(side:Side,disconnect=false){
+ if(busy.value||deviceLocked.value||!disconnect&&blocked(side))return
+ const payload={side,device_id:selected.value[side],baudrate:baud.value[side],protocol_confirmed:true,passive_only:false,query_only:true}
+ return action(async()=>{
+  pendingPort.value={side,action:disconnect?'disconnect':'connect'};connectionError.value[side]=''
+  try{
+   if(disconnect||state.value.arms[side])await api('disconnect','POST',{side})
+   if(!disconnect)state.value=await api('connect','POST',payload)
+  }catch(e:any){connectionError.value[side]=e.message;throw e}
+  finally{pendingPort.value=null}
+ },disconnect?'已断开'+title(side):'串口连接已提交，反馈状态见对应示教臂')
+}
 
 const calMethod=ref('zero_direction'),calTesting=ref(false)
 const calIndex=ref(1), pendingCapture=ref<{point:string,names:string[]}|null>(null)
@@ -65,25 +99,27 @@ const resultPoint=(point:string)=>captureResult.value?.names.length===1&&capture
 const resultArm=computed(()=>captureResult.value?.names.length===(requiredNames.value.length/2)&&captureResult.value.names[0]?.startsWith(calSide.value+'_'))
 
 const pointLabel=(point:string)=>point==='zero'?(selectedSemantic.value.zero_label||'零位'):selectedSemantic.value[point==='a'?'endpoint_a':'endpoint_b']?.label||point
-onMounted(async()=>{await action(async()=>{await refresh();for(const s of sides){const c=inventory.value.config[s];if(c){selected.value[s]=c.device_id;baud.value[s]=c.baudrate}}},'');events=new EventSource('/api/v1/leader/events');events.addEventListener('state',(e:any)=>{state.value=JSON.parse(e.data);streamStatus.value='实时连接'});events.onerror=()=>streamStatus.value='连接中断，正在重连';timer=setInterval(()=>{refresh().catch(e=>error.value=e.message)},3000)})
+onMounted(async()=>{await action(async()=>{await refresh()},'');events=new EventSource('/api/v1/leader/events');events.addEventListener('state',(e:any)=>{state.value=JSON.parse(e.data);syncPorts();streamStatus.value='实时连接'});events.onerror=()=>streamStatus.value='连接中断，正在重连';timer=setInterval(()=>{refresh().catch(e=>error.value=e.message)},3000)})
 onUnmounted(()=>{events?.close();clearInterval(timer)})
 </script>
 <template>
-    <div class="leader-status-strip"><span v-for="side in sides" :key="side"><i class="dot"></i>{{title(side)}} {{state.arms[side]?.connected?'已连接':'未连接'}}</span><span>示教适配 {{state.source_layout==='vendor-handheld-v1'?'原厂原始角':state.calibration_ready?'已应用':'待核对'}}</span><span>输入反馈 {{state.control_raw_ready?'就绪':'未就绪'}}</span><span>J7 {{state.held_joint_names?.length?'保持起始角度':'滚轮映射'}}</span></div>
+    <div class="leader-status-strip"><span v-for="side in sides" :key="side"><i class="dot" :class="{offline:!state.arms[side]?.connected}"></i>{{title(side)}} {{state.arms[side]?.connected?'已连接':'未连接'}}</span><span>示教适配 {{state.source_layout==='vendor-handheld-v1'?'原厂原始角':state.calibration_ready?'已应用':'待核对'}}</span><span>输入反馈 {{state.control_raw_ready?'就绪':'未就绪'}}</span><span>J7 {{state.held_joint_names?.length?'保持起始角度':'滚轮映射'}}</span></div>
     <div v-show="view==='workspace'">
       <LeaderUsbBinding :locked="!!usbBindingLocked" @active="usbBindingActive=$event" @bound="usbBound"/>
       <div v-if="error" class="banner error" role="alert">{{error}}</div><div v-if="notice" class="banner success" role="status">{{notice}}</div>
-      <p class="muted small">按实体左右臂选择串口，优先使用原厂左右串口绑定。</p>
-      <div class="device-grid leader-devices">
-        <section v-for="s in sides" :key="s" class="panel connection-card">
-          <div class="section-title"><h3>{{title(s)}}示教臂</h3><span class="pill">{{state.arms[s]?.connected?'串口已连接':'等待连接'}}</span></div>
-          <label v-if="!state.arms[s]?.connected">USB串口<select v-model="selected[s]" :disabled="busy||deviceLocked"><option value="">请选择设备</option><option v-for="d in inventory.devices" :key="d.id" :value="d.id">{{d.preferred_side ? d.path : d.node + ' · ' + d.id}}</option><option v-if="selected[s]&&!inventory.devices.some((d:Item)=>d.id===selected[s])" :value="selected[s]">{{selected[s]}}（未挂载）</option></select></label>
-          <p v-else class="muted small">{{jointRows(s).filter((j:Item)=>j.feedback_fresh).length}} / 7 轴有反馈 · 连接只查询，不自动使能或卸力。</p>
-          <div class="leader-actions"><button v-if="!state.arms[s]?.connected" :disabled="busy||!selected[s]||deviceLocked" @click="connect(s)">连接{{title(s)}}示教臂</button><button v-else class="secondary" :disabled="busy||deviceLocked" @click="action(()=>api('disconnect','POST',{side:s}),'已断开')">断开{{title(s)}}</button></div>
-          <p v-if="state.arms[s]?.error" class="error" role="alert">{{state.arms[s].error}}</p>
-          <details><summary>串口参数与卸力</summary><label>串口波特率<select v-model.number="baud[s]" :disabled="!!state.arms[s]||busy||deviceLocked"><option :value="921600">921600</option><option :value="460800">460800</option><option :value="115200">115200</option></select></label><button class="secondary" :disabled="busy||deviceLocked||state.arms[s]?.passive_only||!state.arms[s]?.confirmed||!state.arms[s]?.connected" @click="action(()=>api('release','POST',{side:s,confirm:true}),'失能请求已发送，以每轴状态反馈为准')">{{title(s)}}卸力</button></details>
-        </section>
-      </div>
+      <section class="panel leader-connections" aria-label="示教臂连接">
+       <div class="section-title"><h3>示教臂连接</h3><button type="button" class="secondary" :disabled="busy||usbBindingActive" @click="action(refresh,'设备列表已刷新')">刷新设备</button></div>
+       <div v-for="s in sides" :key="s" class="connection-row" :data-side="s">
+        <strong class="connection-arm">{{title(s)}}示教臂</strong>
+        <div class="connection-port"><select v-model="selected[s]" :aria-label="title(s)+' USB串口'" :disabled="busy||deviceLocked||!!state.arms[s]?.connected" @change="changePort(s)"><option value="">{{inventory.devices.length?'请选择串口':'未检测到串口设备'}}</option><option v-for="d in inventory.devices" :key="d.id" :value="d.id" :disabled="optionConflict(s,d)">{{portLabel(d)}}{{optionConflict(s,d)?' · 另一侧已选用':''}}</option><option v-if="selected[s]&&!findPort(inventory.devices,selected[s])" :value="selected[s]">{{selected[s]}}{{state.arms[s]?.connected?'（当前连接）':'（未检测到）'}}</option></select></div>
+        <div class="connection-state" role="status"><span class="connection-badge" :class="portStatus(s).tone">{{portStatus(s).label}}</span><small>{{portStatus(s).detail}}</small><small v-if="lockReason" class="lock-reason">{{lockReason}}</small></div>
+        <button type="button" class="connection-button" :class="{secondary:state.arms[s]?.connected}" :disabled="busy||deviceLocked||!state.arms[s]?.connected&&!!blocked(s)" :title="lockReason||(!state.arms[s]?.connected?blocked(s):'')" @click="connectionAction(s,!!state.arms[s]?.connected)">{{pendingPort?.side===s?(pendingPort.action==='connect'?'连接中…':'断开中…'):state.arms[s]?.connected?'断开'+title(s):'连接'+title(s)}}</button>
+       </div>
+       <div class="connection-tools">
+        <details><summary>串口高级参数</summary><div class="connection-advanced"><label v-for="s in sides" :key="s">{{title(s)}}波特率<select v-model.number="baud[s]" :aria-label="title(s)+'波特率'" @change="manualBaud[s]=true" :disabled="!!state.arms[s]?.connected||busy||deviceLocked"><option :value="921600">921600</option><option :value="460800">460800</option><option :value="115200">115200</option></select></label></div></details>
+        <details><summary>示教臂卸力</summary><p class="muted small">请先托稳示教臂，再手动卸力。状态以各轴反馈为准。</p><div class="release-actions"><button v-for="s in sides" :key="s" type="button" class="secondary" :disabled="busy||deviceLocked||state.arms[s]?.passive_only||!state.arms[s]?.confirmed||!state.arms[s]?.connected" @click="action(()=>api('release','POST',{side:s,confirm:true}),'失能请求已发送，以每轴状态反馈为准')">{{title(s)}}卸力</button></div></details>
+       </div>
+      </section>
       <section  class="panel calibration-board">
         <h3>手柄标定</h3>
         <div class="calibration-row">
@@ -130,4 +166,13 @@ onUnmounted(()=>{events?.close();clearInterval(timer)})
 .calibration-row p{margin:4px 0 0;max-width:46ch;color:#62716a;font-size:13px;line-height:1.55}
 .calibration-row button{justify-self:end;white-space:nowrap}
 @media(max-width:640px){.calibration-row{grid-template-columns:1fr;gap:10px;align-items:start}.calibration-row button{justify-self:start}}
+</style>
+
+<style scoped>
+.leader-connections{padding:16px 20px}.leader-connections>.section-title{margin-bottom:8px}.leader-connections>.section-title button{font-size:12px;padding:7px 12px}
+.connection-row{display:grid;grid-template-columns:90px minmax(180px,1fr) minmax(200px,1fr) 108px;gap:16px;align-items:center;padding:14px 0;border-top:1px solid #e6ece1}
+.connection-arm{font-size:14px;font-weight:500}.connection-port{min-width:0}.connection-port select{font-size:12px;padding:9px;width:100%;min-width:0}.connection-state{min-width:0;line-height:1.5}.connection-state small{display:block;color:#7b8780;font-size:11px;margin-top:4px;overflow-wrap:anywhere}
+.connection-badge{display:inline-block;font-size:12px;color:#6b7970}.connection-badge.ready{color:#287145}.connection-badge.waiting{color:#91631e}.connection-badge.error{color:#a64237}.connection-button{padding:9px 10px;font-size:12px;white-space:nowrap}.connection-tools{display:flex;align-items:start;gap:28px;border-top:1px solid #e6ece1;padding-top:8px}.connection-tools details{flex:1;min-width:0}.connection-tools summary{margin:0;font-size:12px}.connection-advanced{display:grid;grid-template-columns:1fr 1fr;gap:14px}.connection-advanced label{margin:12px 0 0}.connection-advanced select{font-size:12px;padding:8px}.release-actions{display:flex;gap:10px;flex-wrap:wrap}.release-actions button{font-size:12px;padding:8px 12px}.leader-status-strip .dot.offline{background:#a2aaa5}
+@media(max-width:1100px){.connection-row{grid-template-columns:80px minmax(140px,1fr) 100px;gap:8px 12px}.connection-state{grid-column:2/-1;grid-row:auto}.connection-button{grid-column:3;grid-row:1}.connection-row>.connection-arm,.connection-row>.connection-port{grid-row:1}}
+@media(max-width:600px){.leader-connections{padding:14px}.connection-row{grid-template-columns:minmax(0,1fr) auto}.connection-row>.connection-arm{grid-column:1/-1;grid-row:1}.connection-row>.connection-port{grid-column:1;grid-row:2}.connection-button{grid-column:2;grid-row:2}.connection-state{grid-column:1/-1;grid-row:3}.connection-tools{flex-direction:column;gap:12px}.connection-tools details{width:100%}}
 </style>

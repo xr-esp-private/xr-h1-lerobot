@@ -1,1 +1,1 @@
-{"name":"xr-h1-lerobot-web","private":true,"version":"0.2.4","type":"module","scripts":{"dev":"vite","build":"vue-tsc --noEmit && vite build"},"dependencies":{"vue":"3.5.13"},"devDependencies":{"@vitejs/plugin-vue":"5.2.3","vite":"6.1.0","typescript":"5.8.3","vue-tsc":"2.2.10"}}
+{"name":"xr-h1-lerobot-web","private":true,"version":"0.2.5","type":"module","scripts":{"dev":"vite","build":"vue-tsc --noEmit && vite build"},"dependencies":{"vue":"3.5.13"},"devDependencies":{"@vitejs/plugin-vue":"5.2.3","vite":"6.1.0","typescript":"5.8.3","vue-tsc":"2.2.10"}}

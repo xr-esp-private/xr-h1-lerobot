@@ -32,6 +32,10 @@ jobs:
         working-directory: frontend
         run: npm ci && npm run build
 
+      - name: Check workstation interface helpers
+        working-directory: frontend
+        run: node --experimental-strip-types --test tests/leader-connections.test.mjs tests/mjpeg.test.mjs
+
       - name: Check the clean release checkout
         run: |
           python -m pip install -e '.[test]'
@@ -56,7 +60,13 @@ jobs:
           else
             flags+=(--prerelease=false --latest=true)
           fi
-          notes="示教机安装包，支持单键交替左右示教臂、可配置的长按底盘运动键（默认不绑定），松键/断流零速和独立租约。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
+          notes="本版本优化示教工作台界面：
+          - 示教臂连接改为紧凑布局，优先选择已绑定串口，显示权限、占用、缺失设备及真实反馈状态；仍分别手动查询连接。
+          - 按键映射弹窗加宽，采集功能与整机运动双栏配置，取消恢复草稿，保存期间锁定配置。
+          - 手柄图直接标注实际功能与长按时长，跟随映射及状态高亮，标出底盘运动键；移除额外说明列表。
+          - 三路视频横排等高、可点击放大；缩短手柄握把和留白，保留按键标注字号。
+
+          保留已有单键交替左右示教臂、长按底盘控制、镜像下载校验和原目录升级回滚能力。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
 
           curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh | bash -s -- --tag ${GITHUB_REF_NAME}
 

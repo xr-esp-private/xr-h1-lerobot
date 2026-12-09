@@ -259,6 +259,7 @@ class HandheldCapture:
             mirrored_from = trajectory.get('demonstrated_side') if self.enabled and trajectory.get('mirrored') else None
             home_release = bool(self.linked_test and self.linked_test.get('home_release'))
             return {'enabled':self.enabled,'state':self.state,'error':self.error,'config':self.config,
+                'switching':self.switching,'worker_busy':self.worker_busy,
                 'job_id':self.job_id,'session_id':self.sid,'segment':self.last_segment,'saved_segments':self.count,'park_request_id':self.park_id,
                 'trajectory':({'recording':self.state=='ADJUSTING',
                     'points':{k:len(self._traj[k]) for k in ('left','right')} if self._traj else {'left':0,'right':0},

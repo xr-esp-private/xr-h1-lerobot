@@ -15,7 +15,7 @@
 
 ## USB示教与标定
 - entry: src/xr_lerobot/leader/{reader,transport,native,handheld,calibration,mapping,homing}.py；leader_api.py。
-- data: 六电机+手持ADC/JOY；固定查询白名单；按键/夹爪标定。
+- data: 六电机+手持ADC/JOY；固定查询白名单；按键/夹爪标定。frontend/src/leader-connections.ts负责已绑定选口、同设备别名排重与连接/反馈状态展示。
 - native: tools/native/leader_core.cpp；vendor/xr_arm_reference；安装编译至var/native。
 - mapping: leader/serial_binding.py与frontend/src/LeaderUsbBinding.vue工作台顶部插拔向导；tools/map_leader_serial.py独立CLI；tools/{install_usb_mapping,leader_usb_helper}.py固定root socket助手；docs/leader-serial-mapping.md。
 
@@ -48,7 +48,7 @@
 ## 网页
 - entry: frontend/src/App.vue；LeaderPage.vue；HandheldCapturePanel.vue；PolicyRunPanel.vue；PolicyRunMonitor.vue。
 - data: 固定本机导航、录制/训练/模型状态，ExportTaskPanel.vue与export-tasks.ts管理本机导出。
-- shared: RecordGroup、DatasetBatchDelete、dataset-batch/time、CameraMjpeg、mjpeg、training-metrics。
+- shared: GripDiagram.vue（图内按键标注/高亮，旧标定图兼容）；RecordGroup、DatasetBatchDelete、dataset-batch/time、CameraMjpeg、mjpeg、training-metrics。
 
 ## 当前文档与验证
 - docs: docs/README.md；架构/配置/示教/USB/训练/排查/发布各独立现行手册。
