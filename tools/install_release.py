@@ -2,12 +2,15 @@
 import argparse
 import fcntl
 import getpass
+import grp
 import json
 import os
 import pwd
 from pathlib import Path
 import shutil
 import signal
+import stat
+import re
 import subprocess
 import sys
 import tempfile
@@ -282,7 +285,77 @@ def install(package, dest, python, no_service=False, service=None, health=wait_h
 HELPER_FILES = ('/usr/local/lib/xr-leader-usb/leader_usb_helper.py',
                 '/usr/local/lib/xr-leader-usb/map_leader_serial.py',
                 '/etc/systemd/system/xr-leader-usb.socket',
-                '/etc/systemd/system/xr-leader-usb@.service')
+                '/etc/systemd/system/xr-leader-usb@.service',
+                '/etc/udev/rules.d/99-z-xr-leader-permissions.rules',
+                '/etc/udev/rules.d/99-z-xr-audio-permissions.rules')
+
+
+
+def _permissions_snapshot(user_name, sys_root, dev_root, group_name, pattern, usb_ids):
+    user = pwd.getpwnam(user_name or os.environ['SUDO_USER'])
+    if user.pw_uid <= 0:
+        raise ValueError('权限快照需要普通网页用户')
+    group = grp.getgrnam(group_name)
+    nodes = []
+    for entry in sys_root.glob('*'):
+        if not re.fullmatch(pattern, entry.name):
+            continue
+        device = (entry/'device').resolve() if group_name=='dialout' else entry.resolve()
+        try:
+            usb = next((p for p in (device, *device.parents) if (p/'idVendor').is_file()), None)
+            if usb is None or ((usb/'idVendor').read_text().strip(),
+                               (usb/'idProduct').read_text().strip()) != usb_ids:
+                continue
+            node = (dev_root/entry.name).lstat()
+            if stat.S_ISCHR(node.st_mode):
+                nodes.append(dict(name=entry.name, inode=node.st_ino, rdev=node.st_rdev,
+                                  uid=node.st_uid, gid=node.st_gid, mode=stat.S_IMODE(node.st_mode)))
+        except FileNotFoundError:
+            continue
+    return dict(user=user.pw_name, uid=user.pw_uid,
+                **{group_name+'_member':user.pw_gid==group.gr_gid or user.pw_name in group.gr_mem}, nodes=nodes)
+
+
+def _restore_permissions(saved, dev_root, group_name, pattern):
+    user = pwd.getpwnam(saved['user'])
+    if user.pw_uid != saved['uid'] or user.pw_uid <= 0:
+        raise ValueError('网页用户身份已变化，未回滚设备权限')
+    group = grp.getgrnam(group_name)
+    if not saved[group_name+'_member'] and user.pw_name in group.gr_mem:
+        run(['gpasswd','-d',user.pw_name,group_name])
+    for old in saved['nodes']:
+        if not re.fullmatch(pattern, old['name']):
+            raise ValueError('无效设备权限快照')
+        node = dev_root/old['name']
+        try:
+            current = node.lstat()
+            # Never apply a stale snapshot to a device replugged or replaced later.
+            if (stat.S_ISCHR(current.st_mode) and current.st_ino==old['inode']
+                    and current.st_rdev==old['rdev']):
+                os.chown(node,old['uid'],old['gid'],follow_symlinks=False)
+                os.chmod(node,old['mode'],follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+
+
+
+AUDIO_NODE = r'(?:controlC\d+|pcmC\d+D\d+[pc]|hwC\d+D\d+|midiC\d+D\d+)'
+
+
+def serial_permissions_snapshot(user_name=None, sys_tty=Path('/sys/class/tty'), dev_root=Path('/dev')):
+    return _permissions_snapshot(user_name, sys_tty, dev_root, 'dialout', r'tty(?:ACM|USB)\d+', ('2e88','4603'))
+
+
+def audio_permissions_snapshot(user_name=None, sys_sound=Path('/sys/class/sound'), dev_root=Path('/dev/snd')):
+    return _permissions_snapshot(user_name, sys_sound, dev_root, 'audio', AUDIO_NODE, ('5852','7103'))
+
+
+def restore_serial_permissions(saved, dev_root=Path('/dev')):
+    _restore_permissions(saved, dev_root, 'dialout', r'tty(?:ACM|USB)\d+')
+
+
+def restore_audio_permissions(saved, dev_root=Path('/dev/snd')):
+    _restore_permissions(saved, dev_root, 'audio', AUDIO_NODE)
 
 
 def helper_state(token, restore=False, backup_root=Path('/var/lib/xr-leader-usb-backups')):
@@ -291,7 +364,8 @@ def helper_state(token, restore=False, backup_root=Path('/var/lib/xr-leader-usb-
     folder = backup_root/token
     if not restore:
         folder.mkdir(parents=True,mode=0o700)
-        states = {}
+        states = {'serial_permissions':serial_permissions_snapshot(),
+                  'audio_permissions':audio_permissions_snapshot()}
         for action in ('is-active','is-enabled'):
             states[action] = subprocess.run(['systemctl',action,'xr-leader-usb.socket'],capture_output=True).returncode==0
         for i,name in enumerate(HELPER_FILES):
@@ -305,9 +379,16 @@ def helper_state(token, restore=False, backup_root=Path('/var/lib/xr-leader-usb-
         subprocess.run(['systemctl','disable','xr-leader-usb.socket'],capture_output=True)
         for i,name in enumerate(HELPER_FILES):
             p=Path(name)
+            if name not in states:
+                continue  # Older snapshots predate newly introduced system files.
             if states[name]:
                 p.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(folder/str(i),p);os.chown(p,0,0)
             elif p.exists(): p.unlink()
+        if 'serial_permissions' in states:
+            restore_serial_permissions(states['serial_permissions'])
+        if 'audio_permissions' in states:
+            restore_audio_permissions(states['audio_permissions'])
+        run(['udevadm','control','--reload-rules'])
         run(['systemctl','daemon-reload'])
         if states['is-enabled']: run(['systemctl','enable','xr-leader-usb.socket'])
         if states['is-active']: run(['systemctl','start','xr-leader-usb.socket'])

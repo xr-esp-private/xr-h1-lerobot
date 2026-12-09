@@ -5,6 +5,7 @@
 ## 安装、配置与发布
 - entry: install.sh（镜像测速/切换/官方摘要校验）；tools/install_release.py（停服/快照/原目录切换/健康检查/回滚）；tools/{setup,install_ml,service}.py；configuration.py。
 - data: config/default.json→config/local.json；官方~/.venvs/h1-lerobot；用户服务xr-lerobot。
+- permissions: tools/install_usb_mapping.py自动授予dialout/audio组和指定示教USB/声卡设备权限，install_release.py快照/回滚规则、成员资格和原节点权限。
 - release: .github/workflows/release.yml→tools/build_release.py白名单包；release.json记录标签与提交。
 - docs: DEPLOY.md；docs/configuration.md；docs/releases.md。
 
@@ -26,8 +27,9 @@
 
 ## 原厂有线ROS
 - entry: ros_transport.py；wired_teleop.py；wired_teleop_api.py；tools/ros/{teleop_ros_worker,wired_position,wired_samples,camera_worker}.*。
+- network: wired_network.py选择可达物理有线链路；默认auto，支持手动。RosTransport周期重选，CameraFeed共享selected_network并释放旧订阅。
 - data: Zenoh域0，绑定有线端点10.42.0.2:7447；IPC、关节/相机、位置发布记录和控制权。
-- base: tools/ros/wired_base.py独立/cmd_vel速度租约；handheld_base.py独立按键续租，松键/断流补零，不进入手臂action。
+- base: BaseControlPanel.vue只读测试/手动启用，映射统一在HandheldCapturePanel.vue原弹窗；/leader/base-control→handheld_base.py独立按键续租，独立测试不依赖示教会话；采集使用每轮默认关闭的motion_buttons_enabled，经/motion-buttons显式授权，test/capture作用域隔离。tools/ros/wired_base.py按用户要求直接/cmd_vel发布（无来源/订阅计数门禁），独立速度租约，USB身份/ROS代次变化取消启用，松键/断流补零，不进入手臂action。
 - boundary: 不生成CycloneDDS XML，不启动旧签名DDS target/ACK和配对探针。原厂位置流无速度前馈；上一消费目标步差而非实测角窗口，见docs/wired-follow-timing.md。
 
 ## 执行与策略调度

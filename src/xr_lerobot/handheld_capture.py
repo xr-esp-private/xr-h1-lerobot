@@ -15,7 +15,7 @@ from .leader.mapping import held_names, is_control_frame_skew, LeaderFrameSkew, 
 from .action_adapter import JOINT_NAMES, finite
 from . import capture_pose
 from .capture_scope import active_side, sides as capture_sides, capture_positions, work_environment
-from .handheld_buttons import binding, motion_config, unique_bindings
+from .handheld_buttons import binding, motion_config, unique_bindings, DEFAULT_BUTTON_CALIBRATION
 from .handheld_base import HandheldBase
 from .policy_schema import feedback as gripper_feedback
 from .work_trajectory import (safe_home_trajectory, playback_trajectory, PREPARATION_VELOCITY,
@@ -52,7 +52,7 @@ class ButtonEdges:
 class HandheldCapture:
     def __init__(self,p,voice=None,target_factory=capture_target):
         self.p=p;self.leader=p.leader;self.voice=voice or CaptureVoice(p.root);self.target_factory=target_factory
-        self.lock=threading.RLock();self.enabled=False;self.state='DISABLED';self.error=None
+        self.lock=threading.RLock();self.enabled=False;self.motion_buttons_enabled=False;self.motion_buttons_epoch=0;self.state='DISABLED';self.error=None
         self.config=p.db.get('leader','handheld-capture') or {};self.token=None;self.job_id=None;self.sid=None;self.target=None
         self.buttons=ButtonEdges();self.commands=queue.Queue(maxsize=8);self.shutdown=threading.Event();self.threads=[]
         self._channel={'holding':True,'generation':0,'position_rad':[0.]*14};self.last_segment=None;self.count=0
@@ -69,14 +69,20 @@ class HandheldCapture:
         self.base_motion=HandheldBase(self)
         self.work_pose_ready=False;self.switching=False;self._work_grippers=None
         self.segments=[]
-        self.button_calibration=None
+        self.button_calibration=copy.deepcopy(DEFAULT_BUTTON_CALIBRATION)
+        self.button_calibration_source='default'
         try:
             data=json.loads((p.var/'handheld-button-calibration.json').read_text())
-            if all(isinstance(data.get(side),dict) and sorted(data[side])==sorted(BUTTON_DIRECTIONS)
-                   and len({data[side][d] for d in BUTTON_DIRECTIONS})==5
+            if isinstance(data,dict) and all(isinstance(data.get(side),dict) and sorted(data[side])==sorted(BUTTON_DIRECTIONS)
                    and all(type(data[side][d]) is int and 0<=data[side][d]<5 for d in BUTTON_DIRECTIONS)
-                   for side in ('left','right')):self.button_calibration=data
-        except (OSError,ValueError):pass
+                   and len({data[side][d] for d in BUTTON_DIRECTIONS})==5
+                   for side in ('left','right')):
+                self.button_calibration=data;self.button_calibration_source='saved'
+            else:
+                self.button_calibration=None;self.button_calibration_source='invalid'
+        except FileNotFoundError:pass
+        except (OSError,ValueError):
+            self.button_calibration=None;self.button_calibration_source='invalid'
 
     def channel(self):
         with self.lock:
@@ -258,7 +264,7 @@ class HandheldCapture:
             trajectory = (self.round_pose or {}).get('return_trajectory') or {}
             mirrored_from = trajectory.get('demonstrated_side') if self.enabled and trajectory.get('mirrored') else None
             home_release = bool(self.linked_test and self.linked_test.get('home_release'))
-            return {'enabled':self.enabled,'state':self.state,'error':self.error,'config':self.config,
+            return {'enabled':self.enabled,'motion_buttons_enabled':bool(self.enabled and self.motion_buttons_enabled),'state':self.state,'error':self.error,'config':self.config,
                 'switching':self.switching,'worker_busy':self.worker_busy,
                 'job_id':self.job_id,'session_id':self.sid,'segment':self.last_segment,'saved_segments':self.count,'park_request_id':self.park_id,
                 'trajectory':({'recording':self.state=='ADJUSTING',
@@ -273,47 +279,50 @@ class HandheldCapture:
                                    'direction':self.linked_test['direction'] if self.linked_test and not home_release else None},
                 'home_release':{'active':home_release,'result':self.home_release_result,'error':self.home_release_error},
                 'unpower':{'busy':self.unpower_busy,'error':self.unpower_error},
-                'button_calibration':self.button_calibration,'base_motion':self.base_motion.public()}
+                'button_calibration':self.button_calibration,'button_calibration_source':self.button_calibration_source,'base_motion':self.base_motion.public()}
 
     def start_threads(self):
         for name,fn in (('capture-buttons',self.monitor),('capture-actions',self.work),('capture-base',self.base_motion.monitor)):
             t=threading.Thread(target=fn,daemon=True,name=name);self.threads.append(t);t.start()
 
     def configure(self,body:dict):
-        # 2026-10-29 用户要求:受力保持(如仅示教臂测试后)不得拦截配置/启用
-        if self.enabled or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改配置')
-        task=body.get('task');cameras=body.get('cameras');target=body.get('target_device_id')
-        if not isinstance(task,str) or not 1<=len(task)<=500:raise ValueError('请填写采集名称')
-        if not isinstance(cameras,list) or not 1<=len(cameras)<=3 or len(set(cameras))!=len(cameras) or any(c not in ('left','right','head') for c in cameras):raise ValueError('相机配置错误')
-        validate_target(self.p,target)
-        buttons={}
-        for name in ('start','stop','save'):
-            b=body.get(name,{})
-            if name=='save' and not b:continue
-            if b.get('side') not in ('left','right') or type(b.get('bit')) is not int or not 0<=b['bit']<5 or type(b.get('active_high',True)) is not bool:raise ValueError('请指定有效手柄按键')
-            buttons[name]={'side':b['side'],'bit':b['bit'],'active_high':b.get('active_high',True)}
-        single_side=bool(body.get('single_side',False));toggle=None
-        side=active_side(body.get('active_side'))
-        if side!='both' or direct_enabled(self.p):single_side=True
-        t=body.get('toggle')
-        if t is not None:
-            toggle=binding(t,'单条示教切换',legacy_side='left')
-        elif single_side:raise ValueError('请指定单条示教切换按键')
-        motion=motion_config(body.get('base_motion',self.config.get('base_motion')))
-        unique_bindings(buttons,toggle,motion)
-        gravity_comp=body.get('gravity_compensation', self.config.get('gravity_compensation', False))
-        if type(gravity_comp) is not bool:raise ValueError('零重力模式参数错误')
-        self.config={'task':task,'cameras':cameras,'target_device_id':target,'active_side':side,**buttons,
-            **({'toggle':toggle} if toggle else {}),**({'single_side':True} if single_side else {}),
-            **({'gravity_compensation':True} if gravity_comp else {}),'base_motion':motion}
-        self.p.db.put('leader','handheld-capture',self.config)
-        return self.status()
+        with self.lock, self.base_motion.lock:
+            # 2026-10-29 用户要求:受力保持(如仅示教臂测试后)不得拦截配置/启用
+            if self.base_motion.enabled:raise ValueError('请先关闭底盘控制再修改映射')
+            if self.enabled or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改配置')
+            task=body.get('task');cameras=body.get('cameras');target=body.get('target_device_id')
+            if not isinstance(task,str) or not 1<=len(task)<=500:raise ValueError('请填写采集名称')
+            if not isinstance(cameras,list) or not 1<=len(cameras)<=3 or len(set(cameras))!=len(cameras) or any(c not in ('left','right','head') for c in cameras):raise ValueError('相机配置错误')
+            validate_target(self.p,target)
+            buttons={}
+            for name in ('start','stop','save'):
+                b=body.get(name,{})
+                if name=='save' and not b:continue
+                if b.get('side') not in ('left','right') or type(b.get('bit')) is not int or not 0<=b['bit']<5 or type(b.get('active_high',True)) is not bool:raise ValueError('请指定有效手柄按键')
+                buttons[name]={'side':b['side'],'bit':b['bit'],'active_high':b.get('active_high',True)}
+            single_side=bool(body.get('single_side',False));toggle=None
+            side=active_side(body.get('active_side'))
+            if side!='both' or direct_enabled(self.p):single_side=True
+            t=body.get('toggle')
+            if t is not None:
+                toggle=binding(t,'单条示教切换',legacy_side='left')
+            elif single_side:raise ValueError('请指定单条示教切换按键')
+            motion=motion_config(body.get('base_motion',self.config.get('base_motion')))
+            unique_bindings(buttons,toggle,motion)
+            gravity_comp=body.get('gravity_compensation', self.config.get('gravity_compensation', False))
+            if type(gravity_comp) is not bool:raise ValueError('零重力模式参数错误')
+            self.config={'task':task,'cameras':cameras,'target_device_id':target,'active_side':side,**buttons,
+                **({'toggle':toggle} if toggle else {}),**({'single_side':True} if single_side else {}),
+                **({'gravity_compensation':True} if gravity_comp else {}),'base_motion':motion}
+            self.p.db.put('leader','handheld-capture',self.config)
+            return self.status()
 
     def get_button_calibration(self):
         """方向键标定：上/下/左/右/中 -> 按键bit（前端示意与绑定用它落位）。"""
-        return {'calibration':self.button_calibration}
+        return {'calibration':self.button_calibration,'source':self.button_calibration_source}
 
     def save_button_calibration(self,body:dict):
+        if self.base_motion.enabled:raise ValueError('请先关闭底盘控制再标定按键')
         data={}
         for side in ('left','right'):
             entry=body.get(side)
@@ -325,8 +334,8 @@ class HandheldCapture:
                 mapping[d]=bit
             if len(set(mapping.values()))!=5:raise ValueError('同一侧有两个方向标到了同一个按键，请重新标定该侧')
             data[side]=mapping
-        self.button_calibration=data
         atomic_json(self.p.var/'handheld-button-calibration.json',data)
+        self.button_calibration=data;self.button_calibration_source='saved'
         return self.get_button_calibration()
 
     def button_map(self):
@@ -338,20 +347,21 @@ class HandheldCapture:
                 'single_side':bool(c.get('single_side')),'base_motion':motion_config(c.get('base_motion'))}
 
     def configure_buttons(self,body:dict):
-        """独立按键映射配置：一次配好全部功能键，采集流程直接绑定使用。"""
-        if self.enabled or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改按键')
-        for name in ('start','stop','save'):
-            b=body.get(name)
-            if not isinstance(b,dict) or b.get('side') not in ('left','right') or type(b.get('bit')) is not int:
-                raise ValueError('请完整配置开始/结束/记录三个按键')
-        merged={k:self.config.get(k) for k in ('task','cameras','target_device_id')}
-        merged.update({k:body[k] for k in ('start','stop','save')})
-        if body.get('toggle') is not None:merged['toggle']=body['toggle']
-        merged['single_side']=bool(body.get('single_side',self.config.get('single_side',False)))
-        merged['active_side']=body.get('active_side',self.config.get('active_side','both'))
-        merged['base_motion']=body.get('base_motion',self.config.get('base_motion'))
-        merged['gravity_compensation']=self.config.get('gravity_compensation',False)
-        return self.configure(merged)
+        with self.lock, self.base_motion.lock:
+            """独立按键映射配置：一次配好全部功能键，采集流程直接绑定使用。"""
+            if self.enabled or self.state=='SAVING_POSE':raise ValueError('请先结束本轮采集或姿态记录后修改按键')
+            for name in ('start','stop','save'):
+                b=body.get(name)
+                if not isinstance(b,dict) or b.get('side') not in ('left','right') or type(b.get('bit')) is not int:
+                    raise ValueError('请完整配置开始/结束/记录三个按键')
+            merged={k:self.config.get(k) for k in ('task','cameras','target_device_id')}
+            merged.update({k:body[k] for k in ('start','stop','save')})
+            if body.get('toggle') is not None:merged['toggle']=body['toggle']
+            merged['single_side']=bool(body.get('single_side',self.config.get('single_side',False)))
+            merged['active_side']=body.get('active_side',self.config.get('active_side','both'))
+            merged['base_motion']=body.get('base_motion',self.config.get('base_motion'))
+            merged['gravity_compensation']=self.config.get('gravity_compensation',False)
+            return self.configure(merged)
 
     def _sanitize_pose_trajectory(self,pose):
         """2026-11-04 用户定稿:同一作业姿态应可跨模式复用——切换单臂/双臂
@@ -397,6 +407,8 @@ class HandheldCapture:
             if body.get('confirm') is not True or body.get('supported') is not True:raise ValueError('请确认已托住示教臂、运动区域已让开且已试听声音')
             if not self.config:raise ValueError('请先设置任务和按键')
             if type(body.get('setup_pose',False)) is not bool:raise ValueError('调姿模式参数错误')
+            if type(body.get('motion_buttons_enabled',False)) is not bool:raise ValueError('运动按键启用参数错误')
+            motion_allowed=body.get('motion_buttons_enabled',False)
             setting_pose=body.get('setup_pose',False)
             if 'direction' in body:raise ValueError('请使用独立的联动轨迹测试入口')
             pose=None if setting_pose else copy.deepcopy(capture_pose.validate(self.start_pose,self.leader,self.config['target_device_id']))
@@ -409,6 +421,7 @@ class HandheldCapture:
             if getattr(self.leader,'following',None):raise ValueError("跟随中请先停止，再开始本轮")
             if getattr(self.leader,'recording',None):raise ValueError("录制中请先保存或废弃片段")
             if not self.voice.status()['available']:raise ValueError('语音提醒未就绪，请先试听')
+            self.base_motion.set_enabled({'enabled':False})
             self.token=uuid.uuid4().hex;self.buttons=ButtonEdges();self.error=None;self.job_id=None;self.sid=None;self.last_segment=None;self.count=0
             self._sides_held={'left':True,'right':True};self._side_parked={'left':None,'right':None}
             self._native_source=False
@@ -416,8 +429,36 @@ class HandheldCapture:
             self.work_pose_ready=False;self._work_grippers=None
             self.segments=[]
             self.home_release_result = self.home_release_error = None
-            self.enabled=True;self.state='PREPARING';self.commands.put_nowait(('prepare',self.token))
+            self.motion_buttons_enabled=motion_allowed
+            self.enabled=True;self.state='PREPARING'
+            try:
+                if motion_allowed:self.base_motion._set_enabled({'enabled':True},mode='capture')
+                self.commands.put_nowait(('prepare',self.token))
+            except Exception:
+                self.enabled=False;self.motion_buttons_enabled=False;self.state='DISABLED'
+                self.base_motion.disarm();raise
         return self.status()
+
+    def set_motion_buttons(self, body:dict):
+        if type(body.get('enabled')) is not bool:raise ValueError('请明确启用或关闭运动按键')
+        with self.lock:
+            if not self.enabled or self.linked_test is not None:raise ValueError('请先启用本轮采集')
+            token=self.token
+            self.motion_buttons_epoch+=1
+            epoch=self.motion_buttons_epoch
+            self.motion_buttons_enabled=body['enabled']
+            if not body['enabled']:
+                self.base_motion.set_enabled({'enabled':False})
+                return self.status()
+        try:self.base_motion._set_enabled({'enabled':True},mode='capture')
+        except Exception:
+            with self.lock:
+                if token==self.token and epoch==self.motion_buttons_epoch:self.motion_buttons_enabled=False
+            raise
+        with self.lock:
+            if not self.current(token):
+                raise ValueError('本轮采集已结束')
+            return self.status()
 
     def command(self,action):
         if self.linked_test is not None:raise ValueError('轨迹测试期间只能停止测试')
@@ -758,6 +799,8 @@ class HandheldCapture:
             if any(len(trajectory.get(arm) or []) < 2 for arm in ('left','right')) or self._stationary_trajectory(
                     {arm:trajectory[arm] for arm in sides}):
                 raise ValueError('当前方向没有可用的示教轨迹，请重新记录')
+            self.base_motion.set_enabled({'enabled':False})
+            self.motion_buttons_enabled=False
             self.linked_test = {'direction':direction,'target_device_id':did,'active_side':side,
                                 'single_side':True,'home_release':home_release}
             if home_release:
@@ -1676,7 +1719,7 @@ class HandheldCapture:
         return playback_trajectory(safe_home_trajectory(trajectory,robot['position_rad'],velocity))
 
     def close(self):
-        self.enabled=False;self.shutdown.set();self.base_motion.stop();self.voice.interrupt()
+        self.enabled=False;self.shutdown.set();self.base_motion.disarm();self.voice.interrupt()
         if self.job_id in self.p.stops:self.p.stops[self.job_id].set()
         for t in self.threads:t.join(timeout=2)
         if self.target:self.target.close()
@@ -1687,9 +1730,14 @@ def register(app,p,trainer):
     from fastapi import Depends
     prefix='/api/v1/leader/handheld-capture'
     def route(method,path,fn):getattr(app,method)(prefix+path,dependencies=[Depends(trainer)])(fn)
+    base_prefix='/api/v1/leader/base-control'
+    app.get(base_prefix,dependencies=[Depends(trainer)])(lambda:c.base_motion.public())
+    app.post(base_prefix+'/configure',dependencies=[Depends(trainer)])(c.base_motion.configure)
+    app.post(base_prefix+'/enable',dependencies=[Depends(trainer)])(c.base_motion.set_enabled)
     route('get','',lambda:c.status())
     route('get','/button-map',lambda:c.button_map())
     route('post','/button-map',c.configure_buttons)
+    route('post','/motion-buttons',c.set_motion_buttons)
     route('get','/button-calibration',lambda:c.get_button_calibration())
     route('post','/button-calibration',c.save_button_calibration)
     route('post','/start-pose',c.save_pose)

@@ -21,7 +21,7 @@ def commands(root=ROOT, python=None, device="auto"):
 def main():
     parser = argparse.ArgumentParser(description="安装单机有线示教与训练平台")
     parser.add_argument("--host", help="网页显示的本机 IPv4 地址")
-    parser.add_argument("--interface", help="连接原厂整机的有线网卡")
+    parser.add_argument("--interface", help="连接原厂整机的有线网卡，auto 自动检测（默认）")
     parser.add_argument("--device", default=None, choices=("auto", "cpu", "cuda"))
     parser.add_argument("--skip-ui", action="store_true")
     parser.add_argument("--dry-run", action="store_true")

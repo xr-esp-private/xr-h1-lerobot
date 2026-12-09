@@ -64,6 +64,7 @@ class CameraFeed:
         self.failed = False
         self.retry_at = 0.
         self.last_observation_at = None
+        self.network = None
 
     def expire_observation(self):
         """Release an idle read-only subscriber without interrupting execution/recording."""
@@ -77,6 +78,11 @@ class CameraFeed:
     @property
     def ready(self):
         with self.lock:
+            transport = getattr(self.p, 'ros_transport', None)
+            if (self.wired and self.proc and hasattr(transport, 'selected_network')
+                    and self.network != transport.selected_network):
+                self.close()
+                return False
             return bool(self.proc and self.proc.poll() is None and self.ipc)
 
     def start(self):
@@ -96,7 +102,15 @@ class CameraFeed:
             env.pop("ROS_LOCALHOST_ONLY", None)
             if self.wired:
                 from .ros_transport import wired_ros_environment
-                env = wired_ros_environment(self.p.config, env)
+                transport = getattr(self.p, 'ros_transport', None)
+                network = getattr(transport, 'selected_network', None)
+                if hasattr(transport, 'selected_network') and network is None:
+                    return False
+                try:
+                    env = wired_ros_environment(self.p.config, env, lan=network.lan if network else None)
+                except ValueError:
+                    return False
+                self.network = network
             parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             self.ipc = parent
             try:
@@ -192,6 +206,7 @@ class CameraFeed:
 
     def close(self):
         with self.lock:
+            self.network = None
             if self.proc:
                 self.proc.terminate()
                 try:

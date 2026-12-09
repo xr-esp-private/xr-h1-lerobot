@@ -82,11 +82,10 @@ def test_direct_wired_transport_does_not_use_legacy_discovery(monkeypatch, tmp_p
                                                "ros_teleop_domain": 81})
     transport = RosTransport(p)
 
-    def current_lan(interface, preferred_host):
-        assert (interface, preferred_host) == ("enp2s0", "10.42.0.1")
-        return Lan(interface, ipaddress.IPv4Interface("10.42.0.1/24"))
+    def resolve(config):
+        return Lan("enp2s0", ipaddress.IPv4Interface("10.42.0.1/24"))
 
-    monkeypatch.setattr("xr_lerobot.ros_transport.current_lan", current_lan)
+    monkeypatch.setattr("xr_lerobot.ros_transport.resolve_wired_lan", resolve)
     transport.current = SimpleNamespace(ready=True, failed=False, generation=3,
                                         network=transport._network(),
                                         process=SimpleNamespace(pid=123, poll=lambda: None))

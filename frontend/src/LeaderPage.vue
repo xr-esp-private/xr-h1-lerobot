@@ -3,6 +3,7 @@ import {computed,nextTick,onMounted,onUnmounted,ref} from 'vue'
 import Modal from './Modal.vue'
 import {jointDisplay} from './joint-display'
 import HandheldCapturePanel from './HandheldCapturePanel.vue'
+import BaseControlPanel from './BaseControlPanel.vue'
 import HandheldButtonCalibration from './HandheldButtonCalibration.vue'
 import GripperCalibration from './GripperCalibration.vue'
 import LeaderUsbBinding from './LeaderUsbBinding.vue'
@@ -14,7 +15,8 @@ const props=defineProps<{view:'workspace'|'diagnostics'}>()
 const wiredLink = ref<Item|null>(null)
 const wiredPeers = computed(() => wiredLink.value?.enabled ? [wiredLink.value] : [])
 const wiredCaptureLocked = ref(false), showButtonCalibration = ref(false), showGripperCalibration = ref(false)
-const usbBindingActive=ref(false)
+const usbBindingActive=ref(false),baseMotionLocked=ref(false),buttonCalibrationSource=ref('')
+const capturePanel=ref<InstanceType<typeof HandheldCapturePanel>|null>(null)
 const state=ref<Item>({joints:[],arms:{}}), inventory=ref<Inventory>({devices:[],config:{}}), calibration=ref<Item>({draft:{joints:{}},history:[],semantics:{}})
 const mapping=ref<Item>({joints:[]}), error=ref(''), notice=ref(''), busy=ref(false), streamStatus=ref('连接中')
 const selected=ref<Record<string,string>>({left:'',right:''}), baud=ref<Record<string,number>>({left:921600,right:921600})
@@ -120,22 +122,27 @@ onUnmounted(()=>{events?.close();clearInterval(timer)})
         <details><summary>示教臂卸力</summary><p class="muted small">请先托稳示教臂，再手动卸力。状态以各轴反馈为准。</p><div class="release-actions"><button v-for="s in sides" :key="s" type="button" class="secondary" :disabled="busy||deviceLocked||state.arms[s]?.passive_only||!state.arms[s]?.confirmed||!state.arms[s]?.connected" @click="action(()=>api('release','POST',{side:s,confirm:true}),'失能请求已发送，以每轴状态反馈为准')">{{title(s)}}卸力</button></div></details>
        </div>
       </section>
-      <section  class="panel calibration-board">
-        <h3>手柄标定</h3>
+      <section v-if="!usbBindingActive" class="panel calibration-board" aria-labelledby="teaching-tools-title">
+        <div class="section-title"><h3 id="teaching-tools-title">示教标定与运动测试</h3></div>
         <div class="calibration-row">
-          <div><strong>按键</strong><p>录制、急停、保存这些开关。按示意图逐个按下。</p></div>
-          <button type="button" class="secondary" :disabled="wiredCaptureLocked||busy" @click="showButtonCalibration=true">按键标定</button>
+          <div><strong>按键标定 <small class="calibration-source">{{buttonCalibrationSource==='default'?'默认键位 · 可直接使用':buttonCalibrationSource==='saved'?'已保存标定':'待核对'}}</small></strong><p>开始、结束保存、记录姿态等功能键，按示意图逐个核对。</p></div>
+          <button type="button" class="secondary" :disabled="wiredCaptureLocked||baseMotionLocked||busy" @click="showButtonCalibration=true">按键标定</button>
+        </div>
+        <div class="calibration-row">
+          <div><strong>按键映射配置</strong><p>按已标定方向分配采集与底盘功能键。</p></div>
+          <button type="button" class="secondary" :disabled="wiredCaptureLocked||baseMotionLocked||busy" @click="capturePanel?.openMapping()">按键映射配置…</button>
         </div>
         <div class="calibration-row">
           <div><strong>夹爪张合</strong><p>松开和按到底各采一次。只记录读数，不带动爪子。</p></div>
-          <button type="button" class="secondary" :disabled="wiredCaptureLocked||busy" @click="showGripperCalibration=true">张合标定</button>
+          <button type="button" class="secondary" :disabled="wiredCaptureLocked||baseMotionLocked||busy" @click="showGripperCalibration=true">张合标定</button>
         </div>
+        <BaseControlPanel embedded :state="state" @enabled="baseMotionLocked=$event"/>
         <HandheldButtonCalibration v-if="showButtonCalibration&&view==='workspace'" :state="state" @saved="showButtonCalibration=false" @close="showButtonCalibration=false"/>
         <Modal v-if="showGripperCalibration&&view==='workspace'" title="夹爪张合标定" @close="showGripperCalibration=false"><GripperCalibration :state="state"/></Modal>
       </section>
 
     </div>
-    <HandheldCapturePanel  v-show="view==='workspace'&&!usbBindingActive" :state="state" :peers="wiredPeers" wired-only @enabled="wiredCaptureLocked=$event" @data="$emit('data',$event)"/>
+    <HandheldCapturePanel ref="capturePanel" v-show="view==='workspace'&&!usbBindingActive" :state="state" :peers="wiredPeers" wired-only @enabled="wiredCaptureLocked=$event" @calibration="buttonCalibrationSource=$event" @data="$emit('data',$event)"/>
 
 
     <div v-show="view==='diagnostics'"><section class="panel"><div class="section-title"><h3>示教输入诊断</h3><span>{{streamStatus}} · {{validAxes}} / 14 维有效采集输入</span></div>
@@ -162,7 +169,7 @@ onUnmounted(()=>{events?.close();clearInterval(timer)})
 .calibration-board{margin-top:20px}.calibration-board>h3{margin-bottom:4px}
 .calibration-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:28px;align-items:center;padding:16px 0;border-top:1px solid #e6ece1}
 .calibration-row:first-of-type{border-top:0;padding-top:10px}
-.calibration-row strong{display:block;font-size:15px;font-weight:500}
+.calibration-source{font-size:11px;font-weight:400;color:#7b8780;margin-left:10px}.calibration-row strong{display:block;font-size:15px;font-weight:500}
 .calibration-row p{margin:4px 0 0;max-width:46ch;color:#62716a;font-size:13px;line-height:1.55}
 .calibration-row button{justify-self:end;white-space:nowrap}
 @media(max-width:640px){.calibration-row{grid-template-columns:1fr;gap:10px;align-items:start}.calibration-row button{justify-self:start}}

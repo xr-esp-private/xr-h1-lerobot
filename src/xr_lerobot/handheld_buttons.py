@@ -6,6 +6,10 @@ MOTION_NAMES = dict(zip(MOTIONS, ('前进', '后退', '左转', '右转')))
 HOLD_SECONDS = .3
 INPUT_MAX_AGE = .2
 
+# Factory handheld directions, verified from both saved arms on 3.32.
+DEFAULT_BUTTON_CALIBRATION = {side:{'up':3,'down':1,'left':4,'right':2,'center':0}
+                              for side in ('left','right')}
+
 
 def binding(value, name, *, legacy_side=None):
     if not isinstance(value, dict):
@@ -29,7 +33,9 @@ def motion_config(value=None):
         number = value.get(key, default)
         minimum = 5. if key == 'publish_hz' else .01
         if type(number) not in (int, float) or not math.isfinite(number) or not minimum <= number <= maximum:
-            raise ValueError('底盘速度或发送频率超出范围')
+            raise ValueError({'linear_speed_m_s':'前后速度允许 0.01–0.2 m/s',
+                              'angular_speed_rad_s':'转向速度允许 0.01–0.5 rad/s',
+                              'publish_hz':'持续发送频率允许 5–20 Hz'}[key])
         result[key] = float(number)
     return result
 

@@ -8,11 +8,11 @@ const emit=defineEmits<{saved:[],close:[]}>()
 const SIDES=['left','right'] as const
 const DIRS:[string,string][]=[['up','上'],['down','下'],['left','左'],['right','右'],['center','中']]
 const GLYPH2DIR:Record<string,string>={'上':'up','下':'down','左':'left','右':'right','中':'center'}
-const DEFAULT_BITS:Record<string,number>={up:0,down:1,left:2,right:3,center:4}
+const DEFAULT_BITS:Record<string,number>={up:3,down:1,left:4,right:2,center:0}
 const phase=ref<'blocked'|'run'|'done'|'saved'>('blocked')
 const captured=ref<Record<string,Record<string,number>>>({})
 const error=ref(''),busy=ref(false)
-const existing=ref<Item|null>(null)
+const existing=ref<Item|null>(null),existingSource=ref('saved')
 let waitRelease=false
 const sideIdx=ref(0),dirIdx=ref(0)
 const side=computed(()=>SIDES[sideIdx.value])
@@ -42,7 +42,7 @@ async function save(){busy.value=true;error.value='';try{
  await api('leader/handheld-capture/button-calibration','POST',{left:captured.value.left,right:captured.value.right})
  phase.value='saved';emit('saved')
 }catch(e:any){error.value=e.message}finally{busy.value=false}}
-void api('leader/handheld-capture/button-calibration').then((v:Item)=>{existing.value=v.calibration||null}).catch(()=>{})
+void api('leader/handheld-capture/button-calibration').then((v:Item)=>{existing.value=v.calibration||null;existingSource.value=v.source||'saved'}).catch(()=>{})
 const dirName=(d:string)=>DIRS.find(x=>x[0]===d)?.[1]||d
 </script>
 <template>
@@ -50,7 +50,7 @@ const dirName=(d:string)=>DIRS.find(x=>x[0]===d)?.[1]||d
   <p class="hint">按示意图逐个按下实体方向键，系统自动记录每个方向对应的按键。左右两侧各5键，一次只按一个键，松开后再按下一个。标定后，示教页和按键映射都用“上/下/左/右/中”称呼按键。</p>
   <p v-if="!connected&&phase==='blocked'" class="cal-warn">两侧手柄未连接或没有反馈：请先在示教页连接左右示教臂。</p>
   <template v-if="phase==='run'">
-   <p v-if="existing" class="hint cal-existing">已有标定：{{DIRS.map(d=>d[1]+'=键'+((existing?.left?.[d[0]]??0)+1)).join(' · ')}}；本次保存将覆盖。</p>
+   <p v-if="existing" class="hint cal-existing">{{existingSource==='default'?'默认键位':'已保存标定'}}：{{DIRS.map(d=>d[1]+'=键'+((existing?.left?.[d[0]]??0)+1)).join(' · ')}}；本次保存将覆盖。</p>
    <div class="cal-prompt">📍 {{side==='left'?'左手柄':'右手柄'}} · 第{{dirIdx+1}}/5步：请按下【{{dir[1]}}】键</div>
    <div class="cal-grip"><GripDiagram :side="side" :buttons="buttons" :bit-of="wizardBitOf" :bit-label="()=>''" :highlight-glyphs="[dir[1]]" :dim="!buttons.length"/></div>
    <p v-if="error" class="cal-error" role="alert">{{error}}</p>

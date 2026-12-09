@@ -155,7 +155,8 @@ def main():
 
     def stop_direct(reason='直连会话已停止', *, publish_stop=True):
         if lease.id is None:return
-        try:base.stop(time.monotonic(),reason=reason)
+        try:
+            if not base.lease.standalone:base.stop(time.monotonic(),reason=reason)
         except RuntimeError as exc:node.get_logger().error(str(exc))
         # A reservation alone never actuates the robot. Shared stop messages
         # can cancel another controller, so only send them for our motion.

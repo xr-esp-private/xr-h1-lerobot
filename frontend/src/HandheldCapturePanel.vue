@@ -4,7 +4,7 @@ import {api,type Item} from './platform-api'
 import CaptureCameraPreview from './CaptureCameraPreview.vue'
 import GripDiagram from './GripDiagram.vue'
 const props=defineProps<{state:Item;peers:Item[];wiredOnly?:boolean}>()
-const emit=defineEmits<{enabled:[value:boolean],data:[device:string]}>()
+const emit=defineEmits<{enabled:[value:boolean],data:[device:string],calibration:[source:string]}>()
 const status=ref<Item>({state:'DISABLED',voice:{},holding:{state:'RELEASED'}})
 const task=ref('苹果按颜色分类'),target=ref(''),cameras=ref(['left','right','head']),startSide=ref('left'),startBit=ref(0),stopSide=ref('left'),stopBit=ref(1),saveSide=ref('left'),saveBit=ref(2),activeHigh=ref(true),singleSide=ref(props.wiredOnly===true),toggleBit=ref(3),showMap=ref(false),gravityComp=ref(true)
 const activeSide=ref('both'),toggleSide=ref('left')
@@ -15,11 +15,14 @@ const motionBits=ref<Record<string,number>>({})
 const linearSpeed=ref(.1),angularSpeed=ref(.4),publishHz=ref(10)
 const sideName=(side:string)=>side==='left'?'左手柄':'右手柄'
 const busy=ref(false),error=ref(''),confirmed=ref(false),heard=ref(false),supported=ref(false)
-const stoppingPark=ref(false)
+const stoppingPark=ref(false),motionButtons=ref(false)
+watch(()=>status.value.enabled,(value,previous)=>{if(previous&&!value)motionButtons.value=false})
+defineExpose({openMapping:()=>{error.value='';showMap.value=true}})
+async function changeMotionButtons(){if(!status.value.enabled)return;await perform(async()=>{status.value=await api(path+'/motion-buttons','POST',{enabled:motionButtons.value})});motionButtons.value=!!status.value.motion_buttons_enabled}
 const startDir=ref('上'),testDirection=ref('return'),stopDir=ref('下'),saveDir=ref('左'),toggleDir=ref('右')
 const DIRS=['上','下','左','右','中']
 const GLYPH2DIR:Record<string,string>={'上':'up','下':'down','左':'left','右':'right','中':'center'}
-const DEFAULT_DIR_BITS:Record<string,number>={up:0,down:1,left:2,right:3,center:4}
+const DEFAULT_DIR_BITS:Record<string,number>={up:3,down:1,left:4,right:2,center:0}
 const scopeLabel=computed(()=>activeSide.value==='left'?'左臂':activeSide.value==='right'?'右臂':'双臂')
 const keyName=(side:string,direction:string)=>`${sideName(side)}·${direction}键`
 const startKey=computed(()=>keyName(startSide.value,startDir.value))
@@ -34,7 +37,7 @@ const mappingRefs={startSide,startDir,stopSide,stopDir,saveSide,saveDir,toggleSi
 let mapBeforeOpen:{values:Record<string,string|number|boolean>;motions:typeof motionBindings.value}|null=null
 watch(showMap,open=>{
  if(open){
-  mapBeforeOpen={values:Object.fromEntries(Object.entries(mappingRefs).map(([name,value])=>[name,value.value])),motions:Object.fromEntries(MOTIONS.map(name=>[name,{...motionBindings.value[name]}]))}
+  mapBeforeOpen={values:Object.fromEntries(Object.entries(mappingRefs).map(([name,value])=>[name,value.value])),motions:JSON.parse(JSON.stringify(motionBindings.value))}
   mapDialog.value?.showModal()
  }else{
   if(mapBeforeOpen){
@@ -84,7 +87,7 @@ watch(calib,v=>{const j=v?JSON.stringify(v):'';if(j===calibSynced)return
  const first=calibSynced==='';calibSynced=j
  if(first)return
  const nb=[bitOf(startSide.value,startDir.value),bitOf(stopSide.value,stopDir.value),bitOf(saveSide.value,saveDir.value)]
- if(nb[0]===startBit.value&&nb[1]===stopBit.value&&nb[2]===saveBit.value&&bitOf(toggleSide.value,toggleDir.value)===toggleBit.value&&!MOTIONS.some(name=>{const b=motionBindings.value[name];return b.side&&bitOf(b.side,b.direction)!==motionBits.value[name]}))return
+ if(nb[0]===startBit.value&&nb[1]===stopBit.value&&nb[2]===saveBit.value&&bitOf(toggleSide.value,toggleDir.value)===toggleBit.value)return
  void(async()=>{try{await configure()}catch{syncDirsFromBits()}})()})
 const stateHasButtons=(side:string)=>props.state.arms?.[side]?.connected===true&&props.state.handheld?.[side]?.buttons?.length===5&&props.state.handheld?.[side]?.fresh!==false
 const pressedButtons=(side:string,preview=false):boolean[]=>stateHasButtons(side)?props.state.handheld[side].buttons.map((value:boolean,bit:number)=>{
@@ -104,7 +107,7 @@ const nextHint=computed(()=>{
  if(status.value.trajectory_test?.active)return '联动轨迹测试中，请继续托住示教臂'
  if(st==='FAULT')return '本轮已中断，请先查看故障提示；重新启用后才能使用手柄功能键'
  if(missingHandhelds.value)return `${missingHandhelds.value}反馈未就绪，请先检查对应示教臂连接；图示不作为当前可操作提示`
- if(!calibrated.value)return `${missingCalibration.value}尚未完成按键标定，方向图仅为默认示意；请${status.value.enabled?'先结束本轮，再':''}到“首次对接与完整标定 → 手柄按键标定”核对`
+ if(!calibrated.value)return `${missingCalibration.value}尚未完成按键标定，方向图仅为默认示意；请${status.value.enabled?'先结束本轮，再':''}到“示教标定与运动测试 → 按键标定”核对`
  if(!status.value.enabled)return poseReady.value?'选择采集范围后，点击“使用已存作业姿态 · 启用本轮”；需要重设时点击“重新跟随调姿 · 设置作业姿态”':'选择采集范围并完成声音与承托确认后，点击“进入跟随调姿 · 设置作业姿态”；启用后再按手柄键'
  if(st==='PREPARING'&&status.value.setting_pose&&wiredTarget.value)return '示教臂先回零，整机再从当前位置限速跟到示教姿态。请托住示教臂并让开整机运动区域。'
  if(AUTO_STATES.includes(st))return '自动流程进行中，请托住示教臂等待（可随时点“结束会话”）'
@@ -115,10 +118,12 @@ const nextHint=computed(()=>{
 })
 const diagramReady=computed(()=>!missingHandhelds.value&&calibrated.value&&status.value.enabled&&!status.value.trajectory_test?.active&&!status.value.home_release?.active&&!status.value.switching&&!status.value.worker_busy)
 const availableBits=(side:string)=>{
- if(!diagramReady.value)return []
+ if(!diagramReady.value&&!status.value.base_motion?.enabled)return []
  const st=status.value.state
  return [0,1,2,3,4].filter(bit=>{
   const action=diagramAction(side,bit)
+  if(MOTIONS.includes(action as typeof MOTIONS[number]))return !!status.value.base_motion?.accepting_buttons&&stateHasButtons(side)&&!!calib.value?.[side]&&!status.value.base_motion?.stop_pending
+  if(!diagramReady.value)return false
   if(action==='start')return st==='HOLDING'&&status.value.work_pose_ready
   if(action==='stop')return st==='RECORDING'
   if(action==='save')return st==='ADJUSTING'&&status.value.setting_pose
@@ -140,6 +145,7 @@ const diagramHint=(side:string,bit:number,preview=false)=>{
  if(!calib.value?.[side])return '方向待标定'
  if(activeBits(side).includes(bit))return '持续发送中'
  if(availableBits(side).includes(bit))return timing
+ if(MOTIONS.includes(action as typeof MOTIONS[number]))return status.value.base_motion?.enabled?'底盘待就绪':'底盘未启用'
  if(!status.value.enabled)return '本轮未启用'
  if(status.value.switching)return '正在切换'
  if(status.value.worker_busy)return '自动流程中'
@@ -184,9 +190,9 @@ watch(fixedTarget, robot => {
 }, {immediate:true})
 const path='leader/handheld-capture'
 async function refresh(){if(loading)return;loading=true;try{
- status.value=await api(path);emit('enabled',status.value.enabled||status.value.holding?.state!=='RELEASED')
+ status.value=await api(path);emit('calibration',status.value.button_calibration_source||'saved');if(status.value.enabled)motionButtons.value=!!status.value.motion_buttons_enabled;if(!showMap.value){const motion=status.value.config?.base_motion||{};linearSpeed.value=motion.linear_speed_m_s??.1;angularSpeed.value=motion.angular_speed_rad_s??.4;publishHz.value=motion.publish_hz??10;for(const name of MOTIONS){const b=motion[name];motionBindings.value[name]={side:b?.side||'',direction:b?glyphOf(b.side,b.bit):'上'};if(b)motionBits.value[name]=b.bit}};emit('enabled',status.value.enabled||status.value.holding?.state!=='RELEASED')
  if(!initialized){const c=status.value.config
-  if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;if(!props.wiredOnly)target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=props.wiredOnly===true||!!c.single_side;if(c.toggle){toggleSide.value=c.toggle.side||'left';toggleBit.value=c.toggle.bit};const motion=c.base_motion||{};linearSpeed.value=motion.linear_speed_m_s??.1;angularSpeed.value=motion.angular_speed_rad_s??.4;publishHz.value=motion.publish_hz??10;for(const name of MOTIONS){const b=motion[name];motionBindings.value[name]={side:b?.side||'',direction:b?glyphOf(b.side,b.bit):'上'};if(b)motionBits.value[name]=b.bit};gravityComp.value=c.gravity_compensation!==undefined?!!c.gravity_compensation:!!status.value.holding?.gravity_available;syncDirsFromBits()}
+  if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;if(!props.wiredOnly)target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=props.wiredOnly===true||!!c.single_side;if(c.toggle){toggleSide.value=c.toggle.side||'left';toggleBit.value=c.toggle.bit};gravityComp.value=c.gravity_compensation!==undefined?!!c.gravity_compensation:!!status.value.holding?.gravity_available;syncDirsFromBits()}
   else chooseInitialTarget.value=true
   const direct=props.peers.find(p=>p.direct_wired)
   if(direct&&!status.value.enabled)target.value=direct.device_id
@@ -209,15 +215,15 @@ async function configure(){if(activeSide.value!=='both'&&status.value.active_sid
  const toggle={side:toggleSide.value,bit:bitOf(toggleSide.value,toggleDir.value),active_high:activeHigh.value}
  const base_motion:Item={linear_speed_m_s:linearSpeed.value,angular_speed_rad_s:angularSpeed.value,publish_hz:publishHz.value}
  for(const name of MOTIONS){const b=motionBindings.value[name];base_motion[name]=b.side?{side:b.side,bit:bitOf(b.side,b.direction),active_high:activeHigh.value}:null}
- const r=await api(path+'/configure','POST',{task:task.value,target_device_id:target.value,cameras:cameras.value,active_side:activeSide.value,start,stop,save,base_motion,gravity_compensation:gravityComp.value&&!!status.value.holding?.gravity_available,...(singleSide.value?{single_side:true,toggle}:{})})
+ const r=await api(path+'/configure','POST',{task:task.value,target_device_id:target.value,cameras:cameras.value,active_side:activeSide.value,start,stop,save,...(showMap.value?{base_motion}:{}),gravity_compensation:gravityComp.value&&!!status.value.holding?.gravity_available,...(singleSide.value?{single_side:true,toggle}:{})})
  startBit.value=start.bit;stopBit.value=stop.bit;saveBit.value=save.bit;toggleBit.value=toggle.bit
- for(const name of MOTIONS)if(base_motion[name])motionBits.value[name]=base_motion[name].bit
  return r}
 async function saveMapping(){await perform(async()=>{await configure();mapBeforeOpen=null;showMap.value=false})}
 async function savePose(){await perform(async()=>{await api(path+'/start-pose','POST',{})})}
 async function enable(setupPose=false){await perform(async()=>{
+ await api('leader/base-control/enable','POST',{enabled:false})
  await configure()
- await api(path+'/enable','POST',{confirm:confirmed.value&&heard.value,supported:confirmed.value,setup_pose:setupPose});confirmed.value=false
+ await api(path+'/enable','POST',{confirm:confirmed.value&&heard.value,supported:confirmed.value,setup_pose:setupPose,motion_buttons_enabled:motionButtons.value});confirmed.value=false
 })}
 async function testLinkedTrajectory(){await perform(async()=>{
  await api(path+'/trajectory-test-linked','POST',{direction:testDirection.value,target_device_id:target.value,
@@ -241,7 +247,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
      <div class="pose-box"><div class="pose-heading"><strong>固定作业姿态</strong><span :class="{error:!poseReady}">{{poseReady?'已记录 · '+poseTime(status.start_pose.saved_at)+poseEnv:poseBlocker}}</span></div>
         <p class="hint">先进入下方“跟随调姿”（示教臂自动回HOME）。{{singleSide?switchHint+'。':''}}从HOME拖到作业姿态后，长按【{{saveKey}}】1秒或点击保存按钮，同时保存作业姿态与回程轨迹。调姿期间不创建采集片段，J7滚轮仍手动。</p></div>
      <div class="inline-row cameras"><span class="field-caption">录制相机</span><label v-for="c in ['left','right','head']" :key="c" class="check"><input type="checkbox" v-model="cameras" :value="c">{{cameraNames[c]}}</label></div>
-     <div class="inline-row map-summary"><span class="hint">按键绑定：开始 {{startSide==='left'?'左':'右'}}手柄·{{startDir}}键 · 结束 {{stopSide==='left'?'左':'右'}}手柄·{{stopDir}}键 · 记录 {{saveSide==='left'?'左':'右'}}手柄·{{saveDir}}键<template v-if="singleSide"> · 单条切换 {{sideName(toggleSide)}}·{{toggleDir}}键</template><template v-if="!calibrated"> · <em class="cal-flag">未标定·默认键位</em></template></span><button class="secondary" :disabled="!target" @click="error='';showMap=true">按键映射配置…</button></div>
+     <div class="inline-row map-summary"><span class="hint">按键绑定：开始 {{startSide==='left'?'左':'右'}}手柄·{{startDir}}键 · 结束 {{stopSide==='left'?'左':'右'}}手柄·{{stopDir}}键 · 记录 {{saveSide==='left'?'左':'右'}}手柄·{{saveDir}}键<template v-if="singleSide"> · 单条切换 {{sideName(toggleSide)}}·{{toggleDir}}键</template><template v-if="!calibrated"> · <em class="cal-flag">未标定·默认键位</em></template></span></div>
      <p v-if="status.base_motion?.active" class="hint">底盘：{{motionNames[status.base_motion.direction]}} · 按住持续发送，松开停止</p>
      <p v-if="status.base_motion?.error" class="capture-error" role="alert">底盘：{{status.base_motion.error}}；请松开全部运动键后重试。</p>
      <p v-if="status.base_motion?.stop_pending" class="capture-error" role="alert">底盘停止消息待补发，请检查有线连接和底盘订阅；恢复连接后只补发零速，不恢复运动。</p>
@@ -252,6 +258,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
      <div v-if="!wiredOnly&&activeSide==='both'" class="inline-row"><label class="check"><input type="checkbox" v-model="singleSide">单条示教（逐侧卸力/零重力，另一侧保持受力，切换键在按键映射中配置）</label><button v-if="singleSide" class="secondary" :disabled="!target" @click="perform(configure)">应用模式</button></div>
      
     </fieldset>
+    <label class="check capture-motion-option"><input type="checkbox" v-model="motionButtons" :disabled="busy" @change="changeMotionButtons">采集时启用底盘运动按键</label>
     <div v-if="status.start_pose?.return_trajectory" class="inline-row traj-test-row">
       <select v-model="testDirection" class="traj-dir" :disabled="status.trajectory_test?.active"><option value="return">方向：回HOME</option><option value="forward">方向：去作业姿态</option></select>
       <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
@@ -324,7 +331,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
       <dialog ref="mapDialog" class="map-dialog" aria-labelledby="button-map-title" @close="showMap=false" @cancel.prevent="!busy&&(showMap=false)" @click="closeMapOnBackdrop">
        <div class="map-header"><div><h4 id="button-map-title">按键映射配置</h4><p class="hint">采集功能与整机运动分别配置，每个功能独占所选手柄的一个按键。</p></div><button class="secondary map-close" :disabled="busy" aria-label="关闭按键映射配置" @click="showMap=false">×</button></div>
        <fieldset class="map-content" :disabled="busy" aria-label="映射配置内容">
-       <p v-if="!calibrated" class="hint map-warn">手柄按键未标定：以下方向按默认键位换算。建议先到「首次对接与完整标定 → 手柄按键标定」，之后这里直接用真实键位。</p>
+       <p v-if="!calibrated" class="hint map-warn">手柄按键未标定：以下方向按默认键位换算。建议先到「示教标定与运动测试 → 按键标定」，之后这里直接用真实键位。</p>
        <p v-if="!gripConnected" class="hint map-warn">未收到手柄反馈：请先在示教页连接两侧示教臂；连接后此处会显示按键 1–5 的实时状态灯，按一下就能对上号。</p>
        <div class="signals"><div v-for="side in ['left','right']" :key="side" class="signal-row"><span>{{side==='left'?'左':'右'}}手柄</span><span v-for="(v,i) in (stateHasButtons(side)?state.handheld?.[side]?.buttons:[])||[]" :key="i" class="signal" :class="{pressed:v===activeHigh}">{{Number(i)+1}}<b>{{v?1:0}}</b></span></div><label class="check polarity"><input type="checkbox" v-model="activeHigh">按下为1</label></div>
        <p class="hint">按动按钮核对信号，避开夹爪开合控件。</p>
@@ -346,16 +353,17 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
        </section>
        <section class="mapping-section motion-section" aria-labelledby="motion-map-title">
        <h5 id="motion-map-title">整机运动 · 底盘</h5>
-       <p class="hint">本轮已启用且处于调姿、保持或录制时可用。每个动作选择手柄侧和按键；按住0.3秒后持续发送，松开立即发送零速。多键同时按下停止，须全部松开后重按。</p>
+       <p class="hint">在“底盘运动测试”卡片勾选启动后可用，无需进入本轮示教。每个动作选择手柄侧和按键；按住0.3秒后持续发送，松开立即发送零速。多键同时按下停止，须全部松开后重按。</p>
        <div class="fields">
         <label v-for="name in MOTIONS" :key="name">{{motionNames[name]}}<div class="select-pair"><select v-model="motionBindings[name].side" :aria-label="motionNames[name]+'手柄'"><option value="">不绑定</option><option value="left">左手柄</option><option value="right">右手柄</option></select><select v-model="motionBindings[name].direction" :disabled="!motionBindings[name].side" :aria-label="motionNames[name]+'按键'"><option v-for="g in DIRS" :key="g" :value="g">{{g}}</option></select></div></label>
        </div>
        <div class="motion-settings">
-        <label>前后速度 · m/s<input type="number" v-model.number="linearSpeed" min="0.01" max="0.2" step="0.01"></label>
-        <label>转向速度 · rad/s<input type="number" v-model.number="angularSpeed" min="0.01" max="0.5" step="0.05"></label>
-        <label>持续发送频率 · Hz<input type="number" v-model.number="publishHz" min="5" max="20" step="1"></label>
+        <label>前后速度 · 0.01–0.2 m/s<input type="number" v-model.number="linearSpeed" min="0.01" max="0.2" step="0.01"></label>
+        <label>转向速度 · 0.01–0.5 rad/s<input type="number" v-model.number="angularSpeed" min="0.01" max="0.5" step="0.05"></label>
+        <label>持续发送频率 · 5–20 Hz<input type="number" v-model.number="publishHz" min="5" max="20" step="1"></label>
        </div>
        </section>
+
        </div>
        </fieldset>
        <div class="map-footer"><p v-if="error" class="capture-error" role="alert">{{error}}</p>
@@ -375,7 +383,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
 .map-close{padding:3px 10px;font-size:24px;line-height:1.2}
 .map-content{padding:18px 24px 24px;overflow:auto;min-height:0;overscroll-behavior:contain}
 .map-warn{color:#8a5a17;background:#fdf6e3;border:1px solid #ead9ad;border-radius:5px;padding:7px 9px}
-.map-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;margin-top:18px;align-items:start}
+.map-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:18px;align-items:start}
 .mapping-section{min-width:0}
 .mapping-section h5{margin:0;font-size:16px;font-weight:600;color:#2f4a3a}
 .mapping-section>.hint{min-height:60px;margin:8px 0 16px;font-size:12px}
@@ -394,7 +402,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
 @media(max-width:880px){.mapping-section>.hint{min-height:0}.map-layout{grid-template-columns:minmax(0,1fr);gap:24px}.motion-section{border-left:0;border-top:1px solid #e1e9dc;padding:20px 0 0}}
 @media(max-width:600px){.map-dialog{width:calc(100vw - 20px);max-height:calc(100dvh - 20px)}.map-header,.map-content,.map-footer{padding:16px}.map-header h4{font-size:18px}.map-dialog .fields{grid-template-columns:minmax(0,1fr);gap:12px}.motion-settings{grid-template-columns:minmax(0,1fr)}.grip-pair{grid-template-columns:minmax(0,1fr)}}
 
-.cal-flag{font-style:normal;color:#8a5a17}
+.capture-motion-option{margin:12px 0;font-size:12px}.cal-flag{font-style:normal;color:#8a5a17}
 .traj-dir{height:32px;font-size:12px;padding:4px 6px}.cal-flag-line{color:#8a5a17}
 .traj-test-row{margin:10px 0 0}
 .grip-op-card{border:1px solid #cfe0c8;background:#fbfdf9;border-radius:8px;padding:16px;margin:0}
@@ -405,5 +413,5 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
 .grip-op-hint.grip-op-warning{color:#8a5a17}
 .grip-op-toggle{flex:none;padding:5px 10px;font-size:11px}
 .grip-pair.main{margin:16px 0 10px;width:100%}
-.map-summary{margin:16px 0;align-items:flex-start}.map-summary .hint{flex:1 1 230px;margin:0}.map-summary button{flex:none}.map-actions{margin-top:16px;padding-top:14px;border-top:1px solid #e7ece4;justify-content:flex-end}.handheld-capture{border:1px solid #a5bca0;padding:18px}.section-title{margin-bottom:7px}.intro{font-size:12px;color:#6e8074;line-height:1.6;margin:0 0 16px}.capture-layout{display:grid;grid-template-columns:minmax(320px,1.05fr) minmax(240px,1fr);gap:20px;align-items:start}.capture-controls{min-width:0}.capture-visuals{min-width:0;display:flex;flex-direction:column;gap:18px}fieldset{border:0;padding:0;margin:0;min-width:0}label{margin:0;gap:5px;font-size:12px;min-width:0}input,select{padding:8px 9px;height:35px;font-size:12px;min-width:0}button{font-size:12px;padding:9px 12px}.fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}.inline-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.check{display:flex;flex-direction:row;align-items:center;gap:6px;margin:0;line-height:1.6;color:#53695e}.check input{width:14px;height:14px;flex:none;margin:0;accent-color:#356a57}.cameras{margin:12px 0 16px;gap:14px}.field-caption{font-size:11px;color:#8a968e}.select-pair{display:grid;grid-template-columns:1fr 1fr;gap:6px}.signals{position:relative;display:flex;gap:8px 16px;flex-wrap:wrap;margin-top:11px;padding:9px;background:#f4f7f2;border-radius:6px}.signal-row{display:flex;align-items:center;gap:4px;font-size:10px;color:#77877d}.signal-row>span:first-child{margin-right:3px}.signal{display:inline-flex;align-items:center;gap:4px;font-family:monospace;background:#e7eee4;color:#82917e;border-radius:3px;padding:3px 5px}.signal b{font-weight:500;color:#4e6656}.signal.pressed{background:#bad9b3;color:#254d32}.polarity{font-size:10px;margin-left:auto}.hint{font-size:11px;color:#829087;line-height:1.6;margin:6px 0 0}.voice-row{border-top:1px solid #e7ece4;padding-top:12px;margin-top:12px;gap:8px 12px}.voice-row .hint{margin:0}.pose-box{padding:10px;border:1px solid #dae5d3;border-radius:7px;margin-top:10px;background:#fafcf8}.pose-heading{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}.pose-heading span{font-size:10px;color:#7d8f78}.pose-key{margin-top:8px;gap:8px}.pose-key label{flex:1;min-width:80px}.pose-key button{padding:8px;font-size:11px;align-self:end}.prepare-box{margin-top:12px;padding:11px;background:#f4f7f1;border:1px solid #e1e9dc;border-radius:7px}.safety-check{align-items:flex-start;font-size:11px}.safety-check input{margin-top:2px}.prepare-button{margin-top:12px;width:100%;white-space:normal;line-height:1.6;min-height:52px}.adjusting-note{font-size:12px;line-height:1.7;color:#365f42;background:#edf5e6;padding:9px;border-radius:5px;margin:0 0 10px}.active-controls{border-top:1px solid #e2e9de;margin-top:12px;padding-top:12px}.session-info{font-size:11px;color:#687e6d;margin:8px 0 0;line-height:1.6}.exit-row{display:flex;flex-direction:column;gap:8px;border-top:1px solid #e2e9de;margin-top:12px;padding-top:12px}.exit-row label{font-size:11px}.exit-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.exit-row button{flex:none}.capture-error{font-size:12px;line-height:1.6;color:#a64237;background:#fdf0eb;border-radius:5px;padding:8px 10px;margin:10px 0 0;overflow-wrap:anywhere}.safety-note{margin-top:10px}@media(max-width:1000px) and (min-width:761px){.capture-layout{grid-template-columns:1fr}.capture-layout :deep(.camera-grid){grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:760px){.capture-layout{grid-template-columns:1fr;gap:16px}.fields{grid-template-columns:1fr}.button-fields{grid-template-columns:1fr 1fr}.select-pair{grid-template-columns:1fr}.handheld-capture{padding:14px}.cameras{gap:10px}.exit-row{flex-wrap:wrap}}
+.map-summary{margin:16px 0;align-items:flex-start}.map-summary .hint{flex:1 1 230px;margin:0}.map-summary button{flex:none}.map-actions{margin-top:16px;padding-top:14px;border-top:1px solid #e7ece4;justify-content:flex-end}.handheld-capture{border:1px solid #a5bca0;padding:18px}.section-title{margin-bottom:7px}.intro{font-size:12px;color:#6e8074;line-height:1.6;margin:0 0 16px}.capture-layout{display:grid;grid-template-columns:minmax(320px,1.05fr) minmax(240px,1fr);gap:20px;align-items:start}.capture-controls{min-width:0}.capture-visuals{min-width:0;display:flex;flex-direction:column;gap:18px}fieldset{border:0;padding:0;margin:0;min-width:0}label{margin:0;gap:5px;font-size:12px;min-width:0}input,select{padding:8px 9px;height:35px;font-size:12px;min-width:0}button{font-size:12px;padding:9px 12px}.fields{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}.inline-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.check{display:flex;flex-direction:row;align-items:center;gap:6px;margin:0;line-height:1.6;color:#53695e}.check input{width:14px;height:14px;flex:none;margin:0;accent-color:#356a57}.cameras{margin:12px 0 16px;gap:14px}.field-caption{font-size:11px;color:#8a968e}.select-pair{display:grid;grid-template-columns:1fr 1fr;gap:6px}.signals{position:relative;display:flex;gap:8px 16px;flex-wrap:wrap;margin-top:11px;padding:9px;background:#f4f7f2;border-radius:6px}.signal-row{display:flex;align-items:center;gap:4px;font-size:10px;color:#77877d}.signal-row>span:first-child{margin-right:3px}.signal{display:inline-flex;align-items:center;gap:4px;font-family:monospace;background:#e7eee4;color:#82917e;border-radius:3px;padding:3px 5px}.signal b{font-weight:500;color:#4e6656}.signal.pressed{background:#bad9b3;color:#254d32}.polarity{font-size:10px;margin-left:auto}.hint{font-size:11px;color:#829087;line-height:1.6;margin:6px 0 0}.voice-row{border-top:1px solid #e7ece4;padding-top:12px;margin-top:12px;gap:8px 12px}.voice-row .hint{margin:0}.pose-box{padding:10px;border:1px solid #dae5d3;border-radius:7px;margin-top:10px;background:#fafcf8}.pose-heading{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}.pose-heading span{font-size:10px;color:#7d8f78}.pose-key{margin-top:8px;gap:8px}.pose-key label{flex:1;min-width:80px}.pose-key button{padding:8px;font-size:11px;align-self:end}.prepare-box{margin-top:12px;padding:11px;background:#f4f7f1;border:1px solid #e1e9dc;border-radius:7px}.safety-check{align-items:flex-start;font-size:11px}.safety-check input{margin-top:2px}.prepare-button{margin-top:12px;width:100%;white-space:normal;line-height:1.6;min-height:52px}.adjusting-note{font-size:12px;line-height:1.7;color:#365f42;background:#edf5e6;padding:9px;border-radius:5px;margin:0 0 10px}.active-controls{border-top:1px solid #e2e9de;margin-top:12px;padding-top:12px}.session-info{font-size:11px;color:#687e6d;margin:8px 0 0;line-height:1.6}.exit-row{display:flex;flex-direction:column;gap:8px;border-top:1px solid #e2e9de;margin-top:12px;padding-top:12px}.exit-row label{font-size:11px}.exit-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.exit-row button{flex:none}.capture-error{font-size:12px;line-height:1.6;color:#a64237;background:#fdf0eb;border-radius:5px;padding:8px 10px;margin:10px 0 0;overflow-wrap:anywhere}.safety-note{margin-top:10px}@media(max-width:1000px) and (min-width:761px){.capture-layout{grid-template-columns:1fr}.capture-layout :deep(.camera-grid){grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:760px){.capture-layout{grid-template-columns:1fr;gap:16px}.fields{grid-template-columns:1fr}.button-fields{grid-template-columns:1fr 1fr}.select-pair{grid-template-columns:1fr}.handheld-capture{padding:14px}.cameras{gap:10px}.exit-row{flex-wrap:wrap}}
 </style>

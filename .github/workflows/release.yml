@@ -39,11 +39,11 @@ jobs:
       - name: Check the clean release checkout
         run: |
           python -m pip install -e '.[test]'
-          python -m pytest tests/test_workstation_install.py tests/test_release_install_script.py tests/test_install_transaction.py tests/test_leader_usb_binding.py tests/test_leader_serial_mapping.py -q
+          python -m pytest tests/test_audio_permissions.py tests/test_workstation_install.py tests/test_release_install_script.py tests/test_install_transaction.py tests/test_leader_usb_binding.py tests/test_leader_serial_mapping.py -q
 
       - name: Check handheld controls and pack the workstation archive
         run: |
-          python -m pytest tests/test_handheld_base.py tests/test_handheld_capture.py tests/test_wired_publish_clock.py tests/test_wired_teleop.py tests/test_capture_start_pose.py tests/test_capture_pose_setup.py tests/test_capture_scope.py -q
+          python -m pytest tests/test_wired_network.py tests/test_camera_worker_lifecycle.py tests/test_base_control_api.py tests/test_handheld_base.py tests/test_handheld_capture.py tests/test_wired_publish_clock.py tests/test_wired_teleop.py tests/test_capture_start_pose.py tests/test_capture_pose_setup.py tests/test_capture_scope.py -q
           python tools/build_release.py --output xr-h1-lerobot-trainer.tar.gz \
             --version "$GITHUB_REF_NAME" --revision "$GITHUB_SHA"
           sha256sum xr-h1-lerobot-trainer.tar.gz install.sh > SHA256SUMS

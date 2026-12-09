@@ -104,7 +104,7 @@ ipc.sendall(len(message).to_bytes(4, 'big') + message)
 while ipc.recv(4096):
     pass
 """)
-    feed = camera_feed.CameraFeed(SimpleNamespace(root=tmp_path, var=tmp_path, config={}), wired=True)
+    feed = camera_feed.CameraFeed(SimpleNamespace(root=tmp_path, var=tmp_path, config={'ros_direct_interface':'eth0'}), wired=True)
     try:
         assert not feed.start() and feed.failed and feed.proc is None and feed.ipc is None
         assert not feed.start()

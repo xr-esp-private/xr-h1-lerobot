@@ -70,14 +70,16 @@ def test_button_reservation_is_per_side_and_motion_keys_must_be_unique():
 def capture_double():
     calls=[]
     class ROS:
-        def ensure_wired(self,*a,**kw):return 7
+        def ensure_base(self,*a,**kw):return 7
+        def base_generation(self):return 7
         def wired_exchange(self,operation,body,**kw):calls.append((operation,body,kw));return {'ok':True}
     p=SimpleNamespace(config={'allow_hardware_execution':True},closing=threading.Event(),ros_transport=ROS())
-    c=SimpleNamespace(p=p,lock=threading.RLock(),enabled=True,state='HOLDING',switching=False,
+    c=SimpleNamespace(p=p,lock=threading.RLock(),enabled=False,state='DISABLED',switching=False,
         worker_busy=False,linked_test=None,sid='arms',token='round',shutdown=threading.Event(),
         config={'base_motion':mapping()},leader=SimpleNamespace(lock=threading.RLock(),handheld={},
             arms={side:{'connected':True} for side in ('left','right')}))
     base=HandheldBase(c)
+    base.enabled=True;base.enabled_generation=7;base.token="independent";base.input_connections={"right":c.leader.arms["right"]};base._snapshot()
     def tick(at,seq,*pressed):
         c.leader.handheld=frame(at,seq,*pressed)
         base.tick(at)
@@ -105,15 +107,15 @@ def test_cached_input_never_renews_lease_and_disabled_session_never_restarts():
     tick(0.,0);tick(.1,1,0);tick(.41,2,0)
     base.tick(.53)  # exact same seq, still within freshness window
     assert len(calls)==2
-    c.enabled=False
+    base.enabled=False
     base.tick(.54)
     assert calls[-1][0]=='base_stop'
-    c.enabled=True
+    base.enabled=True
     tick(.6,3,0);tick(1.,4,0)
     assert len(calls)==3  # held across disable: no automatic rearm
 
 
-def test_disconnect_and_reconnect_held_key_requires_release():
+def test_disconnect_and_reconnect_held_key_requires_release(monkeypatch):
     c,base,calls,tick=capture_double()
     tick(0.,0);tick(.1,1,0);tick(.41,2,0)
     c.leader.arms['right']['connected']=False
@@ -122,6 +124,9 @@ def test_disconnect_and_reconnect_held_key_requires_release():
     c.leader.arms['right']['connected']=True
     tick(.5,4,0);tick(.9,5,0)
     assert len(calls)==3
+    assert not base.public()['enabled']
+    monkeypatch.setattr('xr_lerobot.handheld_base.time.monotonic',lambda:.95)
+    base.set_enabled({'enabled':True})
     tick(1.,6);tick(1.1,7,0);tick(1.41,8,0)
     assert calls[-1][0]=='base_target'
 
@@ -131,7 +136,7 @@ def test_no_target_if_session_ends_while_base_begin_is_in_flight():
     original=c.p.ros_transport.wired_exchange
     def exchange(operation,body,**kwargs):
         result=original(operation,body,**kwargs)
-        if operation=='base_begin':c.enabled=False
+        if operation=='base_begin':base.enabled=False
         return result
     c.p.ros_transport.wired_exchange=exchange
     tick(0.,0);tick(.1,1,0);tick(.41,2,0)
@@ -175,7 +180,12 @@ class FakeNode:
     def get_fully_qualified_name(self):return '/ours'
     def get_publishers_info_by_topic(self,topic):
         assert topic=='/cmd_vel'
-        return [SimpleNamespace(node_namespace='/',node_name=name) for name in ['ours',*self.others]]
+        return [SimpleNamespace(node_namespace='/',node_name=name,endpoint_gid=name.encode()) for name in ['ours',*self.others]]
+    def get_subscriptions_info_by_topic(self,topic):
+        return [SimpleNamespace(node_namespace='/',node_name=name) for name in ['ours',*(['bodycontrol_node'] if self.subscribers else [])]]
+    def create_subscription(self,cls,topic,callback,qos):
+        self.observe=callback
+        return SimpleNamespace()
     def create_publisher(self,cls,topic,depth):
         assert topic=='/cmd_vel' and depth==1
         return SimpleNamespace(get_subscription_count=lambda:self.subscribers,
@@ -185,7 +195,8 @@ class FakeNode:
 def publisher():
     node=FakeNode()
     message=lambda:SimpleNamespace(linear=SimpleNamespace(x=0.,y=0.,z=0.),angular=SimpleNamespace(x=0.,y=0.,z=0.))
-    return node,wire().BasePublisher(node,message)
+    base=wire().BasePublisher(node,message)
+    return node,base
 
 
 def move(base):
@@ -206,16 +217,15 @@ def test_publisher_repeats_at_rate_and_sends_zero_on_lease_expiry():
     assert base.lease.id is None
 
 
-@pytest.mark.parametrize('cause',['arm-stop','publisher-conflict','subscriber-loss'])
+@pytest.mark.parametrize('cause',['arm-stop','subscriber-loss'])
 def test_worker_stops_owned_motion_on_session_or_graph_change(cause):
     node,base=publisher();move(base)
     arm_id='arms'
     if cause=='arm-stop':arm_id=None
-    elif cause=='publisher-conflict':node.others=['other-controller']
     else:node.subscribers=0
-    base.tick(.06,arm_id)
-    assert node.messages==([( .1,0.)] if cause=='subscriber-loss' else [(.1,0.),(0.,0.)])
-    if cause=='subscriber-loss':assert base.zero_remaining==3
+    base.tick(.21 if cause=='subscriber-loss' else .06,arm_id)
+    assert node.messages==[(.1,0.),(0.,0.)]
+    if cause=='subscriber-loss':assert base.zero_remaining==2
     assert base.lease.id is None
 
 
@@ -240,15 +250,6 @@ def test_completed_stop_does_not_reactivate_after_later_disconnect():
     assert node.messages==before and not base.stop_pending
 
 
-def test_control_handoff_does_not_replay_old_stops_after_other_publisher_leaves():
-    node,base=publisher();move(base)
-    node.others=['another-controller'];base.tick(.06,'arms')
-    assert node.messages[-1]==(0.,0.) and not base.stop_pending
-    before=list(node.messages)
-    node.others=[];base.tick(.2,'arms')
-    assert node.messages==before
-
-
 def test_new_motion_cannot_receive_late_stop_burst_from_previous_lease():
     node,base=publisher();move(base)
     base.handle({'kind':'base_stop','id':'base'},.01,'arms')
@@ -262,18 +263,17 @@ def test_new_motion_cannot_receive_late_stop_burst_from_previous_lease():
     assert node.messages[-2:]==[(.1,0.)]*2
 
 
-def test_stop_zero_is_retained_when_subscribers_disappear_and_resent_on_reconnect():
-    node,base=publisher();move(base)
-    delivered=list(node.messages)
-    base.publisher.publish=lambda msg:delivered.append((msg.linear.x,msg.angular.z)) if node.subscribers else None
-    node.subscribers=0
-    for at in (.06,.2,.4,.6):base.tick(at,'arms')
-    assert delivered==[(.1,0.)]
-    assert base.zero_remaining==3 and base.status(.6)['base_stop_pending']
-    node.subscribers=1
-    for at in (.7,.81,.92):base.tick(at,'arms')
-    assert delivered==[(.1,0.),(0.,0.),(0.,0.),(0.,0.)]
-    assert base.lease.id is None
+def test_zero_publishes_and_next_press_is_not_blocked_without_subscribers():
+    node,base=publisher();move(base);node.subscribers=0
+    base.handle({'kind':'base_stop','id':'base'},.01,'arms')
+    base.tick(.12,'arms');base.tick(.23,'arms')
+    assert node.messages[-3:]==[(0.,0.)]*3
+    assert not base.stop_pending and base.zero_remaining==0
+    begin,target=packets()
+    base.handle({'kind':'base_begin',**begin,'id':'new','sent_at':.32},.32,'arms')
+    base.handle({'kind':'base_target',**target,'id':'new','sent_at':.32,'input_at':.32},.32,'arms')
+    base.tick(.32,'arms')
+    assert node.messages[-1]==(.1,0.)
 
 
 def test_five_hz_output_has_fresh_renewals_with_one_tick_scheduling_delays():
@@ -377,3 +377,121 @@ def test_failed_zero_publication_is_reported_and_retried_without_crashing_arm_ti
     assert node.messages[-1]==(0.,0.)  # next worker tick phase retries the pending zero
     clock[0]=.02;incoming.append(target(1,.02));tick()
     assert len(arms)==2 and base.lease.id is None
+
+
+def test_standalone_works_with_capture_disabled_and_only_mapped_hand_connected():
+    c,base,calls,tick=capture_double()
+    c.enabled=False;c.state='DISABLED';c.sid=None;c.token=None
+    c.leader.arms.pop('left')
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    assert [op for op,_,_ in calls]==['base_begin','base_target']
+    begin=calls[0][1]
+    assert begin['mode']=='standalone' and begin['control_id'] and 'arm_id' not in begin
+
+
+def test_generation_change_disarms_without_reconnecting_old_held_key():
+    c,base,calls,tick=capture_double()
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    c.p.ros_transport.base_generation=lambda:8
+    tick(.42,3,0)
+    assert not base.public()['enabled'] and calls[-1][0]=='base_stop'
+    c.p.ros_transport.base_generation=lambda:7
+    tick(.6,4);tick(.7,5,0);tick(1.,6,0)
+    assert calls[-1][0]=='base_stop'
+
+
+def test_standalone_ros_lease_has_no_arm_dependency_but_still_expires():
+    lease=wire().BaseVelocityLease();begin,target=packets()
+    begin.pop('arm_id');begin.update(mode='standalone',control_id='enabled-token')
+    lease.begin(begin,0.,None);lease.submit(target,0.)
+    assert lease.target(0.,None)==(.1,0.)
+    assert lease.target(.1,'unrelated-arms')==(.1,0.)
+    with pytest.raises(ValueError,match='断流'):lease.target(.21,None)
+
+
+def test_standalone_publisher_emits_zero_when_disabled_without_any_arm_lease():
+    node,base=publisher();begin,target=packets()
+    begin.pop('arm_id');begin.update(mode='standalone',control_id='enabled-token')
+    base.handle({'kind':'base_begin',**begin},0.,None)
+    base.handle({'kind':'base_target',**target},0.,None)
+    base.tick(0.,None);assert node.messages==[(.1,0.)]
+    base.handle({'kind':'base_stop','id':'base'},.01,None)
+    base.tick(.12,None);base.tick(.23,None)
+    assert node.messages[-3:]==[(0.,0.)]*3
+
+
+def test_invalid_standalone_owner_and_velocity_limit_messages():
+    begin,_=packets()
+    with pytest.raises(ValueError,match='显式启用'):
+        wire().BaseVelocityLease().begin({**begin,'mode':'standalone'},0.,None)
+    for field,value,unit in [('linear_speed_m_s',.5,'m/s'),('angular_speed_rad_s',.6,'rad/s'),('publish_hz',30,'Hz')]:
+        with pytest.raises(ValueError,match=unit):motion_config({field:value})
+
+
+def test_fast_usb_replacement_disarms_even_if_new_sample_is_already_fresh():
+    c,base,calls,tick=capture_double()
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    c.leader.arms['right']={'connected':True}  # same port can reconnect between monitor ticks
+    tick(.42,3,0)
+    assert not base.enabled and calls[-1][0]=='base_stop'
+
+
+def test_generation_changes_during_ensure_base_never_begin_on_new_worker():
+    c,base,calls,tick=capture_double()
+    c.p.ros_transport.ensure_base=lambda **kw:8
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    assert calls==[] and not base.enabled
+
+
+def test_usb_reconnect_while_begin_in_flight_never_sends_target():
+    c,base,calls,tick=capture_double()
+    original=c.p.ros_transport.wired_exchange
+    def exchange(operation,body,**kw):
+        result=original(operation,body,**kw)
+        if operation=='base_begin':c.leader.arms['right']={'connected':True}
+        return result
+    c.p.ros_transport.wired_exchange=exchange
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    assert [op for op,_,_ in calls]==['base_begin','base_stop'] and not base.enabled
+
+
+
+def test_direct_teleop_does_not_gate_on_other_publishers_or_create_monitor():
+    node,base=publisher();node.others=['joystick_ctrl_node','http_bridge','factory_test']
+    assert not hasattr(node,'observe')
+    assert base.status(0.)['base_ready']
+    move(base);base.tick(.1,'arms')
+    assert node.messages==[(.1,0.)]*2
+    assert base.status(.1)['base_competing_publishers']==[]
+
+
+def test_direct_publisher_can_publish_before_subscriber_discovery():
+    node,base=publisher();node.subscribers=0
+    move(base)
+    assert node.messages==[(.1,0.)]
+    assert base.status(0.)['base_ready'] and not base.status(0.)['base_subscriber_ready']
+
+
+def test_test_switch_cannot_leak_motion_into_capture_when_permission_defaults_off():
+    c,base,calls,tick=capture_double()
+    c.enabled=True;c.state='RECORDING';c.motion_buttons_enabled=False
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    assert calls==[] and not base.enabled
+
+
+def test_capture_authorization_sends_only_in_operator_phases_and_does_not_become_test_on_exit():
+    c,base,calls,tick=capture_double()
+    c.enabled=True;c.motion_buttons_enabled=True;c.state='RECORDING';base.mode='capture'
+    tick(0.,0);tick(.1,1,0);tick(.41,2,0)
+    assert calls[-1][0]=='base_target'
+    c.state='RETURNING';tick(.42,3,0)
+    assert calls[-1][0]=='base_stop' and base.enabled
+    assert not base.public()['accepting_buttons']
+    c.state='RECORDING';tick(.5,4,0);tick(.9,5,0)
+    assert calls[-1][0]=='base_stop'
+    tick(1.,6);tick(1.1,7,0);tick(1.41,8,0)
+    assert calls[-1][0]=='base_target'
+    c.enabled=False;tick(1.42,9,0)
+    assert not base.enabled and calls[-1][0]=='base_stop'
+    tick(1.5,10);tick(1.6,11,0);tick(2.,12,0)
+    assert calls[-1][0]=='base_stop'

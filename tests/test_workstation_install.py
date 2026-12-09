@@ -44,6 +44,12 @@ def test_release_rejects_machine_state_even_under_runtime_directories(name):
     assert not module.included(name)
 
 
+def test_workstation_defaults_enable_wired_execution_and_preserve_explicit_opt_out():
+    assert normalize({})['allow_hardware_execution'] is True
+    assert normalize({'allow_hardware_execution':False})['allow_hardware_execution'] is False
+    assert normalize({'role':'collector'})['allow_hardware_execution'] is False
+
+
 def test_default_and_old_configuration_keep_calibration_without_network_roles(tmp_path):
     assert json.loads((ROOT / 'config/default.json').read_text()) == {**DEFAULTS, **WIRED}
     value = normalize({'role': 'trainer', 'peer_port': 8094, 'ros_teleop_domain': 81,

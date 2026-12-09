@@ -13,11 +13,11 @@
 | ml_device | auto | auto / cpu / cuda，与采集能力无关 |
 | leader_layout | 安装时写入 vendor-handheld-v1 | 原厂六电机加手持ADC输入 |
 | ros_teleop_enabled | true | 是否启动本机ROS通信worker |
-| ros_direct_interface | enp2s0 | 有线网卡，禁止填Wi-Fi或回环 |
-| ros_direct_local_ip | 10.42.0.1 | 本机有线地址 |
+| ros_direct_interface | auto | 自动选择可达的物理有线网卡；也可手动填写网卡名 |
+| ros_direct_local_ip | 10.42.0.1 | 多地址时优先选择提示；自动模式使用网卡实际同网段地址 |
 | ros_direct_robot_ip | 10.42.0.2 | 原厂Zenoh整机地址，端口7447 |
 | ros_direct_device_id | wired-h1 | 固定连接对象ID |
-| allow_hardware_execution | false | 实体执行开关，不替代每次动作确认 |
+| allow_hardware_execution | true | 工作站默认开放真机执行入口，仍须操作者手动启动；显式 false 保留 |
 | ros_direct_joint_limits | 无 | 经现场核验的14轴minimum_rad/maximum_rad |
 | ros_direct_calibration_sha256 | 无 | 原厂坐标绑定哈希，禁止凭空生成 |
 

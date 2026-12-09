@@ -4,11 +4,11 @@ from pathlib import Path
 
 DEFAULTS = {
     "name": "H1 示教与训练", "port": 8092, "min_free_bytes": 2 * 1024**3,
-    "allow_hardware_execution": False, "ml_device": "auto",
+    "allow_hardware_execution": True, "ml_device": "auto",
     "ros_teleop_enabled": True,
 }
 WIRED = {
-    "ros_direct_interface": "enp2s0", "ros_direct_local_ip": "10.42.0.1",
+    "ros_direct_interface": "auto", "ros_direct_local_ip": "10.42.0.1",
     "ros_direct_robot_ip": "10.42.0.2", "ros_direct_device_id": "wired-h1",
 }
 

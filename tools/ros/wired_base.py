@@ -16,6 +16,8 @@ def number(value):
 class BaseVelocityLease:
     def __init__(self):
         self.id = self.arm_id = None
+        self.standalone = False
+        self.control_id = None
         self.command = None
         self.last_seq = self.input_seq = -1
         self.updated_at = self.input_at = self.published_at = None
@@ -25,7 +27,15 @@ class BaseVelocityLease:
     def begin(self, packet, now, arm_id):
         if self.id is not None:
             raise ValueError('已有底盘按键控制会话')
-        if not isinstance(packet.get('id'), str) or not packet['id'] or packet.get('arm_id') != arm_id or not arm_id:
+        standalone=packet.get('mode')=='standalone'
+        if packet.get('mode') not in (None,'standalone'):
+            raise ValueError('未知底盘控制模式')
+        if not isinstance(packet.get('id'), str) or not packet['id']:
+            raise ValueError('无效底盘控制标识')
+        if standalone:
+            if not isinstance(packet.get('control_id'),str) or not packet['control_id']:
+                raise ValueError('独立底盘控制必须显式启用')
+        elif packet.get('arm_id') != arm_id or not arm_id:
             raise ValueError('底盘控制必须绑定当前示教会话')
         if not 0 <= now-number(packet.get('sent_at')) <= PACKET_MAX_AGE:
             raise ValueError('底盘接管请求已过期')
@@ -34,6 +44,8 @@ class BaseVelocityLease:
             raise ValueError('底盘发送频率超限')
         self.__init__()
         self.id, self.arm_id = packet['id'], arm_id
+        self.standalone=standalone
+        self.control_id=packet.get('control_id')
         self.period = 1/hz
         self.updated_at = now
 
@@ -59,7 +71,7 @@ class BaseVelocityLease:
     def target(self, now, arm_id):
         if self.id is None:
             return None
-        if arm_id != self.arm_id or not arm_id:
+        if not self.standalone and (arm_id != self.arm_id or not arm_id):
             raise ValueError('示教会话已停止')
         if now-self.updated_at > LEASE_SECONDS or self.input_at is not None and now-self.input_at > INPUT_MAX_AGE:
             raise ValueError('底盘按键断流，请松键后重按')
@@ -85,22 +97,14 @@ class BasePublisher:
         self.zero_at = 0.
         self.stop_pending = False
         self.error = None
-        self.graph_at = -float('inf')
-        self.graph = {}
-
     def status(self, now=None, *, force=False):
-        now = time.monotonic() if now is None else now
-        if force or now-self.graph_at >= .05:
-            own = self.node.get_fully_qualified_name()
-            others = sorted({ep.node_namespace.rstrip('/')+'/'+ep.node_name
-                             for ep in self.node.get_publishers_info_by_topic('/cmd_vel')
-                             if ep.node_namespace.rstrip('/')+'/'+ep.node_name != own})
-            subscribed = self.publisher.get_subscription_count() > 0
-            self.graph = {'base_ready': subscribed and not others,
-                          'base_competing_publishers': others, 'base_subscriber_ready': subscribed}
-            self.graph_at = now
-        return {**self.graph, 'base_active_id': self.lease.id, 'base_error': self.error,
-                'base_stop_pending': self.stop_pending and self.zero_remaining > 0}
+        # Like a keyboard teleop publisher: no source arbitration or GID
+        # assumptions. Subscriber presence is telemetry, not an enable gate.
+        subscribed = self.publisher.get_subscription_count() > 0
+        return {'base_ready':True, 'base_subscriber_ready':subscribed,
+                'base_competing_publishers':[], 'base_idle_publishers':[],
+                'base_active_id':self.lease.id, 'base_error':self.error,
+                'base_stop_pending':self.stop_pending and self.zero_remaining>0}
 
     def publish(self, linear=0., angular=0.):
         message = self.message_type()
@@ -118,21 +122,6 @@ class BasePublisher:
     def flush_zero(self, now):
         if not self.stop_pending:
             return
-        status = self.status(now)
-        if not status['base_subscriber_ready']:
-            # Retain the stop latch across a disconnected Zenoh subscriber.
-            self.zero_remaining = max(3, self.zero_remaining)
-            self.zero_at = now
-            return
-        if status['base_competing_publishers']:
-            # Yield control: never fight another publisher with a zero stream.
-            # A single zero retires our last command, then discard this owner's
-            # stop latch so it cannot interfere with a later controller.
-            if self.zero_remaining == 3:
-                self.publish()
-            self.zero_remaining = 0
-            self.stop_pending = False
-            return
         if self.zero_remaining and now >= self.zero_at:
             self.publish()
             self.zero_remaining -= 1
@@ -148,8 +137,6 @@ class BasePublisher:
             return
         if kind not in ('base_begin', 'base_target'):
             raise ValueError('未知底盘操作')
-        if not self.status(now, force=kind == 'base_begin')['base_ready']:
-            raise ValueError('原厂底盘订阅未就绪或存在其他底盘控制源')
         if kind == 'base_begin':
             self.flush_zero(now)
             if self.stop_pending and self.zero_remaining:
@@ -159,15 +146,13 @@ class BasePublisher:
             self.stop_pending = False
             self.error = None
         else:
-            if arm_id != self.lease.arm_id:
+            if not self.lease.standalone and arm_id != self.lease.arm_id:
                 raise ValueError('示教会话已停止')
             self.lease.submit(packet, now)
 
     def tick(self, now, arm_id):
         if self.lease.id:
             try:
-                if not self.status(now)['base_ready']:
-                    raise ValueError('底盘控制权或订阅连接已变化')
                 command = self.lease.target(now, arm_id)
                 if command is not None:
                     self.publish(*command)
@@ -180,8 +165,7 @@ class BasePublisher:
     def close(self, now):
         self.stop(now)
         # Shutdown may not spin another timer; send the remaining zero burst now.
-        status = self.status(now, force=True)
-        while self.zero_remaining and status['base_subscriber_ready'] and not status['base_competing_publishers']:
+        while self.zero_remaining:
             self.publish()
             self.zero_remaining -= 1
         if not self.zero_remaining:

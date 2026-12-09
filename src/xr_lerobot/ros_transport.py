@@ -23,7 +23,8 @@ from typing import TextIO
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
-from .lan import Lan, current_lan
+from .lan import Lan
+from .wired_network import resolve_wired_lan
 
 
 @dataclass(frozen=True)
@@ -50,10 +51,15 @@ class Worker:
     failed: bool = False
 
 
-def wired_ros_environment(config, env):
+def wired_ros_environment(config, env, *, lan=None):
     """Use the OEM router on the configured Ethernet device directly."""
     robot = ipaddress.IPv4Address(config.get("ros_direct_robot_ip", "10.42.0.2"))
-    interface = config.get("ros_direct_interface", "enp2s0")
+    interface = lan.name if lan is not None else config.get("ros_direct_interface", "auto")
+    if interface == "auto" or not interface:
+        lan = resolve_wired_lan(config)
+        if lan is None:
+            raise ValueError("等待可连接整机的有线网卡")
+        interface = lan.name
     if (not isinstance(interface, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", interface)
         or interface.startswith(("wl", "lo"))):
         raise ValueError("原厂 ROS 直连需要明确的有线网卡")
@@ -90,19 +96,14 @@ class RosTransport:
         self.wired_graph = {}
         self.wired_aux = {}
         self.wired_events = {}
+        self.selected_network = None
 
     def _network(self, *, fresh=False):
         if self.network_source is not None:
             return self.network_source()
-        local = str(ipaddress.IPv4Address(self.p.config.get("ros_direct_local_ip", "10.42.0.1")))
         remote = str(ipaddress.IPv4Address(self.p.config.get("ros_direct_robot_ip", "10.42.0.2")))
-        interface = self.p.config.get("ros_direct_interface", "enp2s0")
-        if not isinstance(interface, str) or interface.startswith(("wl", "lo")):
-            raise ValueError("直连必须使用有线网卡")
-        lan = current_lan(interface=interface, preferred_host=local)
-        if lan is None or lan.host != local or not lan.contains_peer(remote):
-            return None
-        return DDSNetwork(lan, 0, ((self.direct_device_id, remote),))
+        lan = resolve_wired_lan(self.p.config)
+        return DDSNetwork(lan, 0, ((self.direct_device_id, remote),)) if lan else None
     @property
     def direct_wired(self):
         return True
@@ -130,6 +131,7 @@ class RosTransport:
                 "error": self.error, "state": self.phase, "generation": self.generation,
                 "worker_pid": worker.process.pid if worker else None,
                 "interface": worker.network.lan.name if worker else None,
+                "interface_mode": "auto" if self.p.config.get("ros_direct_interface", "auto") in (None, "", "auto") else "manual",
                 "local_ip": worker.network.lan.host if worker else None,
                 "peer_ips": sorted({ip for _, ip in worker.network.peers}) if worker else [],
                 "rejected_frames": self.rejected, "frequency_hz": 50,
@@ -171,8 +173,10 @@ class RosTransport:
                 now = time.monotonic()
                 try:
                     latest = self._network()
+                    self.selected_network = latest
                 except (OSError, ValueError, sqlite3.Error) as exc:
-                    reason = "已验证的网络状态暂不可用"
+                    self.selected_network = None
+                    reason = "有线网络检测失败"
                     self._retire(reason)
                     self._state("error", reason + "：" + str(exc)[:240])
                     self.stop.wait(retry_delay)
@@ -198,7 +202,7 @@ class RosTransport:
                         retry_delay = 1.0
                 if self.current is None:
                     if desired is None:
-                        self._state("waiting_network", "等待可用的局域网地址")
+                        self._state("waiting_network", "等待可连接整机的有线网卡（自动检测或手动指定）")
                     elif now >= max(stable_after, retry_at) and not self.stop.is_set() and not self.p.closing.is_set():
                         try:
                             self._launch(desired)
@@ -233,7 +237,7 @@ class RosTransport:
             env.pop("ROS_STATIC_PEERS", None)
             env.pop("CYCLONEDDS_URI", None)
             env.pop("ROS_AUTOMATIC_DISCOVERY_RANGE", None)
-            env = wired_ros_environment(self.p.config, env)
+            env = wired_ros_environment(self.p.config, env, lan=network.lan)
             command = "source " + shlex.quote(str(setup)) + " && exec " + shlex.join([
                 "/usr/bin/python3", str(self.worker), "--fd", str(child.fileno()),
                 "--device-id", self.p.device_id,
@@ -370,6 +374,21 @@ class RosTransport:
                     raise ValueError("原厂双臂位置订阅端未就绪")
                 raise ValueError("原厂双臂健康反馈缺失、陈旧或存在故障")
             raise ValueError(self.error or "有线 ROS2 未收到新鲜的原厂双臂反馈，请检查网线与 Zenoh")
+
+    def base_generation(self):
+        with self.condition:
+            return self.current.generation if self.ready else None
+
+    def ensure_base(self, timeout=.2):
+        deadline=time.monotonic()+timeout
+        with self.condition:
+            while not self.stop.is_set():
+                if self.ready and self.wired_graph.get('base_ready') is True:
+                    return self.current.generation
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                self.condition.wait(min(.05,remaining))
+            raise ValueError('底盘有线发布通道尚未就绪')
 
     def wired_exchange(self, operation, values, *, generation=None, timeout=.35):
         pass

@@ -690,7 +690,8 @@ def test_button_calibration_persist_and_validate(tmp_path,monkeypatch):
     p=platform(tmp_path,'trainer');p.leader=SimpleNamespace(capture_hold=SimpleNamespace(active=False,public=lambda:{'state':'RELEASED'}))
 
     client=TestClient(create_app(p,False),base_url='http://testserver:8092')
-    assert client.get('/api/v1/leader/handheld-capture/button-calibration').json()=={'calibration':None}
+    from xr_lerobot.handheld_buttons import DEFAULT_BUTTON_CALIBRATION
+    assert client.get('/api/v1/leader/handheld-capture/button-calibration').json()=={'calibration':DEFAULT_BUTTON_CALIBRATION,'source':'default'}
     good={'up':4,'down':0,'left':1,'right':2,'center':3}
     r=client.post('/api/v1/leader/handheld-capture/button-calibration',json={'left':good,'right':good})
     assert r.status_code==200 and r.json()['calibration']['left']==good

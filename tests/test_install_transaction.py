@@ -154,6 +154,12 @@ def test_root_helper_snapshot_restores_files_and_socket_state(tmp_path,monkeypat
     m=module();files=tuple(str(tmp_path/('file'+str(i))) for i in range(4))
     for name in files[:3]:Path(name).write_text('original '+name)
     monkeypatch.setattr(m,'HELPER_FILES',files)
+    monkeypatch.setattr(m,'serial_permissions_snapshot',lambda: {'fixture':True})
+    monkeypatch.setattr(m,'audio_permissions_snapshot',lambda: {'audio_fixture':True})
+    audio_restored=[]
+    monkeypatch.setattr(m,'restore_audio_permissions',lambda saved: audio_restored.append(saved))
+    restored=[]
+    monkeypatch.setattr(m,'restore_serial_permissions',lambda saved: restored.append(saved))
     monkeypatch.setattr(m.os,'geteuid',lambda:0)
     monkeypatch.setattr(m.os,'chown',lambda *args:None)
     calls=[]
@@ -166,6 +172,8 @@ def test_root_helper_snapshot_restores_files_and_socket_state(tmp_path,monkeypat
     m.helper_state(token,backup_root=backup)
     for name in files:Path(name).write_text('new')
     m.helper_state(token,True,backup_root=backup)
+    assert restored == [{'fixture':True}]
+    assert audio_restored == [{'audio_fixture':True}]
     for name in files[:3]:assert Path(name).read_text()=='original '+name
     assert not Path(files[3]).exists()
     assert ['systemctl','start','xr-leader-usb.socket'] in calls
@@ -233,3 +241,50 @@ def test_legacy_unit_passes_real_systemd_verification(tmp_path, monkeypatch):
     m=module();path=tmp_path/'xr-legacy.service'
     path.write_text(m.legacy_unit('',tmp_path/'app with spaces',Path(sys.executable)))
     subprocess.run(['systemd-analyze','--user','verify','--man=no',str(path)],check=True)
+
+
+@pytest.mark.parametrize('was_member', [False, True])
+def test_serial_permissions_rollback_restores_only_original_device_and_new_membership(tmp_path, monkeypatch, was_member):
+    import stat
+    from types import SimpleNamespace
+    m = module()
+    user = SimpleNamespace(pw_name='testuser', pw_uid=1000, pw_gid=1000)
+    group = SimpleNamespace(gr_gid=20, gr_mem=['testuser'])
+    monkeypatch.setattr(m.pwd, 'getpwnam', lambda _: user)
+    monkeypatch.setattr(m.grp, 'getgrnam', lambda _: group)
+    dev=tmp_path/'dev';dev.mkdir()
+    original, replaced = dev/'ttyACM0', dev/'ttyACM1'
+    saved=dict(user='testuser',uid=1000,dialout_member=was_member,nodes=[
+        dict(name=node.name,inode=11,rdev=166,uid=0,gid=20,mode=0o660) for node in (original,replaced)])
+    real_lstat=Path.lstat
+    monkeypatch.setattr(Path,'lstat',lambda p,*a,**kw:
+        SimpleNamespace(st_mode=stat.S_IFCHR,st_ino=11 if p==original else 12,st_rdev=166)
+        if p in (original,replaced) else real_lstat(p,*a,**kw))
+    calls, owners, modes = [], [], []
+    monkeypatch.setattr(m,'run',lambda a: calls.append(a))
+    monkeypatch.setattr(m.os,'chown',lambda *a,**kw: owners.append((a,kw)))
+    monkeypatch.setattr(m.os,'chmod',lambda *a,**kw: modes.append((a,kw)))
+    m.restore_serial_permissions(saved,dev)
+    assert calls == ([] if was_member else [['gpasswd','-d','testuser','dialout']])
+    assert owners == [((original,0,20),{'follow_symlinks':False})]
+    assert modes == [((original,0o660),{'follow_symlinks':False})]
+
+
+def test_serial_permissions_snapshot_filters_usb_and_captures_prior_access(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+    m = module()
+    user=SimpleNamespace(pw_name='testuser',pw_uid=1000,pw_gid=1000)
+    monkeypatch.setattr(m.pwd,'getpwnam',lambda _:user)
+    monkeypatch.setattr(m.grp,'getgrnam',lambda _:SimpleNamespace(gr_gid=20,gr_mem=[]))
+    sys_tty=tmp_path/'tty';dev=tmp_path/'dev';sys_tty.mkdir();dev.mkdir()
+    for i,vid in enumerate(['2e88','1234']):
+        usb=tmp_path/f'usb{i}';usb.mkdir();(usb/'idVendor').write_text(vid);(usb/'idProduct').write_text('4603')
+        entry=sys_tty/f'ttyACM{i}';entry.mkdir();(entry/'device').symlink_to(usb)
+    real_lstat=Path.lstat
+    monkeypatch.setattr(Path,'lstat',lambda p,*a,**kw:
+        SimpleNamespace(st_mode=stat.S_IFCHR|0o660,st_ino=11,st_rdev=166,st_uid=0,st_gid=20)
+        if p.parent==dev else real_lstat(p,*a,**kw))
+    saved=m.serial_permissions_snapshot('testuser',sys_tty,dev)
+    assert saved==dict(user='testuser',uid=1000,dialout_member=False,nodes=[
+        dict(name='ttyACM0',inode=11,rdev=166,uid=0,gid=20,mode=0o660)])

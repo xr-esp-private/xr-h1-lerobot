@@ -174,3 +174,65 @@ def test_root_operation_rejects_queued_expired_request_and_stops_at_deadline(tmp
     with pytest.raises(TimeoutError, match='超时'):
         helper.handle(request, mapping)
     assert time.monotonic()-started < .4
+
+
+@pytest.mark.parametrize('already_member', [False, True])
+def test_installer_grants_existing_and_future_leader_access_without_session_restart(tmp_path, monkeypatch, already_member):
+    import stat
+    from types import SimpleNamespace
+    installer = tool('install_usb_mapping')
+    user = SimpleNamespace(pw_name='wlab', pw_uid=1000, pw_gid=1000)
+    group = SimpleNamespace(gr_gid=20, gr_mem=['wlab'] if already_member else [])
+    monkeypatch.setattr(installer.grp, 'getgrnam', lambda name: group if name == 'dialout' else None)
+    dev = tmp_path/'dev'; dev.mkdir()
+    left, right, unrelated = [dev/n for n in ('ttyACM0', 'ttyACM1', 'ttyUSB0')]
+    for node in (left, right, unrelated): node.touch()
+    devices = [dict(node=str(node), vid=vid, pid=pid) for node, vid, pid in
+               [(left, '2e88', '4603'), (right, '2e88', '4603'), (unrelated, '1234', '5678')]]
+    monkeypatch.setattr(installer.runpy, 'run_path', lambda path: {'inventory':lambda *a: devices})
+    original_lstat = Path.lstat
+    monkeypatch.setattr(Path, 'lstat', lambda p, *a, **kw: SimpleNamespace(st_mode=stat.S_IFCHR | 0o660)
+                        if p in (left, right) else original_lstat(p, *a, **kw))
+    calls, owners, modes = [], [], []
+    monkeypatch.setattr(installer.subprocess, 'run', lambda args, **kw: calls.append(args))
+    monkeypatch.setattr(installer.os, 'chown', lambda *a, **kw: owners.append((a, kw)))
+    monkeypatch.setattr(installer.os, 'chmod', lambda *a, **kw: modes.append((a, kw)))
+    for _ in range(2):
+        installer.configure_serial_permissions(user, tmp_path/'rules', tmp_path/'sys', dev)
+    content = (tmp_path/'rules'/installer.PERMISSIONS_RULE).read_text()
+    assert 'ATTRS{idVendor}=="2e88"' in content and 'ATTRS{idProduct}=="4603"' in content
+    assert 'OWNER="wlab", GROUP="dialout", MODE="0660"' in content
+    assert (['usermod','-a','-G','dialout','wlab'] in calls) is not already_member
+    assert calls.count(['udevadm','control','--reload-rules']) == 2
+    assert all(c[0] in ('usermod', 'udevadm') for c in calls)
+    for node in (left, right):
+        assert ((node,1000,20), {'follow_symlinks':False}) in owners
+        assert ((node,0o660), {'follow_symlinks':False}) in modes
+    assert not any(a[0] == unrelated for a, kw in owners + modes)
+
+
+def test_installer_does_not_follow_permission_rule_symlink_or_serial_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    installer = tool('install_usb_mapping')
+    user = SimpleNamespace(pw_name='wlab', pw_uid=1000, pw_gid=20)
+    monkeypatch.setattr(installer.grp, 'getgrnam', lambda _: SimpleNamespace(gr_gid=20, gr_mem=[]))
+    monkeypatch.setattr(installer.subprocess, 'run', lambda *a, **kw: None)
+    rules=tmp_path/'rules'; rules.mkdir()
+    outside=tmp_path/'outside'; outside.write_text('keep')
+    (rules/installer.PERMISSIONS_RULE).symlink_to(outside)
+    with pytest.raises(ValueError, match='符号链接'):
+        installer.configure_serial_permissions(user, rules)
+    assert outside.read_text()=='keep'
+    (rules/installer.PERMISSIONS_RULE).unlink()
+    monkeypatch.setattr(installer.os, 'chown', lambda *a, **kw: None)
+    dev=tmp_path/'dev';dev.mkdir();node=dev/'ttyACM0';node.symlink_to(outside)
+    monkeypatch.setattr(installer.runpy, 'run_path', lambda _: {'inventory': lambda *a:[
+        dict(node=str(node),vid='2e88',pid='4603')]})
+    with pytest.raises(ValueError, match='不是字符设备'):
+        installer.configure_serial_permissions(user, rules, tmp_path/'sys', dev)
+    assert outside.read_text()=='keep'
+
+
+def test_permissions_rule_is_in_transactional_system_snapshot():
+    installer = tool('install_release')
+    assert '/etc/udev/rules.d/99-z-xr-leader-permissions.rules' in installer.HELPER_FILES
