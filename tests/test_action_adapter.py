@@ -3,7 +3,17 @@ import math
 
 import pytest
 
-from xr_lerobot.action_adapter import JOINT_NAMES, contract, dispatch, motor_to_logical, move_calls
+from xr_lerobot.action_adapter import (JOINT_NAMES, contract, dispatch, motor_to_logical, move_calls,
+                                       same_contract)
+
+
+def test_retired_coordinate_hash_never_blocks_vendor_contracts():
+    live = {"coordinate_space": "vendor_joint", "joint_names": JOINT_NAMES, "unit": "rad"}
+    assert same_contract(live, {**live, "calibration_sha256": "a" * 64})
+    assert not same_contract(live, {**live, "joint_names": list(reversed(JOINT_NAMES))})
+    logical = {**live, "coordinate_space": "logical_joint", "calibration_sha256": "a" * 64}
+    assert not same_contract(logical, {**logical, "calibration_sha256": "b" * 64})
+
 
 
 @pytest.fixture

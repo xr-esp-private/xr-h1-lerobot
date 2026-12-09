@@ -9,7 +9,7 @@ import uuid
 import secrets
 import math
 from .core import safe_id,utc
-from .action_adapter import JOINT_NAMES,finite
+from .action_adapter import JOINT_NAMES,finite,same_contract
 from .follow_driver import FakeDriver,vector
 from .action_recording import ActionRecorder
 from .follow_audit import DiagnosticAudit
@@ -120,12 +120,9 @@ class Execution:
                 q=vector(state['position_rad']);s['contract']=state['contract']
                 if spec['speed_mode']=='source':
                     if state.get('stream_dynamic_protocol')!=1:raise ValueError('整机持续原速随动接口尚未部署')
-                    bounds=state.get('joint_limits')
-                    if not isinstance(bounds,list) or len(bounds)!=14:raise ValueError('整机关节限位缺失')
-                    for bound in bounds:
-                        if finite(bound['minimum_rad'])>=finite(bound['maximum_rad']):raise ValueError('整机关节限位无效')
-                    s['joint_limits']=bounds
-                if spec['mode']=='hardware' and spec['action_contract']!=s['contract']:raise ValueError('H1标定/动作合同不匹配')
+                    # No joint soft limits are applied: the OEM driver owns them.
+                    s['joint_limits']=state.get('joint_limits') or []
+                if spec['mode']=='hardware' and not same_contract(spec['action_contract'],s['contract']):raise ValueError('H1标定/动作合同不匹配')
                 lease_started=self.clock()
                 if spec['speed_mode']=='source':self.driver.begin(s['id'],q,spec['velocity'],spec['ttl_ms'],dynamic=True)
                 else:self.driver.begin(s['id'],q,spec['velocity'],spec['ttl_ms'])
@@ -209,7 +206,7 @@ class Execution:
                 if not isinstance(gripper,list) or len(gripper)!=2 or any(isinstance(g,bool) or not isinstance(g,(int,float)) or not (g==-1 or 0<=g<=1) for g in gripper):raise ValueError('爪子开度需为-1或0..1')
                 gripper=[float(g) for g in gripper]
             limited=[]
-            if s['spec'].get('speed_mode')=='source':
+            if s['spec'].get('speed_mode')=='source' and s['joint_limits']:
                 for i,bound in enumerate(s['joint_limits']):
                     clamped=max(bound['minimum_rad'],min(bound['maximum_rad'],q[i]))
                     if clamped!=q[i]:limited.append(JOINT_NAMES[i])
@@ -261,7 +258,7 @@ class Execution:
                     if n in held:
                         q[i]=s['held_positions'][n]
                         if velocities is not None:velocities[i]=0.
-                    elif s['spec'].get('speed_mode')=='source':
+                    elif s['spec'].get('speed_mode')=='source' and s['joint_limits']:
                         bound=s['joint_limits'][i]
                         q[i]=max(bound['minimum_rad'],min(bound['maximum_rad'],q[i]))
                 if s.get('capture_initial_alignment'):
@@ -434,7 +431,7 @@ class Execution:
                     if max(abs(q[i]-current[i]) for i in range(14) if i not in (6,13))>.1:
                         raise ValueError('前六轴的轨迹接入位置差过大，请先回到同一轨迹附近')
                     goal=vector((body.get('work_pose') or {}).get('position_rad')) if replay=='work' else None
-                    if goal is not None:
+                    if goal is not None and s['joint_limits']:
                         for i in (6,13):
                             limit=s['joint_limits'][i]
                             if not limit['minimum_rad']<=goal[i]<=limit['maximum_rad']:
@@ -446,7 +443,8 @@ class Execution:
                             and self.recorder is None and state.get('contract')==s['contract']):
                         raise ValueError('初次对齐仅可在有线跟随调姿开始时使用')
                     bounds=s['joint_limits']
-                    goal=[max(b['minimum_rad'],min(b['maximum_rad'],v)) for v,b in zip(q,bounds)]
+                    goal=([max(b['minimum_rad'],min(b['maximum_rad'],v)) for v,b in zip(q,bounds)]
+                          if bounds else q[:])
                     gap=max(abs(a-b) for a,b in zip(goal,current))
                     duration=gap/INITIAL_ALIGNMENT_SPEED+8.
                     now=self.clock()

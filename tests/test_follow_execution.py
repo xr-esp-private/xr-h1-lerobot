@@ -73,8 +73,9 @@ def test_invalid_targets_do_not_reach_driver(tmp_path,change):
     assert e.get(s['id'],'admin')['received_count']==0;e.close()
 
 
-def test_hardware_defaults_off_and_model_contract(tmp_path):
-    p=platform(tmp_path);e=Execution(p,factory=lambda:pytest.fail('no hardware reads'))
+def test_hardware_requires_explicit_enable_and_model_contract(tmp_path):
+    # Workstation default enables the entry; an explicit false must still block it.
+    p=platform(tmp_path,allow_hardware_execution=False);e=Execution(p,factory=lambda:pytest.fail('no hardware reads'))
     with pytest.raises(ValueError,match='尚未启用'):e.begin({**SPEC,'mode':'hardware','confirm':True},'admin','key')
     p.config['allow_hardware_execution']=True;e=Execution(p,factory=FakeDriver)
     with pytest.raises(ValueError,match='合同不匹配'):e.begin({**SPEC,'mode':'hardware','confirm':True},'admin','key')

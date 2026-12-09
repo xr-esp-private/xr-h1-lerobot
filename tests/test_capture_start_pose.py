@@ -65,9 +65,9 @@ def test_pose_record_allows_stationary_frame_skew(pose_context):
     with pytest.raises(ValueError,match='未就绪'):capture_pose.record(p,l,'wired-h1',robot)
 
 
-def test_pose_record_rejects_stale_and_clamps_limits(pose_context):
+def test_pose_record_rejects_stale_and_keeps_measured_angles(pose_context):
     # 2026-10-29 用户要求:不再检测摆稳/速度(受力保持即保存),仅拒陈旧/状态/NaN。
-    # 软件限位夹紧，越界轴记在限位上。
+    # 2026-12-09 用户要求取消限位:记录实测角，不做软限位夹紧。
     p,l,robot,_=pose_context;original=l.state
     for change in ({'feedback_age_s':.3},{'status':1},{'raw_rad':float('nan')}):
         sample=original();sample['joints'][0].update(change);l.state=lambda:sample
@@ -78,7 +78,8 @@ def test_pose_record_rejects_stale_and_clamps_limits(pose_context):
     assert pose['raw_motor_rad']['left'][0]==sample['joints'][0]['raw_rad']
     sample=original();sample['position_rad'][0]=1.5;l.state=lambda:sample
     pose=capture_pose.record(p,l,'wired-h1',robot)
-    assert pose['position_rad'][0]==1. and pose['position_rad'][1:]==[.2]*13
+    assert pose['position_rad'][0]==1.5 and pose['position_rad'][1:]==[.2]*13
+    assert 'robot_joint_limits' not in pose
 
 
 def tick_hold(h,l,clock,count=1):

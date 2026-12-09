@@ -18,8 +18,8 @@
 | ros_direct_robot_ip | 10.42.0.2 | 原厂Zenoh整机地址，端口7447 |
 | ros_direct_device_id | wired-h1 | 固定连接对象ID |
 | allow_hardware_execution | true | 工作站默认开放真机执行入口，仍须操作者手动启动；显式 false 保留 |
-| ros_direct_joint_limits | 无 | 经现场核验的14轴minimum_rad/maximum_rad |
-| ros_direct_calibration_sha256 | 无 | 原厂坐标绑定哈希，禁止凭空生成 |
+
+本机不校验关节软限位，也不保存任何限位表：位置流按原厂关节顺序直接发布，越界由原厂驱动自身保护。旧配置中的 `ros_direct_joint_limits`（手工限位）、`ros_direct_calibration_sha256`（本项目自造的“坐标绑定哈希”）已废弃，归一化时移除；从整机 `/robot_description` 读取限位的做法也已撤除。
 
 ROS域固定0，RMW固定rmw_zenoh_cpp，不再设置CycloneDDS XML或静态配对peer。USB设备、按键/夹爪标定、作业姿态和轨迹继续由 `var/` 中的既有记录管理，不复制到默认模板。
 

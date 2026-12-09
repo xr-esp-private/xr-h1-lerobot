@@ -116,6 +116,27 @@ const nextHint=computed(()=>{
  if(st==='RECORDING')return `按【${stopKey.value}】结束本段并保存，随后自动返回固定作业姿态`
  return ''
 })
+// 提示集中显示在右栏：左栏只留操作控件，避免提示越堆越长把按钮挤走。
+const notices=computed(()=>{
+ const list:{level:'error'|'warn'|'info';text:string}[]=[]
+ const st=status.value,home=st.home_release
+ if(st.error||error.value)list.push({level:'error',text:error.value||st.error})
+ if(st.holding?.error)list.push({level:'error',text:'示教臂保持：'+st.holding.error})
+ if(st.base_motion?.error)list.push({level:'error',text:'底盘：'+st.base_motion.error+'；请松开全部运动键后重试。'})
+ if(st.base_motion?.stop_pending)list.push({level:'error',text:'底盘停止消息待补发，请检查有线连接和底盘订阅；恢复连接后只补发零速，不恢复运动。'})
+ if(home?.error||st.unpower?.error)list.push({level:'error',text:home?.error||st.unpower?.error})
+ if(st.trajectory_test?.error)list.push({level:'error',text:'轨迹测试：'+st.trajectory_test.error})
+ if(st.mirror_error)list.push({level:'warn',text:'作业姿态已保存，但对侧镜像轨迹未生成：'+st.mirror_error+'（需要双侧自动镜像时，先完成示教零位/方向适配再重新记录）'})
+ if(activeSide.value!=='both')list.push({level:'info',text:`本轮仅${scopeLabel.value}参与示教；另一侧关节及夹爪保持作业姿态。${switchHint.value}。功能键按已保存的手柄侧生效，不受采集范围限制。`})
+ else if(singleSide.value)list.push({level:'info',text:`${switchHint.value}。开始、结束、记录各用独立按键，键位见上方手柄图。`})
+ if(activeSide.value==='both'&&(st.mirrored_from||st.start_pose?.return_trajectory?.mirrored))list.push({level:'info',text:`已按${(st.mirrored_from||st.start_pose?.return_trajectory?.demonstrated_side)==='right'?'右':'左'}侧示教镜像对侧轨迹与作业姿态。双臂到位后可开始采集。`})
+ if(!home?.active&&home?.result==='completed')list.push({level:'info',text:'双方已回 HOME，示教臂已卸力。'})
+ else if(!home?.active&&home?.result==='stopped')list.push({level:'info',text:'联动已停止，请查看示教臂的保持状态。'})
+ else if(!home?.active&&st.start_pose?.return_trajectory)list.push({level:'info',text:'结束采集会话后可联动回 HOME。双方到位后，示教臂左右依次慢卸力。'})
+ if(st.trajectory_test?.active)list.push({level:'info',text:'仅示教臂测试到位后双臂受力保持：可切换方向继续测，或结束本轮卸力。'})
+ list.push({level:'warn',text:'串口或反馈中断会语音提醒并中止采集。断开侧无法保证保持，请立即托住。'})
+ return list
+})
 const diagramReady=computed(()=>!missingHandhelds.value&&calibrated.value&&status.value.enabled&&!status.value.trajectory_test?.active&&!status.value.home_release?.active&&!status.value.switching&&!status.value.worker_busy)
 const availableBits=(side:string)=>{
  if(!diagramReady.value&&!status.value.base_motion?.enabled)return []
@@ -249,9 +270,6 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
      <div class="inline-row cameras"><span class="field-caption">录制相机</span><label v-for="c in ['left','right','head']" :key="c" class="check"><input type="checkbox" v-model="cameras" :value="c">{{cameraNames[c]}}</label></div>
      <div class="inline-row map-summary"><span class="hint">按键绑定：开始 {{startSide==='left'?'左':'右'}}手柄·{{startDir}}键 · 结束 {{stopSide==='left'?'左':'右'}}手柄·{{stopDir}}键 · 记录 {{saveSide==='left'?'左':'右'}}手柄·{{saveDir}}键<template v-if="singleSide"> · 单条切换 {{sideName(toggleSide)}}·{{toggleDir}}键</template><template v-if="!calibrated"> · <em class="cal-flag">未标定·默认键位</em></template></span></div>
      <p v-if="status.base_motion?.active" class="hint">底盘：{{motionNames[status.base_motion.direction]}} · 按住持续发送，松开停止</p>
-     <p v-if="status.base_motion?.error" class="capture-error" role="alert">底盘：{{status.base_motion.error}}；请松开全部运动键后重试。</p>
-     <p v-if="status.base_motion?.stop_pending" class="capture-error" role="alert">底盘停止消息待补发，请检查有线连接和底盘订阅；恢复连接后只补发零速，不恢复运动。</p>
-     
      <div class="inline-row voice-row"><button class="secondary" @click="perform(async()=>{await api(path+'/voice-test','POST',{});heard=true})">试听声音</button><label class="check"><input type="checkbox" v-model="heard">已听到训练端声音</label><span class="hint">提示音已增强 · 不录音</span></div>
      <div class="prepare-box"><label class="check safety-check"><input type="checkbox" v-model="confirmed"><span>我已站到示教臂旁并托住、让开双方运动区域。跟随调姿及录制卸力期间不离开；启用已存作业姿态及片段结束会自动返回固定作业姿态。</span></label><div class="fields"><button class="prepare-button" :disabled="!confirmed||!heard||!target||!cameras.length" @click="enable(true)">{{poseReady?'重新跟随调姿 · 设置作业姿态':'进入跟随调姿 · 设置作业姿态'}}</button><button class="prepare-button secondary" :disabled="!confirmed||!heard||!target||!cameras.length||!poseReady" @click="enable(false)">使用已存作业姿态 · 启用本轮</button></div></div>
      <div class="inline-row"><label class="check"><input type="checkbox" v-model="gravityComp" :disabled="!status.holding?.gravity_available">示教时启用零重力模式（官方动力学重力补偿）</label><span v-if="!status.holding?.gravity_available" class="hint">未检测到示教臂动力学模型</span></div>
@@ -267,14 +285,10 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
         <span role="status">{{status.trajectory_test.direction==='return'?'正在测试回 HOME':'正在测试去作业姿态'}}</span>
         <button class="danger" :disabled="busy" @click="perform(()=>api(path+'/end-session','POST',{}))">停止轨迹测试</button>
       </template>
-      <span v-if="status.trajectory_test?.error" class="hint" style="color:#a64237">{{status.trajectory_test.error}}</span>
-      <span class="hint">仅示教臂测试到位后双臂受力保持：可切换方向继续测，或勾选下方“结束本轮”卸力。</span>
     </div>
     <div v-if="status.enabled&&!status.trajectory_test?.active&&!status.home_release?.active" class="active-controls">
      <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。{{singleSide?switchHint+'。':''}}从HOME拖到作业姿态，<strong>此过程自动记录回程轨迹</strong>（第一帧=HOME、末帧=作业姿态）；<em>长按【{{saveKey}}】1秒</em>，统一保持并保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide!=='both'?'另一侧保持。':'只拖一侧时，回放会按标定镜像到另一侧；两侧都拖过时，各自回放实录轨迹。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
      <p v-else-if="status.state==='HOLDING'" class="session-info">{{status.work_pose_ready?(status.config?.gravity_compensation && status.holding?.gravity_available?'已回到固定作业姿态。开始本段时，参与采集的示教臂会自动进入零重力。':'已回到固定作业姿态。'):'当前仅受力保持，尚未确认作业姿态。请点击回作业姿态。'}}</p>
-     <p v-if="singleSide&&activeSide==='both'" class="hint">{{switchHint}}。开始、结束、记录各用独立按键，具体键位见右侧“手柄操作”。</p>
-     <p v-if="activeSide!=='both'" class="note">本轮仅{{scopeLabel}}参与示教；另一侧关节及夹爪保持作业姿态。{{switchHint}}。功能键按已保存的手柄侧生效，不受采集范围限制。</p>
      <div class="inline-row"><button v-if="status.setting_pose" :disabled="busy||status.state!=='ADJUSTING'" @click="savePose">保存作业姿态并保持</button><button :disabled="busy||status.state!=='HOLDING'||!status.work_pose_ready" @click="perform(()=>api(path+'/action','POST',{action:'start'}))">开始本段</button><button :disabled="busy||status.state!=='HOLDING'" @click="perform(()=>api(path+'/action','POST',{action:'return_work'}))">回作业姿态</button><button :disabled="busy||status.state!=='RECORDING'" @click="perform(()=>api(path+'/action','POST',{action:'stop'}))">结束并保存</button><button class="danger" :disabled="busy" @click="perform(()=>api(path+'/abort','POST',{}))">停止全部</button></div>
      <p class="session-info">已保存 <strong>{{status.saved_segments}}</strong> 段<span v-if="status.session_id"> · 会话 {{status.session_id.slice(0,8)}}</span></p>
     </div>
@@ -293,10 +307,6 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
       </template>
       <button v-if="status.park_request_id" class="danger" :disabled="stoppingPark" @click="stopRobotReturn">{{stoppingPark?'正在请求停止…':'停止整机回位（保持）'}}</button>
      </div>
-     <p v-if="status.home_release?.error||status.unpower?.error" class="capture-error" role="alert">{{status.home_release?.error||status.unpower?.error}}</p>
-     <p v-else-if="!status.home_release?.active&&status.home_release?.result==='completed'" class="hint" role="status">双方已回 HOME，示教臂已卸力。</p>
-     <p v-else-if="!status.home_release?.active&&status.home_release?.result==='stopped'" class="hint" role="status">联动已停止，请查看示教臂的保持状态。</p>
-     <p v-else-if="!status.home_release?.active" class="hint">结束采集会话后可联动回 HOME。双方到位后，示教臂左右依次慢卸力。</p>
      <details v-if="!status.enabled&&!status.home_release?.active" class="hint">
       <summary>单独回位或卸力</summary>
       <div class="exit-actions">
@@ -305,10 +315,6 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
       </div>
      </details>
     </div>
-    <p v-if="activeSide==='both' && (status.mirrored_from || status.start_pose?.return_trajectory?.mirrored)" class="hint">已按{{(status.mirrored_from || status.start_pose?.return_trajectory?.demonstrated_side)==='right'?'右':'左'}}侧示教镜像对侧轨迹与作业姿态。双臂到位后可开始采集。</p>
-    <p v-if="status.holding?.error" class="capture-error" role="alert">{{status.holding.error}}</p>
-    <p v-if="status.error||error" class="capture-error" role="alert">{{error||status.error}}</p>
-    <p class="hint safety-note">串口或反馈中断会语音提醒并中止采集。断开侧无法保证保持，请立即托住。</p>
    </div>
    <div class="capture-visuals">
    <CaptureCameraPreview :target="target" :cameras="cameras" :wired="wiredOnly||wiredTarget"/>
@@ -317,6 +323,9 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
     <strong>手柄操作</strong><span v-if="!calibrated" class="grip-state">按键待标定</span>
     <span class="grip-op-hint" :class="{'grip-op-warning':missingHandhelds||!calibrated}">{{nextHint}}</span>
     <button class="secondary grip-op-toggle" @click="toggleGripCard">{{gripCollapsed?'展开':'收起'}}</button>
+   </div>
+   <div v-if="!gripCollapsed&&notices.length" class="op-notices" role="status" aria-live="polite">
+    <p v-for="(item,index) in notices" :key="index" :class="item.level==='error'?'op-notice error':item.level==='warn'?'op-notice warn':'op-notice'">{{item.text}}</p>
    </div>
    <div v-if="!gripCollapsed" class="grip-pair main">
     <GripDiagram v-for="side in (['left','right'] as const)" :key="'main-'+side" :side="side"
@@ -412,6 +421,10 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
 .grip-op-hint{flex:1;min-width:140px;font-size:12px;color:#1f6e3a;font-weight:600;line-height:1.5}
 .grip-op-hint.grip-op-warning{color:#8a5a17}
 .grip-op-toggle{flex:none;padding:5px 10px;font-size:11px}
+.op-notices{display:flex;flex-direction:column;gap:6px;margin:10px 0 0;max-height:34vh;overflow:auto}
+.op-notice{font-size:11px;line-height:1.6;color:#3f5a4a;background:#f1f6ee;border-left:3px solid #a8c19b;border-radius:0 4px 4px 0;padding:7px 9px;margin:0;overflow-wrap:anywhere}
+.op-notice.warn{color:#6d5518;background:#fdf6e3;border-left-color:#d9b45a}
+.op-notice.error{color:#a64237;background:#fdf0eb;border-left-color:#cf7a68}
 .grip-pair.main{margin:16px 0 10px;width:100%}
 .map-summary{margin:16px 0;align-items:flex-start}.map-summary .hint{flex:1 1 230px;margin:0}.map-summary button{flex:none}.map-actions{margin-top:16px;padding-top:14px;border-top:1px solid #e7ece4;justify-content:flex-end}.handheld-capture{border:1px solid #a5bca0;padding:18px}.section-title{margin-bottom:7px}.intro{font-size:12px;color:#6e8074;line-height:1.6;margin:0 0 16px}.capture-layout{display:grid;grid-template-columns:minmax(320px,1.05fr) minmax(240px,1fr);gap:20px;align-items:start}.capture-controls{min-width:0}.capture-visuals{min-width:0;display:flex;flex-direction:column;gap:18px}fieldset{border:0;padding:0;margin:0;min-width:0}label{margin:0;gap:5px;font-size:12px;min-width:0}input,select{padding:8px 9px;height:35px;font-size:12px;min-width:0}button{font-size:12px;padding:9px 12px}.fields{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}.inline-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.check{display:flex;flex-direction:row;align-items:center;gap:6px;margin:0;line-height:1.6;color:#53695e}.check input{width:14px;height:14px;flex:none;margin:0;accent-color:#356a57}.cameras{margin:12px 0 16px;gap:14px}.field-caption{font-size:11px;color:#8a968e}.select-pair{display:grid;grid-template-columns:1fr 1fr;gap:6px}.signals{position:relative;display:flex;gap:8px 16px;flex-wrap:wrap;margin-top:11px;padding:9px;background:#f4f7f2;border-radius:6px}.signal-row{display:flex;align-items:center;gap:4px;font-size:10px;color:#77877d}.signal-row>span:first-child{margin-right:3px}.signal{display:inline-flex;align-items:center;gap:4px;font-family:monospace;background:#e7eee4;color:#82917e;border-radius:3px;padding:3px 5px}.signal b{font-weight:500;color:#4e6656}.signal.pressed{background:#bad9b3;color:#254d32}.polarity{font-size:10px;margin-left:auto}.hint{font-size:11px;color:#829087;line-height:1.6;margin:6px 0 0}.voice-row{border-top:1px solid #e7ece4;padding-top:12px;margin-top:12px;gap:8px 12px}.voice-row .hint{margin:0}.pose-box{padding:10px;border:1px solid #dae5d3;border-radius:7px;margin-top:10px;background:#fafcf8}.pose-heading{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px}.pose-heading span{font-size:10px;color:#7d8f78}.pose-key{margin-top:8px;gap:8px}.pose-key label{flex:1;min-width:80px}.pose-key button{padding:8px;font-size:11px;align-self:end}.prepare-box{margin-top:12px;padding:11px;background:#f4f7f1;border:1px solid #e1e9dc;border-radius:7px}.safety-check{align-items:flex-start;font-size:11px}.safety-check input{margin-top:2px}.prepare-button{margin-top:12px;width:100%;white-space:normal;line-height:1.6;min-height:52px}.adjusting-note{font-size:12px;line-height:1.7;color:#365f42;background:#edf5e6;padding:9px;border-radius:5px;margin:0 0 10px}.active-controls{border-top:1px solid #e2e9de;margin-top:12px;padding-top:12px}.session-info{font-size:11px;color:#687e6d;margin:8px 0 0;line-height:1.6}.exit-row{display:flex;flex-direction:column;gap:8px;border-top:1px solid #e2e9de;margin-top:12px;padding-top:12px}.exit-row label{font-size:11px}.exit-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.exit-row button{flex:none}.capture-error{font-size:12px;line-height:1.6;color:#a64237;background:#fdf0eb;border-radius:5px;padding:8px 10px;margin:10px 0 0;overflow-wrap:anywhere}.safety-note{margin-top:10px}@media(max-width:1000px) and (min-width:761px){.capture-layout{grid-template-columns:1fr}.capture-layout :deep(.camera-grid){grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:760px){.capture-layout{grid-template-columns:1fr;gap:16px}.fields{grid-template-columns:1fr}.button-fields{grid-template-columns:1fr 1fr}.select-pair{grid-template-columns:1fr}.handheld-capture{padding:14px}.cameras{gap:10px}.exit-row{flex-wrap:wrap}}
 </style>

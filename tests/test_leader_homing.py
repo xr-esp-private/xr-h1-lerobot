@@ -77,6 +77,13 @@ def test_fast_home_limit_rejects_without_tx(controller,speed):
     assert not l.arms['left']['transport'].calls
 
 
+def until_moving(m,l,t,side='left',limit=80):
+    for _ in range(limit):
+        if m.session['arms'][side]['phase']=='MOVING':return
+        step(m,l,t)
+    raise AssertionError(m.session['arms'][side]['phase'])
+
+
 def step(m,l,t,n=1):
     for _ in range(n):
         t[0]+=.02
@@ -155,7 +162,7 @@ def test_disable_failure_is_never_reported_success(controller):
 
 @pytest.mark.parametrize('change',['stale','torque','profile','position'])
 def test_failure_during_motion_stops_both_sides(controller,change):
-    m,l,t=controller;m.start(spec(m));step(m,l,t,4)
+    m,l,t=controller;m.start(spec(m));until_moving(m,l,t);step(m,l,t,1)
     if change=='stale':l.samples[NAMES[0]]['received_monotonic']-=1
     elif change=='torque':l.samples[NAMES[0]]['torque_nm']=6
     elif change=='profile':l.calibration.active['id']='different'
@@ -324,8 +331,7 @@ def test_manual_j7_reference_is_visible_but_not_an_actuated_target(controller):
 def test_startup_trajectory_accelerates_without_relaxing_feedback_guard(controller):
     m,l,t=controller
     for j in l.calibration.active['joints'].values():j['motor_reference_rad']=1.
-    m.start(spec(m,'left',10));step(m,l,t,2)
-    assert m.session['arms']['left']['phase']=='MOVING'
+    m.start(spec(m,'left',10));until_moving(m,l,t)
     previous=m.session['arms']['left']['command_raw_rad'][0]
     increments=[]
     for _ in range(55):
@@ -336,6 +342,73 @@ def test_startup_trajectory_accelerates_without_relaxing_feedback_guard(controll
     assert increments[20]<increments[40]<increments[-1]
     assert increments[-1]==pytest.approx(math.radians(10)*.02)
     assert max(increments)<=math.radians(10)*.02001
+
+
+def test_released_arm_is_caught_where_it_is_before_going_to_zero(controller):
+    # 2026-12-09 用户现场：重新调姿时先卸力，臂在使能前下落，旧实现直接报
+    # “反馈位置偏离允许跟踪范围”并再次卸力。现在先就地抓住再低速回零。
+    m,l,t=controller
+    for j in l.calibration.active['joints'].values():j['motor_reference_rad']=.6
+    tr=l.arms['left']['transport'];original=tr.home_command
+    def sagging(i,token,position=None,kp=0,kd=0):
+        if position is not None and kp<(20. if i<=4 else 6.):
+            l.samples[f'left_joint_{i}']['raw_rad']-=.03  # 伺服还没接管，臂继续下落
+            return
+        original(i,token,position,kp,kd)
+    tr.home_command=sagging
+    m.start(spec(m,'left',10))
+    for _ in range(600):
+        step(m,l,t)
+        if not m.active:break
+    state=m.public()
+    assert state['state']=='SUCCEEDED',state.get('message')
+    lane=state['arms']['left']
+    assert all(abs(q-z)<1e-6 for q,z in zip(lane['command_raw_rad'],lane['target_raw_rad']))
+
+
+def test_arm_that_cannot_be_held_stops_with_a_clear_message(controller):
+    m,l,t=controller
+    tr=l.arms['left']['transport'];original=tr.home_command
+    def jamming(i,token,position=None,kp=0,kd=0):
+        if position is not None:
+            l.samples[f'left_joint_{i}']['raw_rad']-=.08  # 抓不住，持续下沉
+            return
+        original(i,token,position,kp,kd)
+    tr.home_command=jamming
+    m.start(spec(m,'left'))
+    for _ in range(200):
+        step(m,l,t)
+        if not m.active:break
+    state=m.public()
+    assert state['state']=='FAILED' and '未能保持' in state['message']
+
+
+def test_arm_already_held_goes_to_zero_without_dropping_power(controller):
+    # 2026-12-09 用户要求：任意位置就近回零，不先卸力让它砸下来再重新使能。
+    m,l,t=controller
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    hold=CaptureHold(l,lambda:t[0]);l.capture_hold=hold
+    tr=l.arms['left']['transport']
+    for i in range(1,7):l.samples[f'left_joint_{i}']['status']=1
+    hold.arms['left']={'phase':'HELD','target':[.6]*6,'token':object(),'leased':True,'began':t[0]-5}
+    preview=m.preview('both',5)
+    assert preview['available'],preview['blockers']
+    assert preview['holding']==['left']
+    calls_before=len(tr.calls)
+    m.start(spec(m,'both',5))
+    for _ in range(900):
+        step(m,l,t)
+        if not m.active:break
+    state=m.public()
+    assert state['state']=='SUCCEEDED',state.get('message')
+    issued=tr.calls[calls_before:]
+    assert not [c for c in issued if c[0]=='disable']       # 全程不卸力
+    assert not [c for c in issued if c[0]=='enable']        # 也不再重新使能
+    positions=[c[2] for c in issued if c[0]=='position' and c[1]==1]
+    assert positions and all(abs(b-a)<=math.radians(5)*.02001 for a,b in zip(positions,positions[1:]))
+    assert positions[-1]==pytest.approx(.1)   # 已记录的零位参考（profile=0.1）
+    # 回零完成后保持通道原样交回，目标=零位。
+    assert hold.is_holding('left') and hold.arms['left']['target']==pytest.approx([.1]*6)
 
 
 def test_measured_overspeed_no_longer_aborts_return(controller):
@@ -351,7 +424,7 @@ def test_measured_overspeed_no_longer_aborts_return(controller):
 
 
 def test_fault_snapshot_identifies_axis_and_preserves_after_release(controller):
-    m,l,t=controller;m.start(spec(m));step(m,l,t,3)
+    m,l,t=controller;m.start(spec(m));until_moving(m,l,t);step(m,l,t,1)
     l.samples['left_joint_5']['torque_nm']=6.
     m.tick('left',t[0])
     snapshot=m.public()['fault']

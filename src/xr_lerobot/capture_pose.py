@@ -1,9 +1,8 @@
 """Recorded capture start pose; separate from calibration and never a raw target API."""
-import copy
 import math
 import uuid
 from .core import utc
-from .action_adapter import JOINT_NAMES
+from .action_adapter import JOINT_NAMES, same_contract
 from .follow_driver import vector
 from .leader.mapping import preview,held_names,execution_input,native_handheld,NATIVE_ANGLE_SOURCE
 
@@ -11,18 +10,10 @@ LIFT_TOLERANCE_M = 0.05  # 升降与记录差 5cm 内视为一致
 
 
 def validate_robot_pose(positions,state):
-    """Software limits clamp. An axis past its stop is stored at the stop and does not reject the pose."""
+    """Return the measured pose. Joint soft limits are not applied here."""
     q=vector(positions)
     if not state.get('valid'):raise ValueError('整机反馈未就绪，无法确认起始姿态')
-    bounds=state.get('joint_limits')
-    if not isinstance(bounds,list) or len(bounds)!=14:raise ValueError('缺少整机关节限位')
-    clamped=[]
-    for n,v,b in zip(JOINT_NAMES,q,bounds):
-        lo,hi=b['minimum_rad'],b['maximum_rad']
-        if isinstance(lo,bool) or isinstance(hi,bool) or not isinstance(lo,(int,float)) or not isinstance(hi,(int,float)) or not math.isfinite(lo) or not math.isfinite(hi) or lo>hi:
-            raise ValueError(n+'：整机关节限位无效')
-        clamped.append(min(hi,max(lo,v)))
-    return clamped
+    return q
 
 
 def motors_aligned(leader,state):
@@ -81,8 +72,7 @@ def record(p,leader,target,state,*,following_job=None,persist=True):
         pose={'id':uuid.uuid4().hex,'saved_at':utc(),'target_device_id':target,
             'leader_profile_version':sample['leader_profile_version'],'mapping_version':sample['mapping_version'],
             'device_ids':{s:sample['arms'][s]['device_id'] for s in ('left','right')},
-            'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract'],
-            'robot_joint_limits':copy.deepcopy(state['joint_limits'])}
+            'raw_motor_rad':raw,'position_rad':q,'action_contract':state['contract']}
         if native:pose['leader_angle_source']=NATIVE_ANGLE_SOURCE
         if isinstance(lift,(int,float)) and math.isfinite(lift):
             pose['lift_position_m']=float(lift)  # 升降高度影响抓取几何，随起点一起绑定
@@ -117,7 +107,7 @@ def validate(pose,leader,target,robot=None,*,require_connected=True):
         if require_connected and not all(leader.arms.get(side,{}).get('connected') for side in ('left','right')):
             raise ValueError('请先连接左右示教臂，并按实体侧选择串口')
     if robot is not None:
-        if robot.get('contract')!=pose['action_contract']:raise ValueError('整机标定已变化，请重新记录起始姿态')
+        if not same_contract(robot.get('contract'),pose['action_contract']):raise ValueError('整机标定已变化，请重新记录起始姿态')
         validate_robot_pose(pose['position_rad'],robot)
         recorded=pose.get('lift_position_m');current=robot.get('lift_position_m')
         if recorded is not None and current is not None and abs(current-recorded)>LIFT_TOLERANCE_M:

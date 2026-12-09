@@ -27,6 +27,22 @@ def contract(profile_bytes):
         "calibration_sha256": hashlib.sha256(profile_bytes).hexdigest()}
 
 
+def same_contract(left, right):
+    """Compare live and saved contracts.
+
+    The wired vendor contract no longer carries the retired hand-made
+    `calibration_sha256` binding, so poses and jobs recorded before that field
+    was removed must stay comparable. Logical (leader-calibrated) contracts
+    keep the strict comparison, where the hash is a real calibration identity.
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return left == right
+    if "vendor_joint" not in (left.get("coordinate_space"), right.get("coordinate_space")):
+        return left == right
+    return ({k: v for k, v in left.items() if k != "calibration_sha256"}
+            == {k: v for k, v in right.items() if k != "calibration_sha256"})
+
+
 def motor_to_logical(values, profile):
     """For converting historical raw observations, never for inventing action labels."""
     result = []

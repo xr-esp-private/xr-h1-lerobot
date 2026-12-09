@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 
+# The wired path publishes without joint soft limits; the OEM driver owns them.
+
 
 def load_wire():
     path = Path(__file__).parents[1] / "tools" / "ros" / "wired_position.py"
@@ -66,6 +68,40 @@ def test_position_lease_rejects_stale_input_and_never_repeats_target(monkeypatch
     paced.submit({"id": "session", "position_rad": [.09] * 14, "seq": 3, "sent_at": 2.02,
                   "velocity_rad_s": [1.] * 14}, 2.02)
     assert paced.target(2.03, [.075] * 14)[1] == pytest.approx([.09] * 14)
+
+
+def test_wired_begin_publishes_without_joint_limits_or_coordinate_hash(tmp_path):
+    from test_follow_execution import platform
+    from xr_lerobot.wired_teleop import WiredDriver
+
+    class Ros:
+        def __init__(self):
+            self.calls = []
+
+        def wired_status(self):
+            return {"commands_ready": True, "health_ready": True}
+
+        def wired_snapshot(self):
+            return {"position_rad": [0.] * 14, "feedback_age_s": .01}
+
+        def wired_aux_snapshot(self):
+            return {}
+
+        def ensure_wired(self, did, *, commands=False):
+            return 2
+
+        def wired_exchange(self, operation, values, *, generation):
+            self.calls.append((operation, values))
+            return {"ok": True}
+
+    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
+    p.ros_transport = Ros()
+    driver = WiredDriver(p)
+    state = driver.snapshot()
+    assert "joint_limits" not in state and "calibration_sha256" not in state["contract"]
+    driver.begin("session", [0.] * 14, .2, 200)
+    operation, values = p.ros_transport.calls[0]
+    assert operation == "wired_begin" and "limits" not in values
 
 
 def test_direct_wired_transport_does_not_use_legacy_discovery(monkeypatch, tmp_path):
@@ -145,9 +181,7 @@ def test_direct_wired_capture_reports_published_target_and_stops_on_feedback_los
                 return {"delivery": "published", "seq": values["seq"], "position_rad": [.01] * 14}
             return {"ok": True}
 
-    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True,
-                 ros_direct_calibration_sha256="a" * 64,
-                 ros_direct_joint_limits=[{"minimum_rad": -1., "maximum_rad": 1.} for _ in range(14)])
+    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
     p.ros_transport = Ros()
     target = WiredTarget(p, "wired-h1")
     session = target.begin({**SPEC, "mode": "hardware", "confirm": True, "handheld_capture": True,
@@ -224,9 +258,7 @@ def test_wired_policy_reads_local_cameras_and_can_open_position_session(tmp_path
     feed = Feed()
     monkeypatch.setattr("xr_lerobot.wired_teleop.camera_feed", lambda p: feed)
     from test_follow_execution import platform
-    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True,
-                 ros_direct_calibration_sha256="b" * 64,
-                 ros_direct_joint_limits=[{"minimum_rad": -1., "maximum_rad": 1.} for _ in range(14)])
+    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
     p.ros_transport = Ros()
     target = WiredTarget(p, "wired-h1")
     obs = target.observation(["left", "head"])
@@ -467,9 +499,7 @@ def test_wired_setup_aligns_measured_slave_pose_before_live_following(tmp_path):
                 return {"delivery": "published", "seq": values["seq"], "position_rad": self.actual[:]}
             return {"ok": True}
 
-    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True,
-                 ros_direct_calibration_sha256="a" * 64,
-                 ros_direct_joint_limits=[{"minimum_rad": -2., "maximum_rad": 2.} for _ in range(14)])
+    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
     p.ros_transport = Ros()
     target = WiredTarget(p, "wired-h1")
     now = [100.]
@@ -547,9 +577,7 @@ def test_saved_pose_replay_holds_wrist_until_six_axes_arrive(tmp_path):
                 return {"delivery": "published", "seq": values["seq"], "position_rad": command}
             return {"ok": True}
 
-    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True,
-                 ros_direct_calibration_sha256="a" * 64,
-                 ros_direct_joint_limits=[{"minimum_rad": -2., "maximum_rad": 2.} for _ in range(14)])
+    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
     p.ros_transport = Ros()
     target = WiredTarget(p, "wired-h1")
     now = [100.]

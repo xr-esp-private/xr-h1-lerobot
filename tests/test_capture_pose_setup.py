@@ -84,10 +84,10 @@ def test_held_pose_record_checks_ownership_alignment_and_no_j7_gate(pose_context
     robot['position_rad'][0]=.3
     assert not capture_pose.motors_aligned(l,robot)
     # 2026-10-27 用户要求：即使整机未跟到示教姿态，也直接记录整机当前实际角度。
-    # 越出软件限位的轴记在限位上，不因此拒绝保存。
+    # 2026-12-09 用户要求取消限位：实测角原样记录，不再按软限位夹紧。
     robot['position_rad'][5]=-1.509
     pose=capture_pose.record(p,l,'wired-h1',robot,following_job='own')
-    assert pose['position_rad'][0]==.3 and pose['position_rad'][5]==-1. and pose['position_rad'][6]==.8
+    assert pose['position_rad'][0]==.3 and pose['position_rad'][5]==-1.509 and pose['position_rad'][6]==.8
     assert p.db.get('leader','capture-start-pose')['id']==pose['id']
 
 

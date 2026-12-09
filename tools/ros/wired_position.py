@@ -101,7 +101,6 @@ class PositionLease:
         self.command = None
         self.command_at = None
         self.command_history = deque()
-        self.limits = ()
         self.position_publish_attempted = False
         self.last_diagnostics = None
 
@@ -109,18 +108,9 @@ class PositionLease:
         if self.id is not None or not isinstance(packet.get("id"), str):
             raise ValueError("已有直连会话或会话 ID 无效")
         left, right = split_wired_position(packet)
-        raw_limits = packet.get("limits", ())
-        if len(raw_limits) != 14:
-            raise ValueError("缺少整机 14 轴软限位")
-        minimum = split_wired_position({"position_rad": [row[0] for row in raw_limits]})
-        maximum = split_wired_position({"position_rad": [row[1] for row in raw_limits]})
-        limits = list(zip(minimum[0] + minimum[1], maximum[0] + maximum[1]))
-        if any(not -100 < a < b < 100 or not a <= q <= b for q, (a, b) in zip(actual, limits)):
-            raise ValueError("整机实际角超出绑定软限位")
         if max(abs(a - b) for a, b in zip(actual, left + right)) > .05:
             raise ValueError("整机起始姿态已变化")
         self.id = packet["id"]
-        self.limits = limits
         self.command = actual[:]
         self.command_at = now
         self.command_history.append((now,actual[:]))
@@ -143,8 +133,6 @@ class PositionLease:
         if not 0 <= age <= TARGET_MAX_AGE:
             raise ValueError("直连目标已过期")
         left, right = split_wired_position(packet)
-        if any(not a <= q <= b for q, (a, b) in zip(left + right, self.limits)):
-            raise ValueError("直连目标超过整机软限位")
         velocities = packet.get("velocity_rad_s")
         if velocities is not None and (
                 not isinstance(velocities, list) or len(velocities) != 14
@@ -175,14 +163,14 @@ class PositionLease:
         cutoff = now-CONSUMER_GUARD_S
         while len(self.command_history)>1 and self.command_history[1][0]<=cutoff:
             self.command_history.popleft()
-        for index,(desired, previous, (lo, hi)) in enumerate(zip(goal, self.command, self.limits)):
+        for index,(desired, previous) in enumerate(zip(goal, self.command)):
             # Follow the latest taught angle, bounding command discontinuities
             # only. Feedback remains authoritative for health and tracking
             # diagnostics; anchoring each target to it adds a lag-dependent
             # ceiling and can create a 2*window jump on reversal.
             possible_previous = [positions[index] for _,positions in self.command_history]
-            lower = max(previous-step, lo, max(possible_previous)-MAX_CONSUMED_STEP_RAD)
-            upper = min(previous+step, hi, min(possible_previous)+MAX_CONSUMED_STEP_RAD)
+            lower = max(previous-step, max(possible_previous)-MAX_CONSUMED_STEP_RAD)
+            upper = min(previous+step, min(possible_previous)+MAX_CONSUMED_STEP_RAD)
             if lower > upper:
                 raise ValueError("整机跟踪偏差超出位置流范围")
             command.append(max(lower, min(upper, desired)))

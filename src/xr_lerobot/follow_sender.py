@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor,TimeoutError as FutureTimeout
 import httpx
 from .policy_replanning import LatestPrediction
 from .policy_feedback import ApproachSettling,closing_sides
-from .action_adapter import JOINT_NAMES
+from .action_adapter import JOINT_NAMES,same_contract
 from .core import atomic_json,digest,safe_file,safe_id
 from .runtime_env import official_python
 import hashlib
@@ -256,7 +256,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 try:
                     obs=target.observation(spec['cameras'],frame_size);fetched=time.monotonic()
                     if not obs.get('valid'):raise ObservationNotReady('观测陈旧')
-                    if spec['mode']=='hardware' and (obs.get('synthetic') or obs.get('contract')!=body['action_contract']):raise ValueError('观测合同/标定变化')
+                    if spec['mode']=='hardware' and (obs.get('synthetic') or not same_contract(obs.get('contract'),body['action_contract'])):raise ValueError('观测合同/标定变化')
                     ages=[obs.get('feedback_age_s',0.),*obs.get('image_age_s',{}).values()]
                     if any(not isinstance(age,(int,float)) or not math.isfinite(age) or not 0<=age<=1. for age in ages):
                         detail={key:obs.get(key) for key in ('feedback_age_s','image_age_s','observation_transport',
@@ -453,7 +453,8 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         if policy and spec['mode']=='hardware' and spec.get('async_replan') and profile_file.exists():
             timing_profile=json.loads(profile_file.read_text())
             if (timing_profile.get('model_id')!=spec['model_id'] or
-                timing_profile.get('calibration_sha256')!=body['action_contract'].get('calibration_sha256')):
+                (timing_profile.get('calibration_sha256') and body['action_contract'].get('calibration_sha256')
+                 and timing_profile['calibration_sha256']!=body['action_contract']['calibration_sha256'])):
                 raise ValueError('闭爪反馈时序配置与模型/标定不匹配')
             # Validate before accepting any policy targets.
             ApproachSettling([0.]*14,[0],timing_profile['tolerance_rad'])
@@ -486,7 +487,7 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
         began=time.monotonic();duration=float('inf') if spec.get('continuous') or spec.get('open_ended') else min(max(0.,59-(began-session_requested_at)),spec['duration_s']);seq=0;last_source_seq=None;sent=0;reported_at=0.;slow_inference_reported=[False]
         initial_goal=mapped['position_rad'] if spec['source']=='leader' else (split_action(first_chunk[0])[0] if first_chunk else current)
         def bounded_goal(values):
-            if spec.get('speed_mode')!='source':return values
+            if spec.get('speed_mode')!='source' or not s['joint_limits']:return values
             return [max(b['minimum_rad'],min(b['maximum_rad'],q)) for q,b in zip(values,s['joint_limits'])]
         initial_goal=bounded_goal(vector(initial_goal))
         if spec.get('handheld_capture'):

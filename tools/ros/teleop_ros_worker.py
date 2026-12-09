@@ -114,6 +114,12 @@ def main():
     grip_pub=node.create_publisher(Int32,'/joystick_info',1)
 
     def health_callback(msg):
+        # 2026-12-09 现场：原厂把 joint_err_codes 报成 0x01（=1）而不是 1，
+        # 旧实现要求 codes==[1]*7，于是左右臂都被判“健康反馈不可用”并直接
+        # 拒绝发布/接管。健康判定改为：CAN 总线正常、要求关节都在线、
+        # 诊断等级非错误，且没有真正的电机错误码（0/0x00/1/0x01 均视为正常）。
+        # 掩码必须 0xff（7 关节 + 保留位全置位）：0x7f 说明有一位没置位，
+        # 不能当成“全部在线”。
         for status in msg.status:
             if status.name not in ('left_arm','right_arm'):continue
             fields={item.key:item.value for item in status.values}
@@ -122,8 +128,9 @@ def main():
                 online=int(fields['online_mask'],0)
                 codes=[int(value.strip(),0) for value in fields['joint_err_codes'].split(',')]
                 level=status.level if isinstance(status.level,int) else ord(status.level)
-                ok=level==0 and required&127==127 and online&required==required and fields['can_bus_ok']=='true' and codes==[1]*7
-            except (KeyError,TypeError,ValueError):ok=False
+                ok=(level<2 and required&255==255 and online&required==required
+                    and fields['can_bus_ok']=='true' and all(code in (0,1) for code in codes))
+            except (KeyError,TypeError,ValueError,AttributeError):ok=False
             health[status.name.removesuffix('_arm')]=(ok,time.monotonic())
     node.create_subscription(DiagnosticArray,'/arm_health',health_callback,qos)
 

@@ -1,5 +1,4 @@
 """Trainer-local H1 capture over the manufacturer's wired ROS topics."""
-import re
 import os
 import threading
 import time
@@ -31,18 +30,14 @@ class WiredDriver:
     def snapshot(self):
         raw=self.ros.wired_snapshot()
         aux=self.ros.wired_aux_snapshot()
-        config=self.p.config
-        bounds=config.get('ros_direct_joint_limits') or []
-        digest=config.get('ros_direct_calibration_sha256') or ''
         graph=self.ros.wired_status()
         return {**(raw or {}),**aux,'valid':raw is not None,
                 'position_rad':raw['position_rad'] if raw else None,
                 'feedback_age_s':raw['feedback_age_s'] if raw else None,
                 'active_id':graph.get('active_id'),
                 'contract':{'version':1,'robot_model':'xr-aih1','coordinate_space':'vendor_joint','unit':'rad',
-                            'representation':'absolute','joint_names':JOINT_NAMES,'gripper':'separate_opening_0_1',
-                            'calibration_sha256':digest},
-                'joint_limits':bounds,'stream_protocol':int(graph.get('commands_ready',False)),
+                            'representation':'absolute','joint_names':JOINT_NAMES,'gripper':'separate_opening_0_1'},
+                'stream_protocol':int(graph.get('commands_ready',False)),
                 'stream_dynamic_protocol':int(graph.get('commands_ready',False)),
                 'stream_velocity_protocol':0,'control_mode':'position','velocity_feedforward':False,
                 'stream_gripper_protocol':int(graph.get('gripper_ready',False))}
@@ -50,18 +45,10 @@ class WiredDriver:
     def begin(self,sid,positions,velocity,ttl_ms,dynamic=False):
         if self.p.config.get('allow_hardware_execution') is not True:
             raise ValueError('有线直连尚未允许真机执行')
-        snapshot=self.snapshot()
-        digest=snapshot['contract']['calibration_sha256']
-        if not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest):
-            raise ValueError('缺少整机原厂坐标绑定')
-        limits=snapshot['joint_limits']
-        if not isinstance(limits,list) or len(limits)!=14:
-            raise ValueError('缺少整机原厂 14 轴软限位')
-        limits=[(finite(b.get('minimum_rad')),finite(b.get('maximum_rad'))) for b in limits]
         generation=self.ros.ensure_wired(device_id(self.p),commands=True)
         self.sid=sid
         self.generation=generation
-        self.ros.wired_exchange('wired_begin',{'id':sid,'position_rad':vector(positions),'limits':limits,
+        self.ros.wired_exchange('wired_begin',{'id':sid,'position_rad':vector(positions),
                                              'sent_at':time.monotonic()},generation=generation)
 
     def update(self,sid,seq,positions,velocities=None,gripper=None):
@@ -242,7 +229,6 @@ class WiredTarget:
         sides=body['sides']
         if not isinstance(sides,dict) or set(sides)!={'left','right'}:
             raise ValueError('缺少左右原厂回位轨迹')
-        from .work_trajectory import robot_trajectory_limits
         driver=WiredDriver(self.p)
         with self.engine.lock, self.p.lock:
             if self.engine.live_id or getattr(self.p,'park_active',None):
@@ -253,7 +239,6 @@ class WiredTarget:
             self.preparation_stop.clear()
         try:
             state=driver.snapshot()
-            limits=robot_trajectory_limits(state['joint_limits'])
             velocity=finite(body['velocity'])
             if not 0<velocity<=.1745329252:raise ValueError('回位速度超限')
             for side,offset in (('left',0),('right',7)):
@@ -263,8 +248,6 @@ class WiredTarget:
                     raise ValueError('回位轨迹无效')
                 previous=None
                 for q,t in zip(lane['positions'],lane['times'],strict=True):
-                    if any(not lo<=finite(v)<=hi for v,(lo,hi) in zip(q,limits[offset:offset+7],strict=True)):
-                        raise ValueError('回位轨迹超出整机关节限位')
                     if previous is not None:
                         last,last_t=previous
                         if t<=last_t or any(abs(a-b)>(t-last_t)*velocity+1e-4 for a,b in zip(q,last)):

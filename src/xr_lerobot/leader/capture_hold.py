@@ -28,6 +28,9 @@ class CaptureHold:
         a=self.arms.get(side)
         return bool(a and a['phase'] in ('PENDING','ENABLING','HELD','RETURNING'))
 
+    def holding_sides(self):
+        return {side for side in ('left','right') if self.is_holding(side)}
+
     def is_free(self, side):
         a=self.arms.get(side)
         return not a or a['phase']=='GRAVITY_COMPENSATION'

@@ -20,9 +20,12 @@ def normalize(value):
     if value.get("ros_direct_wired") is True:
         for key, item in WIRED.items():
             value.setdefault(key, item)
+    # The 14-axis soft limits come from the OEM model and the coordinate hash
+    # was never an OEM requirement, so a former hand-typed copy is dropped.
     for key in ("peer_port", "console_url", "discovery_interface", "ros_teleop_domain",
                 "ros_direct_wired", "camera_ros_feed", "gateway_ros_setup",
-                "guard_home_ros_setup"):
+                "guard_home_ros_setup", "ros_direct_joint_limits",
+                "ros_direct_calibration_sha256"):
         value.pop(key, None)
     if old_collector:
         value["allow_hardware_execution"] = False

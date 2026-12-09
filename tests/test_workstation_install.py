@@ -54,9 +54,12 @@ def test_default_and_old_configuration_keep_calibration_without_network_roles(tm
     assert json.loads((ROOT / 'config/default.json').read_text()) == {**DEFAULTS, **WIRED}
     value = normalize({'role': 'trainer', 'peer_port': 8094, 'ros_teleop_domain': 81,
                        'ros_direct_wired': False, 'console_url': 'http://old:8088',
-                       'ros_direct_calibration_sha256': 'a' * 64, 'allow_hardware_execution': True})
+                       'ros_direct_calibration_sha256': 'a' * 64,
+                       'ros_direct_joint_limits': [{'minimum_rad': -1., 'maximum_rad': 1.}],
+                       'allow_hardware_execution': True})
     assert not {'role', 'peer_port', 'ros_teleop_domain', 'console_url', 'ros_direct_wired'} & value.keys()
-    assert value['ros_direct_calibration_sha256'] == 'a' * 64
+    # The OEM model owns the 14-axis limits; the hand-made coordinate hash is gone.
+    assert not {'ros_direct_calibration_sha256', 'ros_direct_joint_limits'} & value.keys()
     assert value['allow_hardware_execution'] is True
     assert normalize({'role': 'collector', 'allow_hardware_execution': True})['allow_hardware_execution'] is False
     p = Platform(tmp_path, {**value, 'ros_teleop_enabled': False})

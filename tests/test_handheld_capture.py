@@ -1639,6 +1639,130 @@ def test_wired_measured_pose_can_be_reused_with_no_manual_profile(tmp_path, scop
         c.enable({'confirm':True,'supported':True})
 
 
+def test_saving_pose_succeeds_even_when_mirror_cannot_be_planned(tmp_path, monkeypatch):
+    # 2026-12-09 现场：没有示教零位/方向适配时镜像算不出来，旧实现把整次
+    # 保存判失败并显示“保存未生效”，用户以为姿态没存上。现在实测姿态照存，
+    # 镜像失败只作为提醒暴露在 status.mirror_error。
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    p.leader = SimpleNamespace(lock=threading.RLock(), mapping={'id':'map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]},
+        calibration=SimpleNamespace(active=None),
+        arms={side:{'device_id':side,'connected':True} for side in ('left','right')},
+        capture_hold=SimpleNamespace(public=lambda:{'state':'HELD'}))
+    c = HandheldCapture(p, voice=SimpleNamespace(status=lambda:{'available':True}))
+    pose = {'id':'pose','target_device_id':'wired-h1','leader_angle_source':NATIVE_ANGLE_SOURCE,
+            'leader_profile_version':NATIVE_ANGLE_SOURCE,'mapping_version':'map',
+            'action_contract':{'coordinate_space':'vendor_joint'},'position_rad':[.1]*14,
+            'raw_motor_rad':{'left':[.1]*6,'right':[.1]*6},
+            'return_trajectory':{'left':[[.0]*6,[.1]*6],'right':[[.0]*6,[.0]*6],'robot_home_rad':[0.]*14}}
+    c.config = {'single_side':True,'active_side':'both','target_device_id':'wired-h1'}
+    c.enabled = c.setting_pose = True
+    c.token = 'token'; c.job_id = 'following-job'
+    c.target = SimpleNamespace(driver_state=lambda:{'valid':True})
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.record', lambda *a, **kw: copy.deepcopy(pose))
+    monkeypatch.setattr(c, 'ensure_both_held', lambda token: None)
+    monkeypatch.setattr(c, '_wait_capture_phase', lambda *a, **kw: None)
+    monkeypatch.setattr(c, '_refresh_parked', lambda: None)
+    monkeypatch.setattr(c, 'control', lambda *a, **kw: None)
+    monkeypatch.setattr(c, 'say', lambda *a, **kw: None)
+    c.save_following_pose('token')
+    assert c.state == 'HOLDING' and c.setting_pose is False
+    assert c.start_pose['id'] == 'pose' and c.round_pose['id'] == 'pose'
+    assert p.db.get('leader','capture-start-pose')['id'] == 'pose'
+    # 无示教标定时镜像本就不参与（_with_native_mirror 直接返回），不产生错误；
+    # 关键点是保存照常成功、姿态完整落库。
+    assert c.mirror_error is None
+    # 2026-12-09 现场补充：镜像算不出来时 round_pose 必须回退成实测姿态，
+    # 否则"是否到位"判定恒为假，整机就没了跟随目标（用户看到"机械臂自己下去"）。
+    assert c.round_pose['raw_motor_rad'] == pose['raw_motor_rad']
+    assert c.work_pose_ready is True
+
+
+def test_mirror_failure_keeps_measured_pose_as_round_pose(tmp_path, monkeypatch):
+    # 镜像抛错时必须回退实测姿态，而不是把 round_pose 留在半成品/空值上。
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    p.leader = SimpleNamespace(lock=threading.RLock(), mapping={'id':'map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]},
+        calibration=SimpleNamespace(active=None),
+        arms={side:{'device_id':side,'connected':True} for side in ('left','right')},
+        capture_hold=SimpleNamespace(public=lambda:{'state':'HELD'}))
+    c = HandheldCapture(p, voice=SimpleNamespace(status=lambda:{'available':True}))
+    pose = {'id':'pose','target_device_id':'wired-h1','leader_angle_source':NATIVE_ANGLE_SOURCE,
+            'leader_profile_version':NATIVE_ANGLE_SOURCE,'mapping_version':'map',
+            'action_contract':{'coordinate_space':'vendor_joint'},'position_rad':[.1]*14,
+            'raw_motor_rad':{'left':[.1]*6,'right':[.1]*6},
+            'return_trajectory':{'left':[[.0]*6,[.1]*6],'right':[[.0]*6,[.0]*6]}}
+    c.config = {'single_side':True,'active_side':'both','target_device_id':'wired-h1'}
+    c.enabled = c.setting_pose = True
+    c.token = 'token'; c.job_id = 'following-job'
+    c.target = SimpleNamespace(driver_state=lambda:{'valid':True})
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.record', lambda *a, **kw: copy.deepcopy(pose))
+    monkeypatch.setattr(c, 'ensure_both_held', lambda token: None)
+    monkeypatch.setattr(c, '_wait_capture_phase', lambda *a, **kw: None)
+    monkeypatch.setattr(c, '_refresh_parked', lambda: None)
+    monkeypatch.setattr(c, 'control', lambda *a, **kw: None)
+    monkeypatch.setattr(c, 'say', lambda *a, **kw: None)
+
+    def boom(pose, scope=None):
+        raise ValueError('镜像回放需要先应用当前示教设备的零位/方向适配')
+
+    monkeypatch.setattr(c, '_with_native_mirror', boom)
+    c.save_following_pose('token')
+    assert c.state == 'HOLDING' and c.setting_pose is False
+    assert c.mirror_error and '零位/方向适配' in c.mirror_error
+    assert c.round_pose['id'] == 'pose'
+    assert c.round_pose['raw_motor_rad'] == pose['raw_motor_rad']
+    assert p.db.get('leader','capture-start-pose')['id'] == 'pose'
+    assert c.work_pose_ready is True
+
+
+def test_wired_mirror_accepts_vendor_angle_source_pose(tmp_path):
+    # 2026-12-09 现场：有线直连保存的姿态记的是整机角度源版本
+    # (vendor-handheld-raw-v1)，旧实现拿它和示教标定 id 比，直接报
+    # “镜像回放需要作业姿态对应的已核验示教配置”，导致保存失败。
+    from xr_lerobot.core import atomic_json
+    from xr_lerobot.leader.calibration import Calibration
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    devices = {'left':'left-adapter', 'right':'right-adapter'}
+    profile = {'id':'verified-cal', 'schema':'xr.leader-calibration/v1', 'source_layout':HANDHELD_LAYOUT,
+               'scale_operator_confirmed':True, 'devices':devices, 'joints':{}}
+    for side, direction, scale in (('left',1,1.), ('right',-1,1.)):
+        for i in range(1,7):
+            name = f'{side}_joint_{i}'
+            profile['joints'][name] = {
+                'direction':direction, 'joint_rad_per_motor_rad':scale,
+                'direction_evidence':{'physical_motion_confirmed':True, 'name':name, 'direction':direction,
+                                      'source_layout':HANDHELD_LAYOUT, 'device_ids':{side:devices[side]}}}
+    atomic_json(p.var/'leader/calibration/verified-cal.json', profile)
+    calibration = Calibration(p)
+    calibration.activate(profile)
+    p.leader = SimpleNamespace(calibration=calibration,
+        mapping={'id':'map', 'joints':[{'source':n,'target':n} for n in JOINT_NAMES]},
+        arms={side:{'device_id':did,'connected':True} for side,did in devices.items()})
+    c = HandheldCapture(p)
+    saved = {'id':'measured', 'leader_angle_source':NATIVE_ANGLE_SOURCE, 'device_ids':devices,
+             'leader_profile_version':NATIVE_ANGLE_SOURCE, 'mapping_version':'map',
+             'action_contract':{'coordinate_space':'vendor_joint'},
+             'raw_motor_rad':{'left':[.21]*6,'right':[-.02]*6},
+             'position_rad':[.21]*6+[.4]+[-.02]*6+[-.3],
+             'return_trajectory':{'left':[[.01]*6,[.21]*6],'right':[[-.02]*6,[-.02]*6],'robot_home_rad':[0.]*14}}
+    playback = c._with_native_mirror(saved, 'both')
+    assert playback['return_trajectory']['mirrored'] is True
+    assert playback['return_trajectory']['right'][-1] == pytest.approx([-.22]*6)
+    # 标定未应用（没有 active）时仍要给出可执行的提示，而不是静默失败。
+    calibration.active = None
+    with pytest.raises(ValueError, match='零位/方向适配'):
+        c._with_native_mirror(saved, 'both')
+
+
 def test_wired_mirror_reuses_verified_device_profile_without_rewriting_pose(tmp_path, monkeypatch):
     from xr_lerobot.core import atomic_json
     from xr_lerobot.leader.calibration import Calibration

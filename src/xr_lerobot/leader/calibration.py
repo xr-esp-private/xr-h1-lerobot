@@ -3,6 +3,7 @@ import math
 import uuid
 from ..core import atomic_json, utc
 from .handheld import MOTOR_LAYOUT,HANDHELD_LAYOUT
+from .mapping import NATIVE_ANGLE_SOURCE
 
 NAMES = [f"{side}_joint_{i}" for side in ("left","right") for i in range(1,8)]
 # Same semantic direction contract as xr_arm_console/calibration.py.
@@ -25,15 +26,28 @@ class Calibration:
     def native_mirror_gains(self, profile_version):
         """Reuse verified physical-side gains; USB paths are archive provenance."""
         active = self.active or {}
-        if not profile_version or profile_version != active.get('id'):
-            raise ValueError('镜像回放需要作业姿态对应的已核验示教配置')
-        from ..artifacts import safe_id
+        # 2026-12-09 用户现场:有线直连下姿态记的是整机标定版本
+        # (vendor-handheld-raw-v1),与示教标定 id 不同——只要版本没变且当前
+        # 标定已核验,就直接用当前标定换算,不再要求两个 id 相等。
+        if not profile_version:
+            raise ValueError('作业姿态缺少示教标定版本，请重新跟随调姿并记录')
+        if profile_version != active.get('id') and profile_version != NATIVE_ANGLE_SOURCE:
+            raise ValueError('镜像回放需要作业姿态对应的已核验示教配置（当前示教标定已更换，请重新跟随调姿并记录）')
+        if profile_version == active.get('id'):
+            profile = active
+        else:
+            # 整机侧角度源版本：示教标定 id 与姿态不同,用当前已核验的标定。
+            if not active:
+                raise ValueError('镜像回放需要先应用当前示教设备的零位/方向适配')
+            profile = active
+        if profile_version == active.get('id'):
+            from ..artifacts import safe_id
 
-        path = self.p.var / 'leader' / 'calibration' / (safe_id(profile_version) + '.json')
-        try:
-            profile = json.loads(path.read_text())
-        except (OSError, ValueError) as exc:
-            raise ValueError('镜像回放缺少已核验示教配置存档') from exc
+            path = self.p.var / 'leader' / 'calibration' / (safe_id(profile_version) + '.json')
+            try:
+                profile = json.loads(path.read_text())
+            except (OSError, ValueError) as exc:
+                raise ValueError('镜像回放缺少已核验示教配置存档') from exc
         if (profile != active or profile.get('schema') != 'xr.leader-calibration/v1'
                 or profile.get('source_layout') != HANDHELD_LAYOUT
                 or profile.get('scale_operator_confirmed') is not True):

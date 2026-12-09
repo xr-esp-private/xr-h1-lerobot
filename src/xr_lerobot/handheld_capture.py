@@ -12,14 +12,14 @@ from .follow_sender import capture_target
 from .wired_teleop import direct_enabled, validate_target
 from .leader.calibration import preview
 from .leader.mapping import held_names, is_control_frame_skew, LeaderFrameSkew, execution_input, native_handheld, NATIVE_ANGLE_SOURCE
-from .action_adapter import JOINT_NAMES, finite
+from .action_adapter import JOINT_NAMES, finite, same_contract
 from . import capture_pose
 from .capture_scope import active_side, sides as capture_sides, capture_positions, work_environment
 from .handheld_buttons import binding, motion_config, unique_bindings, DEFAULT_BUTTON_CALIBRATION
 from .handheld_base import HandheldBase
 from .policy_schema import feedback as gripper_feedback
 from .work_trajectory import (safe_home_trajectory, playback_trajectory, PREPARATION_VELOCITY,
-                              mapped_trajectory, portable_trajectory, robot_trajectory_limits)
+                              mapped_trajectory, portable_trajectory)
 
 TERMINAL=('FAILED','CANCELLED','INTERRUPTED','SUCCEEDED')
 # 2026-10-29 流程定稿(用户)：跟随调姿自动回0点(HOME)后，按切换键卸力从HOME
@@ -169,11 +169,11 @@ class HandheldCapture:
 
     def scope_spec(self,robot):
         side=active_side(self.config.get('active_side'))
-        if self.round_pose and self.round_pose.get('return_trajectory') and robot.get('joint_limits') is not None:
-            if not robot.get('valid') or robot.get('contract')!=self.round_pose.get('action_contract'):
+        if self.round_pose and self.round_pose.get('return_trajectory'):
+            if not robot.get('valid') or not same_contract(robot.get('contract'),self.round_pose.get('action_contract')):
                 raise ValueError('整机反馈或标定变化，不能转换作业轨迹')
-            self._validate_native_mirror_limits(self.round_pose, robot['joint_limits'])
-            self.round_pose['robot_joint_limits']=copy.deepcopy(robot['joint_limits'])
+            if robot.get('joint_limits'):
+                self.round_pose['robot_joint_limits']=copy.deepcopy(robot['joint_limits'])
         pose=self._work_environment()
         if 'position_rad' not in pose:pose['position_rad']=robot['position_rad'][:]
         if 'gripper_opening' not in pose:
@@ -273,7 +273,8 @@ class HandheldCapture:
                     if self.config.get('single_side') else None),
                 'holding':holding,'voice':self.voice.status(),'start_pose':self.start_pose,'setting_pose':self.setting_pose,
                 'mirrored_from':mirrored_from,
-                'work_pose_ready':self.work_pose_ready,'native_angle_source':self._native_source,'active_side':active_side(self.config.get('active_side')),
+                'work_pose_ready':self.work_pose_ready,'mirror_error':getattr(self,'mirror_error',None),
+                'native_angle_source':self._native_source,'active_side':active_side(self.config.get('active_side')),
                 'segments':copy.deepcopy(self.segments),
                 'trajectory_test':{'error':self.trajectory_test_error,'active':self.linked_test is not None and not home_release,
                                    'direction':self.linked_test['direction'] if self.linked_test and not home_release else None},
@@ -425,6 +426,7 @@ class HandheldCapture:
             self.token=uuid.uuid4().hex;self.buttons=ButtonEdges();self.error=None;self.job_id=None;self.sid=None;self.last_segment=None;self.count=0
             self._sides_held={'left':True,'right':True};self._side_parked={'left':None,'right':None}
             self._native_source=False
+            self.mirror_error=None
             self.setting_pose=setting_pose;self.round_pose=pose
             self.work_pose_ready=False;self._work_grippers=None
             self.segments=[]
@@ -584,14 +586,30 @@ class HandheldCapture:
                 stored=self._seal_trajectory(pose,validate_path=True)
             else:
                 self.p.db.put('leader','capture-start-pose',pose)
-            self.start_pose=pose;self.round_pose=self._with_native_mirror(copy.deepcopy(pose));self.setting_pose=False
-            self.work_pose_ready=not (self.round_pose.get('return_trajectory') or {}).get('mirrored') or self._work_pose_reached()
+            # 2026-12-09 现场：镜像只是回放计划，记录本身必须成功。缺示教标定时
+            # 先保存实测姿态（整机已记录起点），镜像在启用/回放时再给出提示，
+            # 不能因为镜像算不出来就把整次保存判失败。
+            self.start_pose=pose;self.round_pose=pose;self.mirror_error=None
+            try:self.round_pose=self._with_native_mirror(copy.deepcopy(pose))
+            except ValueError as exc:
+                # 回退到实测姿态：没有回放计划也不能让 round_pose 停在未定义状态。
+                self.mirror_error=str(exc);self.round_pose=copy.deepcopy(pose)
+            self.setting_pose=False
+            # 2026-12-09 现场：镜像未生成时用实测姿态判定到位（否则 round_pose 里
+            # 没有 return_trajectory，判定恒为“未到位”，整机就没了跟随目标）。
+            # 已镜像的姿态仍按镜像终点核验，避免“示教臂到位=整机到位”的误判。
+            mirrored=(self.round_pose.get('return_trajectory') or {}).get('mirrored')
+            self.work_pose_ready=self._work_pose_reached() or not mirrored
+            gap='' if self.work_pose_ready else self._work_pose_gap()
         self.say('pose_saved',token)
         if self.config.get('single_side'):self.say('traj_done' if stored else 'traj_skipped',token)
         self._work_grippers=copy.deepcopy(pose.get('gripper_opening'))
         self._refresh_parked()
         self.control('hold',token)
         if self.work_pose_ready:self.say('at_start',token)
+        elif gap:
+            with self.lock:
+                if self.current(token):self.error='姿态已保存，但整机尚未到位（可继续微调或直接开始采集）：'+gap[:180]
         with self.lock:self.require(token);self.state='HOLDING'
 
     def _raw_waypoint(self, side):
@@ -833,10 +851,9 @@ class HandheldCapture:
             robot = target.driver_state()
             self._select_angle_source(robot)
             pose = capture_pose.validate(self.round_pose,self.leader,test['target_device_id'],robot)
-            self._validate_native_mirror_limits(pose, robot.get('joint_limits'))
             trajectory = pose['return_trajectory']
             profile = self.leader.calibration.active
-            robot_path = portable_trajectory({**pose,'robot_joint_limits':robot['joint_limits']},profile,self.leader.mapping)
+            robot_path = portable_trajectory({**pose,'robot_joint_limits':robot.get('joint_limits')},profile,self.leader.mapping)
             forward = test['direction'] == 'forward'
             sides = capture_sides(test)
             # Linked replay follows the teaching waypoints between the robot-only endpoints.
@@ -845,7 +862,7 @@ class HandheldCapture:
             endpoints = {side:robot_path[side]['positions'][destination][:6] for side in sides}
 
             def robot_at_goal(state):
-                if not state.get('valid') or state.get('contract') != pose['action_contract']:return False
+                if not state.get('valid') or not same_contract(state.get('contract'),pose['action_contract']):return False
                 tolerance = HOME_TOLERANCE_RAD if home_release else .15
                 for side in sides:
                     base = 0 if side == 'left' else 7
@@ -1172,10 +1189,8 @@ class HandheldCapture:
             if self.p.config.get('allow_hardware_execution') is not True:
                 raise ValueError('原厂有线直连真机执行尚未启用')
             self.p.ros_transport.ensure_wired(self.config['target_device_id'],commands=True)
-            if (not robot.get('stream_protocol') or len(robot.get('joint_limits') or [])!=14
-                or not robot.get('contract',{}).get('calibration_sha256')):
-                raise ValueError('原厂位置接口、控制权或 14 轴限位未就绪，请先完成有线直连检查')
-            robot_trajectory_limits(robot['joint_limits'])
+            if not robot.get('stream_protocol'):
+                raise ValueError('原厂位置接口或控制权未就绪，请先完成有线直连检查')
             target.prepare_cameras(self.config['cameras'])
             self.require(token)
             robot=target.driver_state()
@@ -1380,11 +1395,15 @@ class HandheldCapture:
                 raise ValueError(side+'示教臂未连接，请先在网页连接示教臂再进入跟随调姿')
         hold=self.leader.capture_hold
         if hold.active:
-            # 上一轮保持仍占用电机（使能状态无法回零）：先卸力（启用时已确认托住）再回零
+            # 2026-12-09 用户要求：已在受力保持的臂不再"先卸力再回零"（卸力瞬间
+            # 会往下砸），改为接管现有保持通道，从当前位置以设定速度就近回零。
             if hold.public().get('error'):raise ValueError('示教臂保持故障，请托住后检查：'+hold.public()['error'])
-            self.say('support',token)
-            hold.supported_release()
-            self.wait(lambda:hold.public()['state']=='RELEASED',token,10)
+            held=hold.holding_sides() if hasattr(hold,'holding_sides') else set()
+            if set(held)!={'left','right'}:
+                # 有侧尚未进入保持（零重力/切换中）：仍按原流程托住后卸力再回零。
+                self.say('support',token)
+                hold.supported_release()
+                self.wait(lambda:hold.public()['state']=='RELEASED',token,10)
         preview=home.preview('both',native_zero=True) if self._native_source else home.preview('both')
         if not preview['available']:
             causes=[]
