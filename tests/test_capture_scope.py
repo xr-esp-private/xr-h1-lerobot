@@ -20,13 +20,29 @@ def test_inactive_arm_and_claw_are_fixed_even_when_policy_requests_motion():
     with pytest.raises(ValueError):active_side('other')
 
 
+class LiveSamples(dict):
+    """假示教臂按真机行为持续出帧：读取时刷新反馈时间戳。
+
+    到位判定要求“整机静止 0.4s”，轮询窗口超过示教反馈 0.2s 新鲜期，静态假数据
+    会被判成反馈中断。真机是 100Hz 串口帧，这里用读取时打时间戳来等价模拟。
+    """
+    def __getitem__(self,key):
+        row=super().__getitem__(key)
+        if isinstance(row,dict):row['received_monotonic']=time.monotonic()
+        return row
+    def get(self,key,default=None):
+        row=super().get(key,default)
+        if isinstance(row,dict):row['received_monotonic']=time.monotonic()
+        return row
+
+
 def coordinator(tmp_path,monkeypatch):
     current={'q':[.2]*14}
     mapping={'id':'map','joints':[{'source':name,'target':name} for name in JOINT_NAMES]}
     leader=SimpleNamespace(lock=threading.RLock(),mapping=mapping,samples={})
     leader.state=lambda:{'position_rad':current['q'][:],'joint_names':JOINT_NAMES,
                          'valid':True,'leader_profile_version':'profile'}
-    leader.samples={f'{side}_joint_{i}':{'raw_rad':.2,'received_monotonic':time.monotonic()} for side in ('left','right') for i in range(1,7)}
+    leader.samples=LiveSamples({f'{side}_joint_{i}':{'raw_rad':.2,'received_monotonic':time.monotonic()} for side in ('left','right') for i in range(1,7)})
     db=SimpleNamespace(get=lambda *a:None,put=lambda *a:None)
     p=SimpleNamespace(leader=leader,db=db,root=tmp_path,var=tmp_path,closing=threading.Event(),config={'role':'trainer'})
     c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None))

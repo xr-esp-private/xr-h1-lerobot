@@ -30,6 +30,24 @@ TERMINAL=('FAILED','CANCELLED','INTERRUPTED','SUCCEEDED')
 TRAJ_HZ=5.
 HOME_TOLERANCE_RAD=.10
 HOME_ENTRY_TOLERANCE_RAD=.20
+# 端点核对只对肘/腕按轴放宽：原厂 MIT PD 无重力前馈时 J4/J6 会停在重力稳态差。
+# 2026-12-10 现场实测左J6：HOME 处指令-0.004/实测-0.231，作业位指令-1.126/实测-1.501，
+# 稳态差随姿态在 0.23~0.38rad 之间变化；统一 0.15rad 会把已到位的联动测试误判成
+# “整机未到达所选轨迹端点”。其余轴仍按原容差核对。
+ENDPOINT_DROOP_RAD={3:.20,5:.45}
+# 到位判定的静止确认：逐轴宽容差只解决“够不着”，还得排除“还在路上”。
+WORK_POSE_SETTLE_DRIFT=.01
+WORK_POSE_SETTLE_S=.4
+
+
+def endpoint_reached(state,endpoints,sides,tolerance):
+    """Arm axes are at the selected trajectory endpoint, allowing J4/J6 PD droop."""
+    if not state.get('valid'):return False
+    for side in sides:
+        base=0 if side=='left' else 7
+        for axis,(actual,target) in enumerate(zip(state['position_rad'][base:base+6],endpoints[side])):
+            if abs(actual-target)>max(tolerance,ENDPOINT_DROOP_RAD.get((base+axis)%7,0.)):return False
+    return True
 # 镜像不再用固定符号表(2026-10-28 现场推导):两侧标定的零位+方向已给出
 # 跨侧换算,依赖"对称姿态=两侧逻辑角相等"约定(J1 外展实测确认)。
 BUTTON_DIRECTIONS=('up','down','left','right','center')
@@ -125,6 +143,15 @@ class HandheldCapture:
             self._sides_held={'left':True,'right':True}
 
     def _work_pose_reached(self):
+        """双方实际反馈是否已回到作业姿态。
+
+        2026-12-10 现场：整机为无重力前馈的 MIT PD，肘/腕稳态下垂随姿态在
+        0.23~0.38rad 之间变化（作业位左J6：指令-1.126/实测-1.501）。而镜像侧的
+        存档目标 position_rad 是 _with_native_mirror 推导出的理想终点、不含下垂，
+        所以整机侧沿用统一 0.15rad 时必然差一个下垂量，45s 到点超时并报
+        “轨迹返回未完成…整机最大偏差0.39rad”。这里复用联动测试已现场标定的
+        ENDPOINT_DROOP_RAD 逐轴放宽（J4/J6），其余轴维持原 0.15rad。
+        """
         pose=self.round_pose
         if not pose:return False
         for side in ('left','right'):
@@ -133,7 +160,8 @@ class HandheldCapture:
                 if not isinstance(row.get('raw_rad'),(float,int)) or abs(row['raw_rad']-goal)>.15:return False
                 if time.monotonic()-row.get('received_monotonic',-1)>.2:return False
         robot=self.target.driver_state()
-        return robot.get('valid') and all(abs(a-b)<=.15 for i,(a,b) in enumerate(zip(robot['position_rad'],pose['position_rad'])) if i not in (6,13))
+        endpoints={side:pose['position_rad'][0 if side=='left' else 7:][:6] for side in ('left','right')}
+        return endpoint_reached(robot,endpoints,('left','right'),.15)
 
     def _work_pose_gap(self):
         """2026-11-04 现场排障:到位核验失败时逐侧给出最大偏差关节与反馈
@@ -142,10 +170,12 @@ class HandheldCapture:
         pose=self.round_pose
         if not pose:return ''
         parts=[]
+        # 仅用于提示文案：缺采样时按"反馈缺失"报告，不能让保存流程因诊断失败。
+        samples=getattr(self.leader,'samples',None) or {}
         for side in ('left','right'):
             worst=0.;joint='-';stale=False
             for i,goal in enumerate(pose['raw_motor_rad'][side],1):
-                row=self.leader.samples.get(f'{side}_joint_{i}',{})
+                row=samples.get(f'{side}_joint_{i}',{})
                 raw=row.get('raw_rad')
                 fresh=isinstance(row.get('received_monotonic'),(int,float)) and 0<=time.monotonic()-row['received_monotonic']<=.2
                 stale=stale or not fresh
@@ -155,8 +185,20 @@ class HandheldCapture:
         try:
             robot=self.target.driver_state()
             if robot.get('valid'):
-                worst=max((abs(a-b) for i,(a,b) in enumerate(zip(robot['position_rad'],pose['position_rad'])) if i not in (6,13)),default=0.)
-                parts.append(f'整机最大偏差{worst:.2f}rad')
+                worst=0.;joint='-';allow=.15
+                for i,(a,b) in enumerate(zip(robot['position_rad'],pose['position_rad'])):
+                    if i in (6,13):continue
+                    gap=abs(a-b)
+                    if gap>worst:worst=gap;joint=f'J{i%7+1}';allow=max(.15,ENDPOINT_DROOP_RAD.get(i%7,0.))
+                # 2026-12-10 现场：整机侧也点名关节，并标出是否已超该轴允许值——
+                # 只报“整机最大偏差0.39rad”时，现场无法判断是下垂还是真被挡住。
+                parts.append(f'整机最大偏差{worst:.2f}rad({joint}'+('，超允许' if worst>allow else '')+')')
+                wrists=[]
+                for i,label in ((6,'左'),(13,'右')):
+                    if i>=len(robot['position_rad']) or i>=len(pose['position_rad']):continue
+                    gap=abs(robot['position_rad'][i]-pose['position_rad'][i])
+                    if gap>.05:wrists.append(f'{label}J7 {gap:.2f}rad')
+                if wrists:parts.append('整机腕未到位('+'、'.join(wrists)+')')
             else:parts.append('整机反馈未就绪')
         except Exception:parts.append('整机反馈读取失败')
         return '；'.join(parts)
@@ -164,7 +206,7 @@ class HandheldCapture:
     def _work_environment(self):
         pose=self.round_pose or {}
         if pose.get('return_trajectory'):
-            return work_environment(pose,self.leader.calibration.active,self.leader.mapping)
+            return work_environment(pose,self.leader.calibration.active or {},self.leader.mapping)
         return work_environment(pose)
 
     def scope_spec(self,robot):
@@ -202,7 +244,11 @@ class HandheldCapture:
         """单条示教：切换一侧零重力/卸力与保持，并把该侧锚定到当前姿态。"""
         if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
         with self.lock:
-            if not self.enabled or self.state not in ('ADJUSTING','HOLDING','RECORDING'):raise ValueError('当前状态不支持切换（'+str(self.state)+'）')
+            if not self.enabled or self.state not in ('ADJUSTING','HOLDING','RECORDING'):
+                # 2026-12-10 现场：GOING_SAFE 期间按切换键只报“当前状态不支持切换”，
+                # 现场误以为按键坏了。这里点明是自动段、并说明等什么。
+                hint='（正在沿轨迹前往作业姿态，到位后才能切换）' if self.state=='GOING_SAFE' else ''
+                raise ValueError('当前状态不支持切换（'+str(self.state)+'）'+hint)
             if side not in capture_sides(self.config):raise ValueError('该侧不参与本轮采集，保持作业姿态')
             if self.switching or self.worker_busy:raise ValueError('自动流程或切换尚未完成，请稍候')
             self.switching=True
@@ -477,7 +523,11 @@ class HandheldCapture:
             return self.status()
         with self.lock:
             allowed=(action=='start' and self.state=='HOLDING' or action=='stop' and self.state=='RECORDING')
-            if not self.enabled or not allowed or self.switching:raise ValueError('当前状态不接受该操作，请稍候或检查故障')
+            if not self.enabled or not allowed or self.switching:
+                # 2026-12-10 现场：自动段按开始键只报“当前状态不接受该操作”，
+                # 与随后出现的到位超时混在一起，看起来像按键引发了故障。
+                hint='（正在沿轨迹前往作业姿态，请等待到位）' if self.state=='GOING_SAFE' else ''
+                raise ValueError('当前状态不接受该操作，请稍候或检查故障'+hint)
             self.state='STARTING' if action=='start' else 'STOPPING'
             self.commands.put_nowait((action,self.token))
         if action=='stop':self.voice.interrupt()
@@ -499,7 +549,7 @@ class HandheldCapture:
     def say(self,name,token):self._announce(name,lambda:self.current(token))
 
     def _announce(self,name,current):
-        """2026-10-30 现场修正:到位播报未结束时就开录,"可以开始录制了"挤不进
+        """2026-10-30 现场修正:到位播报未结束时就开录,"录制已经开始"挤不进
         去(语音正在播放)报错把整轮杀死的根因——新语音自动打断旧语音重播,
         语音层错误不再影响采集流程。"""
         try:
@@ -599,17 +649,15 @@ class HandheldCapture:
             # 没有 return_trajectory，判定恒为“未到位”，整机就没了跟随目标）。
             # 已镜像的姿态仍按镜像终点核验，避免“示教臂到位=整机到位”的误判。
             mirrored=(self.round_pose.get('return_trajectory') or {}).get('mirrored')
-            self.work_pose_ready=self._work_pose_reached() or not mirrored
-            gap='' if self.work_pose_ready else self._work_pose_gap()
+            self.work_pose_ready=not mirrored or self._work_pose_reached()
         self.say('pose_saved',token)
         if self.config.get('single_side'):self.say('traj_done' if stored else 'traj_skipped',token)
         self._work_grippers=copy.deepcopy(pose.get('gripper_opening'))
         self._refresh_parked()
         self.control('hold',token)
         if self.work_pose_ready:self.say('at_start',token)
-        elif gap:
-            with self.lock:
-                if self.current(token):self.error='姿态已保存，但整机尚未到位（可继续微调或直接开始采集）：'+gap[:180]
+        # Saving succeeds even if the derived mirror goal has not been reached.
+        # Its distance is readiness state, not a save error.
         with self.lock:self.require(token);self.state='HOLDING'
 
     def _raw_waypoint(self, side):
@@ -693,8 +741,8 @@ class HandheldCapture:
         demo = moving[0]
         other = 'right' if demo == 'left' else 'left'
         if direct_enabled(self.p):
-            gains = self.leader.calibration.native_mirror_gains(
-                pose.get('leader_profile_version'))
+            from .leader.mapping import native_mirror_ratios
+            ratio = native_mirror_ratios()
         else:
             profile = self.leader.calibration.active or {}
             if not profile.get('id') or profile['id'] != pose.get('leader_profile_version'):
@@ -709,11 +757,12 @@ class HandheldCapture:
                     if type(direction) is not int or direction not in (-1, 1) or scale <= 0:
                         raise ValueError(f'镜像回放缺少有效示教标定：{side} J{axis}')
                     gains[side].append(direction * scale)
+            ratio = [a / b for a, b in zip(gains[demo], gains[other])]
         source = trajectory[demo]
         source_home, other_home = source[0], trajectory[other][0]
         # Vendor angles already start at each arm's measured HOME. Convert their
-        # travel through the calibrated direction/ratio without moving that anchor.
-        ratio = [a / b for a, b in zip(gains[demo], gains[other])]
+        # travel through the known physical-side directions (legacy: calibration)
+        # without moving the measured HOME anchor. Reflection is its own inverse.
         mirrored = [[finite(home + (finite(value) - start) * gain)
                      for home, value, start, gain in zip(other_home, waypoint, source_home, ratio)]
                     for waypoint in source]
@@ -744,20 +793,26 @@ class HandheldCapture:
         pose = self._with_native_mirror(self.start_pose or self.p.db.get('leader','capture-start-pose'))
         traj = (pose or {}).get('return_trajectory')
         if not traj or not traj.get('left') or not traj.get('right'):raise ValueError('当前没有已录制的轨迹')
-        # 僵尸使能自动失能(与开轮一致,2026-10-28 现场):上次测试后释放未完成留下的
-        # 受力电机,若不先失能,hold()入口会按"电机未失能"报电机状态异常。
+        # 僵尸使能自动接管或失能(与开轮一致,2026-10-28 现场):上次测试后释放未完成留下的
+        # 受力电机,优先无掉电接管保持;仅失能故障/半使能等无法接管的侧,避免砸臂。
         owns=getattr(self.leader.capture_hold,'owns',lambda side:False)
         arms=getattr(self.leader,'arms',{})
-        sides=[s for s in ('left','right') if arms.get(s,{}).get('connected') and not owns(s)
-            and isinstance(self.leader.samples.get(f'{s}_joint_1',{}).get('status'),(int,float))
-            and self.leader.samples[f'{s}_joint_1']['status']!=0]
+        samples=getattr(self.leader,'samples',{}) or {}
+        def zombie(side):
+            if not arms.get(side,{}).get('connected') or owns(side):
+                return False
+            return any(isinstance(samples.get(f'{side}_joint_{i}',{}).get('status'),(int,float))
+                       and samples[f'{side}_joint_{i}']['status']!=0 for i in range(1,7))
+        sides=[s for s in ('left','right') if zombie(s)]
+        adopt_enabled=getattr(self.leader.capture_hold,'adopt_enabled',None)
+        sides=[s for s in sides if not (callable(adopt_enabled) and adopt_enabled(s))]
         if sides:
             self.voice.say('support')
             self.leader.release(None if len(sides)==2 else sides[0])
             deadline=time.monotonic()+5
-            while time.monotonic()<deadline and not all(self.leader.samples.get(f'{s}_joint_1',{}).get('status')==0 for s in sides):
+            while time.monotonic()<deadline and not all(samples.get(f'{s}_joint_{i}',{}).get('status',0)==0 for s in sides for i in range(1,7)):
                 time.sleep(.05)
-            if not all(self.leader.samples.get(f'{s}_joint_1',{}).get('status')==0 for s in sides):
+            if not all(samples.get(f'{s}_joint_{i}',{}).get('status',0)==0 for s in sides for i in range(1,7)):
                 raise ValueError('示教臂失能确认超时：请托住后重试')
         forward=body.get('direction')=='forward'
         if self._stationary_trajectory(traj):raise ValueError('已存轨迹只记录了静止作业姿态，请重新示教后测试轨迹')
@@ -862,13 +917,20 @@ class HandheldCapture:
             endpoints = {side:robot_path[side]['positions'][destination][:6] for side in sides}
 
             def robot_at_goal(state):
-                if not state.get('valid') or not same_contract(state.get('contract'),pose['action_contract']):return False
-                tolerance = HOME_TOLERANCE_RAD if home_release else .15
+                if not same_contract(state.get('contract'),pose['action_contract']):return False
+                return endpoint_reached(state,endpoints,sides,
+                                        HOME_TOLERANCE_RAD if home_release else .15)
+
+            def endpoint_gap(state):
+                """Worst arm axis at the endpoint, for the failure message."""
+                if not state.get('valid'):return '整机反馈未就绪'
+                worst=(None,0.)
                 for side in sides:
                     base = 0 if side == 'left' else 7
-                    goal = endpoints[side]
-                    if max(abs(a-b) for a,b in zip(state['position_rad'][base:base+6],goal)) > tolerance:return False
-                return True
+                    for axis,(actual,target) in enumerate(zip(state['position_rad'][base:base+6],endpoints[side])):
+                        gap=abs(actual-target)
+                        if gap>worst[1]:worst=(JOINT_NAMES[base+axis],gap)
+                return f'{worst[0]}差{worst[1]:.2f}rad' if worst[0] else '双方姿态差过大'
 
             current = capture_pose.validate_robot_pose(robot['position_rad'],robot)
             if any(self._raw_waypoint(side) is None for side in sides):
@@ -914,7 +976,11 @@ class HandheldCapture:
                     replay_started = True
                     self.leader.capture_hold.return_to_waypoints(paths,period=1./TRAJ_HZ,periods=periods)
             self.wait(self.hold_settled,token,300,message='示教臂轨迹回放到位超时')
-            self.wait(lambda:robot_at_goal(target.driver_state()),token,30,message='整机未到达所选轨迹端点')
+            try:
+                self.wait(lambda:robot_at_goal(target.driver_state()),token,15,message='整机未到达所选轨迹端点')
+            except ValueError:
+                if not self.current(token):raise
+                raise ValueError('整机未到达所选轨迹端点（'+endpoint_gap(target.driver_state())+'）')
             self.control('hold',token)
             self._wait_capture_phase('aligning',token,8,message='整机保持确认超时')
             if home_release:self._release_at_linked_home(token, target, robot_at_goal, trajectory)
@@ -1017,6 +1083,12 @@ class HandheldCapture:
                 pose['raw_motor_rad'][mirrored_side]=traj[mirrored_side][-1][:]
         if pose is not None:
             side=active_side(self.config.get('active_side'))
+            if native:
+                # Only the free demonstration arm is sampled. The untouched
+                # held arm may have just its initial HOME point; represent its
+                # stationary lane explicitly so mirror/replay can use it.
+                for arm in ('left','right'):
+                    if len(traj[arm])==1:traj[arm].append(traj[arm][0][:])
             if side!='both':
                 other='right' if side=='left' else 'left'
                 traj[other]=[pose['raw_motor_rad'][other][:] for _ in range(len(traj[side]))]
@@ -1034,7 +1106,11 @@ class HandheldCapture:
                     base=0 if mirrored_side=='left' else 7
                     pose['position_rad'][base:base+6]=mapped[mirrored_side]['positions'][-1][:6]
         if validate_path:
-            work_environment(self._with_native_mirror(pose),self.leader.calibration.active,self.leader.mapping)
+            # Validate what was measured before persisting. Native mirroring is
+            # an optional playback plan, checked separately after this save;
+            # requiring its calibration here prevents saving the real path.
+            checked=pose if native else self._with_native_mirror(pose)
+            work_environment(checked,self.leader.calibration.active or {},self.leader.mapping)
         self.p.db.put('leader','capture-start-pose',pose)
         with self.lock:self._traj=None
         return True
@@ -1205,6 +1281,9 @@ class HandheldCapture:
             self._restore_environment(token)
             robot=target.driver_state()
             capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],robot)
+            if (direct_enabled(self.p) and self.config.get('single_side')
+                    and traj and len(traj.get('left') or [])>=2 and len(traj.get('right') or [])>=2):
+                robot=self._align_pair_at_home_if_needed(token,target,traj,robot)
         if self.setting_pose:
             # 2026-10-27 用户要求：进入跟随调姿前示教臂先回到记录零位并保持，
             # 整机从零位附近开始跟随，避免直接跟随任意姿态窜入错误位置。
@@ -1296,16 +1375,31 @@ class HandheldCapture:
             self.wait(self.hold_settled,token,300,
                 message='示教臂沿轨迹返回确认超时')
             if forward:
+                # 2026-12-10 现场：整机侧改逐轴容差后，“运动中路过容差窗口”也可能
+                # 命中——再要求整机静止 0.4s（漂移≤0.01rad），宽容差才不会把运动
+                # 中途误判成到位（否则会带着 0.2~0.4rad 残差直接开录）。
+                settle={'q':None,'since':None}
                 def reached():
-                    if not self._work_pose_reached():return False
-                    if not wired or not wrist_axes:return True
+                    if not self._work_pose_reached():
+                        settle.update(q=None,since=None);return False
                     robot=self.target.driver_state()
+                    if not robot.get('valid'):
+                        settle.update(q=None,since=None);return False
                     goal=self.round_pose['position_rad']
-                    return robot.get('valid') and all(abs(robot['position_rad'][i]-goal[i])<=.05 for i in wrist_axes)
+                    if wired and wrist_axes and not all(abs(robot['position_rad'][i]-goal[i])<=.05 for i in wrist_axes):
+                        settle.update(q=None,since=None);return False
+                    now=time.monotonic();q=list(robot['position_rad'])
+                    if settle['q'] is None or max(abs(a-b) for a,b in zip(q,settle['q']))>WORK_POSE_SETTLE_DRIFT:
+                        settle.update(q=q,since=now);return False
+                    return now-settle['since']>=WORK_POSE_SETTLE_S
                 self.wait(reached,token,45 if wired else 30,message='双方实际反馈尚未回到作业姿态')
         except ValueError as exc:
             if '已结束' in str(exc):raise
-            with self.leader.lock:self.leader.capture_hold.cancel_return(clear_error=True)
+            # 兜底路径必须自身可靠：这一支的目标是“本轮不中断”，
+            # 不能再因为保持对象缺方法而抛成 FAULT。
+            cancel=getattr(self.leader.capture_hold,'cancel_return',None)
+            if cancel:
+                with self.leader.lock:cancel(clear_error=True)
             detail=str(exc)[:120]
             if '尚未回到作业姿态' in detail:detail+='：'+self._work_pose_gap()
             with self.lock:self.error='轨迹返回未完成（'+detail+'）：已就地保持，请手动搬回；本轮不中断'
@@ -1370,19 +1464,76 @@ class HandheldCapture:
 
     def release_zombie_motors(self,token):
         """上一轮故障或服务重启后，电机可能仍使能但不归保持会话所有（"僵尸使能"）。
-        反馈其实一直正常；开轮前自动失能（启用时已确认托住），不再报"电机状态异常"。"""
+        健康全使能侧直接无掉电接管到保持通道，避免先卸力砸臂；仅故障/半使能侧才失能。"""
         owns=getattr(self.leader.capture_hold,'owns',lambda side:False)
+        samples=getattr(self.leader,'samples',{}) or {}
         def zombie(side):
             arm=getattr(self.leader,'arms',{}).get(side,{})
-            sample=self.leader.samples.get(f'{side}_joint_1',{}) if hasattr(self.leader,'samples') else {}
-            return (arm.get('connected') and not owns(side)
-                and isinstance(sample.get('status'),(int,float)) and sample['status']!=0)
+            if not arm.get('connected') or owns(side):
+                return False
+            for i in range(1,7):
+                st=samples.get(f'{side}_joint_{i}',{}).get('status')
+                if isinstance(st,(int,float)) and st!=0:
+                    return True
+            return False
         sides=[s for s in ('left','right') if zombie(s)]
         if not sides:return
+        adopt_enabled=getattr(self.leader.capture_hold,'adopt_enabled',None)
+        remaining=[s for s in sides if not (callable(adopt_enabled) and adopt_enabled(s))]
+        if not remaining:return
         self.say('support',token)
-        self.leader.release(None if len(sides)==2 else sides[0])
-        self.wait(lambda:all(self.leader.samples.get(f'{side}_joint_1',{}).get('status')==0 for side in sides),
+        self.leader.release(None if len(remaining)==2 else remaining[0])
+        self.wait(lambda:all(samples.get(f'{side}_joint_{i}',{}).get('status',0)==0 for side in remaining for i in range(1,7)),
             token,5,message='示教臂失能确认超时：请托住后重试')
+
+    def _align_pair_at_home_if_needed(self,token,target,traj,robot):
+        """方案1：当示教臂与整机当前脱节时，先各自沿安全路径回到HOME(0°)汇合，再联动前往作业姿态。"""
+        from .follow_driver import vector
+        from .follow_execution import REPLAY_ENTRY_GAPS
+
+        def aligned(leader_pos,robot_pos):
+            return all(abs(leader_pos[i]-robot_pos[i])<=REPLAY_ENTRY_GAPS[i]
+                       for i in range(14) if i not in (6,13))
+
+        leader_q=self._preview()['position_rad']
+        robot_q=vector(robot['position_rad'])
+        if aligned(leader_q,robot_q):
+            return robot
+        if max(abs(leader_q[i]) for i in range(14) if i not in (6,13))>.08:
+            self.home_leader_to_zero(token)
+        else:
+            with self.lock:
+                self.require(token)
+                self.leader.capture_hold.hold()
+            self.wait(lambda:self.leader.capture_hold.public()['state']=='HELD',token)
+        leader_q=self._preview()['position_rad']
+        robot=target.driver_state()
+        if not robot.get('valid'):
+            raise ValueError('整机反馈未就绪，不能准备跟随')
+        if aligned(leader_q,vector(robot['position_rad'])):
+            return robot
+        sides=self._mapped_trajectory_sides(traj,robot,PREPARATION_VELOCITY)
+        if sides is not None:
+            rid='ret-'+uuid.uuid4().hex[:12]
+            with self.lock:
+                self.require(token)
+                self.park_id=rid
+            try:
+                result=target.call(
+                    'robot-return-safe',
+                    {'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,'request_id':rid},
+                    timeout=max(sides[s]['times'][-1] for s in ('left','right'))+50,
+                )
+                if result.get('accepted') is not True:
+                    raise ValueError('整机自动回HOME结果未确认，请检查后重试')
+            finally:
+                with self.lock:
+                    if self.park_id==rid:self.park_id=None
+            self.require(token)
+            robot=target.driver_state()
+            if not robot.get('valid'):
+                raise ValueError('整机回HOME后反馈未就绪，不能准备跟随')
+        return robot
 
     def home_leader_to_zero(self,token):
         """示教J1–J6低速回到记录零位并保持；完成后无缝交给采集保持。"""
@@ -1395,15 +1546,24 @@ class HandheldCapture:
                 raise ValueError(side+'示教臂未连接，请先在网页连接示教臂再进入跟随调姿')
         hold=self.leader.capture_hold
         if hold.active:
-            # 2026-12-09 用户要求：已在受力保持的臂不再"先卸力再回零"（卸力瞬间
-            # 会往下砸），改为接管现有保持通道，从当前位置以设定速度就近回零。
-            if hold.public().get('error'):raise ValueError('示教臂保持故障，请托住后检查：'+hold.public()['error'])
+            if hold.public().get('error'):
+                raise ValueError('示教臂保持故障，请托住后检查：'+hold.public()['error'])
             held=hold.holding_sides() if hasattr(hold,'holding_sides') else set()
             if set(held)!={'left','right'}:
-                # 有侧尚未进入保持（零重力/切换中）：仍按原流程托住后卸力再回零。
-                self.say('support',token)
-                hold.supported_release()
-                self.wait(lambda:hold.public()['state']=='RELEASED',token,10)
+                if getattr(hold,'gravity_available',False):
+                    # 2026-12-10 用户现场：零重力或单侧未保持时点击重新调姿，不得先
+                    # supported_release 卸力（抬起的示教臂会直接砸下）。原地无掉电切入
+                    # HELD，再由 Homing 接管保持通道就近慢慢走到零位。
+                    hold.hold()
+                    def all_held():
+                        state=hold.public()
+                        if state.get('error'):raise ValueError('示教臂保持故障，请托住后检查：'+state['error'])
+                        return state['state']=='HELD'
+                    self.wait(all_held,token,10,message='示教臂保持确认超时：请托住后重试')
+                else:
+                    self.say('support',token)
+                    hold.supported_release()
+                    self.wait(lambda:hold.public()['state']=='RELEASED',token,10)
         preview=home.preview('both',native_zero=True) if self._native_source else home.preview('both')
         if not preview['available']:
             causes=[]
@@ -1726,7 +1886,7 @@ class HandheldCapture:
                 if self.park_id==rid:self.park_id=None
             return {**result,'mode':'trajectory','request_id':rid}
         finally:
-            if not submitted:
+            if not submitted or direct_enabled(self.p):
                 with self.lock:
                     if self.park_id==rid:self.park_id=None
 

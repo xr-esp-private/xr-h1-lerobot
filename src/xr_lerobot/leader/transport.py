@@ -139,7 +139,8 @@ class SerialTransport:
     def disable(self,joint): self._command(joint,False)
     def begin_home(self,token):
         if not self.confirmed or not self.handheld_enabled:raise ValueError('仅已确认的官方主臂可回到记录姿态')
-        if token is None or getattr(self,'_home_token',None) is not None:raise ValueError('回零通道已占用')
+        current=getattr(self,'_home_token',None)
+        if token is None or (current is not None and current is not token):raise ValueError('回零通道已占用')
         self._home_token=token
 
     def home_command(self,joint,token,position=None,kp=0.,kd=0.,*,torque_ff=None):

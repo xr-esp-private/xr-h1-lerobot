@@ -110,6 +110,7 @@ const nextHint=computed(()=>{
  if(!calibrated.value)return `${missingCalibration.value}尚未完成按键标定，方向图仅为默认示意；请${status.value.enabled?'先结束本轮，再':''}到“示教标定与运动测试 → 按键标定”核对`
  if(!status.value.enabled)return poseReady.value?'选择采集范围后，点击“使用已存作业姿态 · 启用本轮”；需要重设时点击“重新跟随调姿 · 设置作业姿态”':'选择采集范围并完成声音与承托确认后，点击“进入跟随调姿 · 设置作业姿态”；启用后再按手柄键'
  if(st==='PREPARING'&&status.value.setting_pose&&wiredTarget.value)return '示教臂先回零，整机再从当前位置限速跟到示教姿态。请托住示教臂并让开整机运动区域。'
+ if(st==='PREPARING'&&!status.value.setting_pose&&wiredTarget.value)return '正在核对双方位置并前往固定作业姿态（若双方脱节将先各自安全回 HOME 再联动前往）。请托住示教臂并让开整机运动区域。'
  if(AUTO_STATES.includes(st))return '自动流程进行中，请托住示教臂等待（可随时点“结束会话”）'
  if(st==='ADJUSTING')return `${singleSide.value?switchHint.value+'；':''}摆好姿态后长按【${saveKey.value}】1秒保存作业姿态与轨迹`
  if(st==='HOLDING')return status.value.work_pose_ready?`长按【${startKey.value}】1秒开始本段录制`:'尚未回到固定作业姿态，请点击“回作业姿态”'
@@ -126,7 +127,7 @@ const notices=computed(()=>{
  if(st.base_motion?.stop_pending)list.push({level:'error',text:'底盘停止消息待补发，请检查有线连接和底盘订阅；恢复连接后只补发零速，不恢复运动。'})
  if(home?.error||st.unpower?.error)list.push({level:'error',text:home?.error||st.unpower?.error})
  if(st.trajectory_test?.error)list.push({level:'error',text:'轨迹测试：'+st.trajectory_test.error})
- if(st.mirror_error)list.push({level:'warn',text:'作业姿态已保存，但对侧镜像轨迹未生成：'+st.mirror_error+'（需要双侧自动镜像时，先完成示教零位/方向适配再重新记录）'})
+ if(st.mirror_error)list.push({level:'warn',text:'作业姿态已保存，但对侧镜像轨迹未生成：'+st.mirror_error})
  if(activeSide.value!=='both')list.push({level:'info',text:`本轮仅${scopeLabel.value}参与示教；另一侧关节及夹爪保持作业姿态。${switchHint.value}。功能键按已保存的手柄侧生效，不受采集范围限制。`})
  else if(singleSide.value)list.push({level:'info',text:`${switchHint.value}。开始、结束、记录各用独立按键，键位见上方手柄图。`})
  if(activeSide.value==='both'&&(st.mirrored_from||st.start_pose?.return_trajectory?.mirrored))list.push({level:'info',text:`已按${(st.mirrored_from||st.start_pose?.return_trajectory?.demonstrated_side)==='right'?'右':'左'}侧示教镜像对侧轨迹与作业姿态。双臂到位后可开始采集。`})
@@ -260,7 +261,7 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
   <p v-if="activeSide!=='both'" class="note" style="margin-bottom:16px">本次仅{{scopeLabel}}动作，另一侧关节与夹爪保持作业姿态。两侧反馈连接保持正常。头部画面需完整看清接触、抬起和放置。</p>
   <div class="capture-layout">
    <div class="capture-controls">
-    <fieldset :disabled="busy||status.state==='SAVING_POSE'||status.enabled||status.holding?.state!=='RELEASED'">
+    <fieldset :disabled="busy||status.state==='SAVING_POSE'||status.enabled||!!status.park_request_id||!!status.unpower?.busy||!['RELEASED','HELD','GRAVITY_COMPENSATION'].includes(status.holding?.state||'RELEASED')">
      <div class="fields"><label>采集范围<select v-model="activeSide"><option value="both">双臂示教</option><option value="left">仅左臂抓取 · 右侧保持</option><option value="right">仅右臂抓取 · 左侧保持</option></select></label><label>采集名称<input v-model="task" maxlength="500"></label>
        <label v-if="!wiredOnly">整机<select v-model="target"><option value="">请选择已配对整机</option><option v-for="p in peers" :key="p.device_id" :value="p.device_id">{{p.name}} · {{p.address_state==='last-known'?'上次地址 ':''}}{{p.url}}</option></select></label>
      </div>
@@ -279,15 +280,15 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
     <label class="check capture-motion-option"><input type="checkbox" v-model="motionButtons" :disabled="busy" @change="changeMotionButtons">采集时启用底盘运动按键</label>
     <div v-if="status.start_pose?.return_trajectory" class="inline-row traj-test-row">
       <select v-model="testDirection" class="traj-dir" :disabled="status.trajectory_test?.active"><option value="return">方向：回HOME</option><option value="forward">方向：去作业姿态</option></select>
-      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
-      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD')||!confirmed||!target||!poseReady" @click="testLinkedTrajectory">测试轨迹（联动整机 · 方向随下拉）</button>
+      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||!!status.park_request_id||!!status.unpower?.busy||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
+      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||!!status.park_request_id||!!status.unpower?.busy||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD')||!confirmed||!target||!poseReady" @click="testLinkedTrajectory">测试轨迹（联动整机 · 方向随下拉）</button>
       <template v-if="status.trajectory_test?.active">
         <span role="status">{{status.trajectory_test.direction==='return'?'正在测试回 HOME':'正在测试去作业姿态'}}</span>
         <button class="danger" :disabled="busy" @click="perform(()=>api(path+'/end-session','POST',{}))">停止轨迹测试</button>
       </template>
     </div>
     <div v-if="status.enabled&&!status.trajectory_test?.active&&!status.home_release?.active" class="active-controls">
-     <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。{{singleSide?switchHint+'。':''}}从HOME拖到作业姿态，<strong>此过程自动记录回程轨迹</strong>（第一帧=HOME、末帧=作业姿态）；<em>长按【{{saveKey}}】1秒</em>，统一保持并保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide!=='both'?'另一侧保持。':'只拖一侧时，回放会按标定镜像到另一侧；两侧都拖过时，各自回放实录轨迹。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
+     <p v-if="status.state==='ADJUSTING'" class="adjusting-note">整机跟随中。{{singleSide?switchHint+'。':''}}从HOME拖到作业姿态，<strong>此过程自动记录回程轨迹</strong>（第一帧=HOME、末帧=作业姿态）；<em>长按【{{saveKey}}】1秒</em>，统一保持并保存作业姿态与轨迹（不拖动直接保存=无轨迹，整机安全回HOME不可用）。{{activeSide!=='both'?'另一侧保持。':'只拖一侧时，程序自动按原厂左右臂结构推导另一侧的镜像轨迹与作业姿态，无需零位/方向适配；两侧都拖过时，各自回放实录轨迹。'}}已录 左{{status.trajectory?.points?.left??0}}点 · 右{{status.trajectory?.points?.right??0}}点 · {{status.trajectory?.duration_s??0}}秒</p><p v-else-if="status.state==='SAVING_POSE'" class="adjusting-note">正在定住示教臂并等待整机跟到位，随后记录作业姿态并封存轨迹；请继续托住。</p><p v-else-if="status.state==='RETURNING'" class="adjusting-note">正在返回已保存的作业姿态，此过程不录制。请在示教臂旁托住并配合回位。</p>
      <p v-else-if="status.state==='HOLDING'" class="session-info">{{status.work_pose_ready?(status.config?.gravity_compensation && status.holding?.gravity_available?'已回到固定作业姿态。开始本段时，参与采集的示教臂会自动进入零重力。':'已回到固定作业姿态。'):'当前仅受力保持，尚未确认作业姿态。请点击回作业姿态。'}}</p>
      <div class="inline-row"><button v-if="status.setting_pose" :disabled="busy||status.state!=='ADJUSTING'" @click="savePose">保存作业姿态并保持</button><button :disabled="busy||status.state!=='HOLDING'||!status.work_pose_ready" @click="perform(()=>api(path+'/action','POST',{action:'start'}))">开始本段</button><button :disabled="busy||status.state!=='HOLDING'" @click="perform(()=>api(path+'/action','POST',{action:'return_work'}))">回作业姿态</button><button :disabled="busy||status.state!=='RECORDING'" @click="perform(()=>api(path+'/action','POST',{action:'stop'}))">结束并保存</button><button class="danger" :disabled="busy" @click="perform(()=>api(path+'/abort','POST',{}))">停止全部</button></div>
      <p class="session-info">已保存 <strong>{{status.saved_segments}}</strong> 段<span v-if="status.session_id"> · 会话 {{status.session_id.slice(0,8)}}</span></p>

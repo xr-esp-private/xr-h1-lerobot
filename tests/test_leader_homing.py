@@ -16,7 +16,9 @@ from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
 
 class Transport:
     def __init__(self,side,leader,clock):self.side=side;self.leader=leader;self.clock=clock;self.calls=[];self.token=None;self.release_works=True;self.enable_works=True;self.follows=True
-    def begin_home(self,token):self.token=token
+    def begin_home(self,token):
+        self.confirmed=True;self.handheld_enabled=True
+        SerialTransport.begin_home(self,token);self.token=token
     def home_command(self,i,token,position=None,kp=0,kd=0):
         assert i<=6 and token is self.token
         self.calls.append(('enable' if position is None else 'position',i,position,kp,kd))
@@ -27,7 +29,12 @@ class Transport:
     def disable(self,i):
         assert i<=6;self.calls.append(('disable',i))
         if self.release_works:self.leader.samples[f'{self.side}_joint_{i}']['status']=0
-    def end_home(self,token):assert token is self.token;self.token=None
+    def gravity_command(self,i,token,kd=0.,torque_ff=0.):
+        assert i<=6 and token is self.token
+        self.calls.append(('gravity',i,kd,torque_ff))
+    def end_home(self,token):
+        assert token is self.token
+        self.token=None;self._home_token=None
 
 
 @pytest.fixture
@@ -42,9 +49,10 @@ def controller(tmp_path):
         l.arms[s]['transport']=Transport(s,l,clock)
         for i in range(1,7):l.samples[f'{s}_joint_{i}']=dict(raw_rad=0.,status=0,received_monotonic=clock[0],velocity_rad_s=0.,torque_nm=0.,mos_c=30,rotor_c=30)
     m=Homing(l,lambda:clock[0]);l.home=m
-    def busy():
-        if m.active:raise ValueError('busy')
-    l.busy=busy
+    from xr_lerobot.leader.reader import Leader
+    l.capture_hold=SimpleNamespace(active=False,error=None,arms={})
+    l.following=None;l.recording=None
+    l.busy=lambda **kwargs:Leader.busy(l,**kwargs)
     return m,l,clock
 
 
@@ -206,6 +214,10 @@ def test_native_and_transport_never_allow_j7_or_without_lease():
     with pytest.raises(ValueError):t.home_command(1,token)
     assert t.serial.frames==[]
     t.begin_home(token);t.home_command(1,token)
+    t.begin_home(token)  # Holding -> homing keeps the same exclusive lease.
+    with pytest.raises(ValueError):t.begin_home(object())
+    with pytest.raises(ValueError):t.begin_home(None)
+    assert t._home_token is token and len(t.serial.frames)==1
     with pytest.raises(ValueError):t.home_command(7,token)
     with pytest.raises(ValueError):t.home_command(1,object())
     t.end_home(token)
@@ -391,6 +403,7 @@ def test_arm_already_held_goes_to_zero_without_dropping_power(controller):
     tr=l.arms['left']['transport']
     for i in range(1,7):l.samples[f'left_joint_{i}']['status']=1
     hold.arms['left']={'phase':'HELD','target':[.6]*6,'token':object(),'leased':True,'began':t[0]-5}
+    tr.begin_home(hold.arms['left']['token'])
     preview=m.preview('both',5)
     assert preview['available'],preview['blockers']
     assert preview['holding']==['left']
@@ -456,3 +469,192 @@ def test_temperature_no_longer_blocks_motion(controller):
     assert v['available'],v['blockers']  # 高温不再出现在预检拦截里
     s=m.start(spec(m));step(m,l,t,30)
     assert m.public()['state'] in ('RETURNING','SUCCEEDED')
+
+
+def test_pose_setup_homing_compensates_gravity_and_holds_in_place_on_fault(controller):
+    # 2026-12-10 现场复现：抬起手臂(J2=0.66)回零时重力稳态差~0.06rad 不得触发
+    # HOLDING(0.07)→MOVING(0.05)首拍卸力；且 after_return='hold' 遇故障就地保持不砸臂。
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    m,l,t=controller
+    hold=CaptureHold(l,lambda:t[0]);l.capture_hold=hold
+    pose=[.04,.66,-.30,-2.04,-1.25,-1.75]
+    for i,q in enumerate(pose,1):l.samples[f'left_joint_{i}']['raw_rad']=q
+    for j in l.calibration.active['joints'].values():j['motor_reference_rad']=0.
+    ff_seen=[]
+    tr=l.arms['left']['transport']
+    def lagging_with_ff(i,token,position=None,kp=0,kd=0,*,torque_ff=None):
+        assert i<=6 and token is tr.token
+        tr.calls.append(('enable' if position is None else 'position',i,position,kp,kd,torque_ff))
+        j=l.samples[f'left_joint_{i}']
+        if position is None:j['status']=1
+        elif kp>0:
+            ff_seen.append((i,torque_ff))
+            # 模拟实机肩关节重力滞后 0.058rad（>0.05 旧门槛，<=0.07 HOLDING 门槛）
+            j['raw_rad']=position-(.058 if i==2 and abs(position)>.08 else 0.)
+    tr.home_command=lagging_with_ff
+    body=spec(m,'both',10)|{'after_return':'hold'}
+    m.start(body)
+    for _ in range(1500):
+        step(m,l,t)
+        if not m.active:break
+    assert m.public()['state']=='SUCCEEDED',m.public().get('message')
+    assert any(i==2 and ff and abs(ff)>.5 for i,ff in ff_seen)
+    assert not [c for c in tr.calls if c[0]=='disable']
+    assert hold.public()['state']=='HELD'
+
+
+def test_home_tracking_fault_returns_existing_leases_to_hold(controller):
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    m,l,t=controller
+    hold=CaptureHold(l,lambda:t[0]);l.capture_hold=hold
+    for row in l.calibration.active['joints'].values():row['motor_reference_rad']=1.
+    m.start(spec(m)|{'after_return':'hold'})
+    until_moving(m,l,t)
+    tr=l.arms['left']['transport'];calls_before=len(tr.calls)
+    l.samples['left_joint_2']['raw_rad']+=.25
+    m.tick('left',t[0]);step(m,l,t,3)
+    assert m.public()['state']=='FAILED' and '未卸力' in m.public()['message']
+    assert not [c for c in tr.calls[calls_before:] if c[0]=='disable']
+    assert hold.public()['state']=='HELD'
+
+
+def test_zero_gravity_to_home_preserves_real_busy_and_lease_contracts(controller):
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    m,l,t=controller
+    hold=CaptureHold(l,lambda:t[0]);l.capture_hold=hold
+    for row in l.samples.values():row['raw_rad']=.6
+    hold.gravity_comp()
+    for _ in range(60):
+        t[0]+=.02
+        for row in l.samples.values():row['received_monotonic']=t[0]
+        hold.tick('left');hold.tick('right')
+    assert hold.public()['state']=='GRAVITY_COMPENSATION'
+    tokens={side:arm['token'] for side,arm in hold.arms.items()}
+    hold.hold()
+    for _ in range(60):
+        t[0]+=.02
+        for row in l.samples.values():row['received_monotonic']=t[0]
+        hold.tick('left');hold.tick('right')
+    assert hold.public()['state']=='HELD'
+    before={side:len(l.arms[side]['transport'].calls) for side in tokens}
+    m.start(spec(m,'both',10)|{'after_return':'hold'})
+    for _ in range(400):
+        step(m,l,t)
+        if not m.active:break
+    assert m.public()['state']=='SUCCEEDED'
+    assert hold.public()['state']=='HELD'
+    for side,token in tokens.items():
+        assert hold.arms[side]['token'] is token
+        assert not [c for c in l.arms[side]['transport'].calls[before[side]:] if c[0] in ('disable','enable')]
+
+
+@pytest.mark.parametrize('change',['following','recording','transition'])
+def test_held_home_still_rejects_conflicting_owners(controller,change):
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    m,l,t=controller
+    hold=CaptureHold(l,lambda:t[0]);l.capture_hold=hold
+    hold.hold();hold.tick('left');hold.tick('right')
+    for _ in range(60):
+        t[0]+=.02
+        for row in l.samples.values():row['received_monotonic']=t[0]
+        hold.tick('left');hold.tick('right')
+    assert hold.public()['state']=='HELD'
+    body=spec(m)
+    if change=='transition':hold.arms['left']['phase']='ENABLING'
+    else:setattr(l,change,'owner')
+    with pytest.raises(ValueError):m.start(body)
+    assert not m.active
+
+
+@pytest.mark.parametrize('change',['torque','velocity','device','closing'])
+def test_home_fault_does_not_report_unsafe_feedback_as_held(controller,change):
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    m,l,t=controller
+    hold=CaptureHold(l,lambda:t[0]);l.capture_hold=hold
+    m.start(spec(m)|{'after_return':'hold'})
+    until_moving(m,l,t)
+    if change=='torque':l.samples['left_joint_2']['torque_nm']=20.
+    elif change=='velocity':l.samples['left_joint_2']['velocity_rad_s']=float('nan')
+    elif change=='device':l.arms['left']['device_id']='replaced'
+    else:l.p.closing.set()
+    m.tick('left',t[0])
+    assert m.public()['state']=='RELEASING'
+    assert not hold.active
+    assert '已就地保持' not in m.public()['message']
+
+
+def test_adopted_held_arm_preserves_holding_torque_without_dip(controller):
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    from xr_lerobot.leader.official_gravity import OfficialGravity
+
+    m, l, t = controller
+    hold = CaptureHold(l, lambda: t[0])
+    l.capture_hold = hold
+    for j in l.calibration.active['joints'].values():
+        j['motor_reference_rad'] = 0.
+    held_target = [0.04, 0.72, -0.30, -1.80, -1.10, -1.50]
+    actual_pose = [0.04, 0.66, -0.30, -1.80, -1.10, -1.50]  # 0.06 rad steady-state preload on J2
+    for side in ('left', 'right'):
+        pose = actual_pose if side == 'left' else [0.] * 6
+        for i, q in enumerate(pose, 1):
+            l.samples[f'{side}_joint_{i}'].update(raw_rad=q, status=1)
+    token = object()
+    l.arms['left']['transport'].begin_home(token)
+    hold.adopt('left', token, held_target)
+    token_r = object()
+    l.arms['right']['transport'].begin_home(token_r)
+    hold.adopt('right', token_r, [0.] * 6)
+
+    tr = l.arms['left']['transport']
+    captured = []
+    def record_cmd(i, tok, position=None, kp=0., kd=0., *, torque_ff=None):
+        assert tok is token
+        captured.append(('enable' if position is None else 'position', i, position, kp, kd, torque_ff))
+        if position is not None and kp > 0:
+            l.samples[f'left_joint_{i}']['raw_rad'] = position - (.06 if i == 2 and abs(position) > .1 else 0.)
+    tr.home_command = record_cmd
+
+    m.start(spec(m, 'both', 10) | {'after_return': 'hold'})
+    m.tick('left', t[0])
+    first_j2 = [c for c in captured if c[0] == 'position' and c[1] == 2][0]
+    # Must preserve the 0.72 holding target (NOT drop to raw_rad 0.66), full Kp=40, and continuous static gravity ff.
+    assert first_j2[2] == pytest.approx(0.72)
+    assert first_j2[3] == 40.
+    assert first_j2[5] == pytest.approx(OfficialGravity('left').static_effort(held_target)[1], abs=0.15)
+    assert not [c for c in captured if c[0] in ('disable', 'enable')]
+
+    for _ in range(1000):
+        step(m, l, t)
+        if not m.active:
+            break
+    assert m.public()['state'] == 'SUCCEEDED', m.public().get('message')
+    assert hold.is_holding('left') and hold.arms['left']['target'] == pytest.approx([0.] * 6)
+
+
+def test_cold_enabled_homing_applies_full_static_gravity_immediately(controller):
+    from xr_lerobot.leader.official_gravity import OfficialGravity
+
+    m, l, t = controller
+    pose = [0.04, 0.80, -0.30, -1.80, -1.10, -1.50]
+    for i, q in enumerate(pose, 1):
+        l.samples[f'left_joint_{i}']['raw_rad'] = q
+    for j in l.calibration.active['joints'].values():
+        j['motor_reference_rad'] = 0.
+    tr = l.arms['left']['transport']
+    captured = []
+    def record_cmd(i, tok, position=None, kp=0., kd=0., *, torque_ff=None):
+        assert tok is tr.token
+        captured.append((position, kp, torque_ff))
+        if position is None:
+            l.samples[f'left_joint_{i}']['status'] = 1
+    tr.home_command = record_cmd
+
+    m.start(spec(m, 'left', 10))
+    step(m, l, t, 2)  # tick 1: PENDING -> ENABLING; tick 2: ENABLING -> HOLDING with ramp=0.4
+    pos_cmds = [c for c in captured if c[0] is not None and c[1] > 0]
+    assert len(pos_cmds) >= 6
+    expected_ff = OfficialGravity('left').static_effort(pose)
+    # Even while Kp ramp starts at 0.4, torque_ff is immediately 100% of static gravity compensation.
+    for (_, kp, ff), exp in zip(pos_cmds[:6], expected_ff):
+        assert ff == pytest.approx(exp, abs=1e-6)
+    assert pos_cmds[0][1] == pytest.approx(40. * 0.4)

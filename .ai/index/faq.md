@@ -22,7 +22,7 @@
 
 ## 换USB口为什么不应让姿态和标定失效？
 
-操作者确认的物理左右臂是复用依据；旧USB路径仅作记录。镜像仍校验标定版本、归档与内部方向/比例证据，回零运行仍校验当次预览和连接。
+操作者确认的物理左右臂是复用依据；旧USB路径仅作记录。原厂有线镜像按固定原厂MDH结构自动推导，不依赖人工标定；旧逻辑模式仍校验其标定。回零运行仍校验当次预览和连接。
 
 - files: src/xr_lerobot/leader/{reader,calibration,homing}.py；capture_pose.py；handheld_capture.py。
 

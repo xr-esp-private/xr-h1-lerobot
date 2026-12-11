@@ -65,6 +65,62 @@ python tools/service.py install
 
 ## 服务与日志
 
+### 给维护 AI：现场源码补丁部署到 3.32
+
+这是现场已有安装的少量 Python 文件同步方法。正式版本升级仍使用本文的一键安装流程；依赖变更、删除模块、前端或安装配置变化不能只运行下面的补丁命令。用户明确要求“部署到3.32”即授权本次停服、同步和重启；无需再次询问，自动验证不得发送真机动作。
+
+目标固定为示教 PC `192.168.3.32`，SSH 用户 `xrrobot`，安装根目录 `/home/xrrobot/xr-h1-lerobot`，用户服务 `xr-lerobot`，运行 Python `/home/xrrobot/.venvs/h1-lerobot/bin/python`。不要向整机安装服务，也不要使用相邻 `xr-h1-ros2` 的部署工具。
+
+Windows 上应使用 **WSL Ubuntu-24.04 内的 SSH 密钥**。Windows PowerShell 原生 `ssh` 未必有同一把密钥；若报 `Permission denied (publickey,password)`，先切到 WSL 重试，不要猜密码、输出密钥或更改现场认证。
+
+1. 从 PowerShell 进入 WSL 和仓库，核对用户要求、`git status --short`、本次 diff、相关测试与待部署文件。保留已有未提交改动，不自行 commit/push。
+
+   ```powershell
+   wsl -d Ubuntu-24.04
+   ```
+
+   后续命令全部在 **WSL Bash** 中执行：
+
+   ```bash
+   cd /home/ceoifung/work/xr-h1-project/workspace/xr-h1-lerobot
+   ssh -o BatchMode=yes -o ConnectTimeout=8 xrrobot@192.168.3.32 'hostname; systemctl --user is-active xr-lerobot; curl -fsS http://127.0.0.1:8092/api/v1/health'
+   .venv-agent/bin/python -m pytest tests/test_leader_homing.py tests/test_leader_gravity.py tests/test_handheld_capture.py tests/test_wired_teleop.py -q
+   ```
+
+2. 使用 [tools/deploy_patch.py](tools/deploy_patch.py) 显式列出本次修改的所有 `src/xr_lerobot/` 下 Python 文件（脚本强制限定此范围）。下面是本次“重新调姿”补丁的完整清单；其他任务必须按实际 diff 调整，不能遗漏依赖文件或照搬清单。
+
+   ```bash
+   python3 tools/deploy_patch.py --host xrrobot@192.168.3.32 \
+     src/xr_lerobot/follow_execution.py \
+     src/xr_lerobot/handheld_capture.py \
+     src/xr_lerobot/leader/capture_hold.py \
+     src/xr_lerobot/leader/homing.py \
+     src/xr_lerobot/leader/reader.py \
+     src/xr_lerobot/leader/transport.py
+   ```
+
+   脚本先将 CRLF 转为 LF 并检查语法，通过 SSH 的标准输入传输内容；远端备份原文件至 `~/xr-h1-lerobot/var/upgrades/patch-<时间>/original.tgz`，然后停服务、写入指定文件、用官方解释器执行 `py_compile`、启动服务，最多等待约30轮健康检查，再核验所有文件的 SHA256。不会同步 `local.json`、数据、标定、密钥或测试文件，不会触发回零、补偿或整机动作。
+
+   成功输出含 `ok: true`、备份路径、逐文件 SHA256、健康接口结果；本地日志保存在 `var/checks/deploy-patch/`。写入后编译、启动、健康或校验失败会恢复原文件并重新启动旧服务。若脚本/SSH中断，或回滚自身失败，必须人工确认文件和服务状态，不能宣称部署成功。
+
+3. 部署后只读复核服务及 HTTP，不用自动点击“重新调姿”验收：
+
+   ```bash
+   ssh -o BatchMode=yes xrrobot@192.168.3.32 'systemctl --user is-active xr-lerobot; curl -fsS http://127.0.0.1:8092/api/v1/health'
+   ```
+
+   若失败，查看 `journalctl --user -u xr-lerobot -n 100 --no-pager`。人工回滚时，在远端安装根目录停服，使用本次日志中的**实际备份路径**解包，重启并重新检查健康：
+
+   ```bash
+   cd ~/xr-h1-lerobot
+   systemctl --user stop xr-lerobot
+   tar -xzf var/upgrades/patch-实际时间/original.tgz -C .
+   systemctl --user start xr-lerobot
+   curl -fsS http://127.0.0.1:8092/api/v1/health
+   ```
+
+4. 回复用户实际部署结果、测试失败/跳过情况和备份路径；`.ai/memory/active.md` 记录为 `awaiting-confirmation`。编译和健康通过只证明软件部署完成，是否不再下坠、是否追齐需操作者现场确认。
+
 在安装目录中管理服务：
 
 ```bash

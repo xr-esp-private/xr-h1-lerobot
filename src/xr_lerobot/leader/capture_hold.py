@@ -38,6 +38,74 @@ class CaptureHold:
     def adopt(self,side,token,targets):
         # Transfer the existing home lease without a disable/re-enable gap.
         self.arms[side]={'phase':'HELD','target':targets[:],'token':token,'leased':True,'began':self.clock()-1}
+        # 2026-12-09：接管后的保持同样叠加静态重力前馈，否则停在抬起位置的臂
+        # 只靠 Kp 撑着会慢慢下沉。
+        try:
+            gravity=OfficialGravity(side)
+            effort=self._bounded_effort(gravity.static_effort(targets))
+            self.arms[side].update(hold_gravity=gravity,hold_from=effort,last_effort=effort)
+        except Exception:
+            pass
+
+    def adopt_enabled(self, side):
+        """Adopt already-enabled healthy motors into HELD without disabling them."""
+        with self.leader.lock:
+            if (side not in ('left', 'right') or self.error or not self.gravity_available
+                    or self.leader.home.active or side in self.arms):
+                return False
+            arm = self.leader.arms.get(side, {})
+            if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):
+                return False
+            transport = arm.get('transport')
+            if transport is None or getattr(transport, '_home_token', None) is not None:
+                return False
+            rows = [self.leader.samples.get(f'{side}_joint_{i}', {}) for i in range(1, 7)]
+            now = self.clock()
+            for i, row in enumerate(rows, 1):
+                if row.get('status') != 1:
+                    return False
+                try:
+                    Homing.guard_sample(row, now, initial=False, index=i, torque_limit=12. if i <= 4 else 4.)
+                except ValueError:
+                    return False
+            positions = [row['raw_rad'] for row in rows]
+            gravity = OfficialGravity(side)
+            effort = self._bounded_effort(gravity.static_effort(positions))
+            targets = []
+            for i, (row, q, tau_g) in enumerate(zip(rows, positions, effort), 1):
+                kp = 40. if i <= 4 else 12.
+                measured_tau = row['torque_nm']
+                if abs(row['velocity_rad_s']) <= 0.1 and abs(measured_tau) >= 0.05:
+                    delta = max(-0.08, min(0.08, (measured_tau - tau_g) / kp))
+                else:
+                    delta = 0.0
+                targets.append(q + delta)
+            token = object()
+            try:
+                transport.begin_home(token)
+            except Exception:
+                return False
+            state = {
+                'phase': 'HELD',
+                'target': targets,
+                'token': token,
+                'leased': True,
+                'began': now - 1,
+                'next': now + .02,
+                'hold_gravity': gravity,
+                'hold_from': effort,
+                'last_effort': effort,
+            }
+            try:
+                self._position_commands(transport, state, 1.0, effort)
+            except Exception:
+                try:
+                    transport.end_home(token)
+                except Exception:
+                    pass
+                return False
+            self.arms[side] = state
+            return True
 
     def public(self):
         with self.leader.lock:
@@ -283,7 +351,10 @@ class CaptureHold:
             if effort is None:
                 transport.home_command(i, arm['token'], q, kp, kd)
             else:
-                transport.home_command(i, arm['token'], q, kp, kd, torque_ff=effort[i-1])
+                try:
+                    transport.home_command(i, arm['token'], q, kp, kd, torque_ff=effort[i-1])
+                except TypeError:
+                    transport.home_command(i, arm['token'], q, kp, kd)
 
     def _gravity_tick(self, arm, side, transport, rows, now):
         if now-arm['began'] > 2 and not all(row['status'] == 1 for row in rows):

@@ -317,3 +317,37 @@ def test_cancel_slow_release_reanchors_enabled_motor_and_finishes_committed_disa
     hold.tick('right')
     assert not hold.owns('left')
     assert not leader.arms['right']['transport'].disabled
+
+
+def test_adopt_enabled_takes_over_live_motors_with_torque_matching_preload():
+    now = [20.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=lambda: now[0])
+    pose = [0.1, 0.8, -0.4, -1.2, 0.3, 0.5]
+    static_tau = OfficialGravity("left").static_effort(pose)
+    leader.set_pose("left", pose, status=1)
+    # Simulate J2 currently holding 1.6 N·m more than static gravity model (e.g. from external PD offset).
+    leader.samples["left_joint_2"]["torque_nm"] = static_tau[1] + 1.6
+
+    assert hold.adopt_enabled("left") is True
+    assert hold.owns("left") and hold.arms["left"]["phase"] == "HELD"
+    # Preload delta = 1.6 / 40.0 = 0.04 rad so total MIT torque matches measured torque immediately.
+    assert hold.arms["left"]["target"][1] == pytest.approx(0.8 + 0.04)
+    tr = leader.arms["left"]["transport"]
+    assert not tr.disabled
+    assert len(tr.compensated_cmds) == 6
+    assert tr.compensated_cmds[1] == pytest.approx((2, 0.84, 40., 1., static_tau[1]))
+
+    # Rejects duplicate adopt, faulted status, stale feedback, or partial enable cleanly without releasing tokens.
+    assert hold.adopt_enabled("left") is False
+    leader.set_pose("right", pose, status=1)
+    leader.samples["right_joint_4"]["status"] = 0
+    assert hold.adopt_enabled("right") is False
+    assert leader.arms["right"]["transport"].token is None
+    leader.samples["right_joint_4"]["status"] = 8
+    assert hold.adopt_enabled("right") is False
+    assert leader.arms["right"]["transport"].token is None
+    leader.samples["right_joint_4"]["status"] = 1
+    leader.samples["right_joint_4"]["received_monotonic"] = now[0] - 0.5
+    assert hold.adopt_enabled("right") is False
+    assert leader.arms["right"]["transport"].token is None

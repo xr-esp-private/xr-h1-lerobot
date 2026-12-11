@@ -256,11 +256,18 @@ class WiredTarget:
             start=trajectory_target(sides,0.)
             if not state['valid'] or max(abs(a-b) for a,b in zip(start,state['position_rad']))>.05:
                 raise ValueError('整机离已验证轨迹起点过远')
+            from .follow_execution import (
+                INITIAL_ALIGNMENT_SETTLED_DRIFT,
+                INITIAL_ALIGNMENT_SETTLED_GAPS,
+                INITIAL_ALIGNMENT_SETTLED_S,
+            )
             duration=max(sides[side]['times'][-1] for side in ('left','right'))
             if self.preparation_stop.is_set():raise ValueError('整机回位已取消')
             driver.begin(rid,start,velocity,200)
             began=time.monotonic()
             seq=0
+            settled_anchor=None
+            settled_at=None
             while not self.preparation_stop.is_set() and not self.p.closing.is_set():
                 elapsed=time.monotonic()-began
                 seq+=1
@@ -268,9 +275,27 @@ class WiredTarget:
                 driver.update(rid,seq,goal)
                 if elapsed>=duration:
                     actual=driver.snapshot()
-                    if actual['valid'] and max(abs(a-b) for a,b in zip(goal,actual['position_rad']))<.035:
-                        return {'accepted':True,'request_id':rid}
-                    if elapsed>=duration+5:raise ValueError('整机沿轨迹返回未到位')
+                    if actual['valid']:
+                        actual_q=vector(actual['position_rad'])
+                        if max(abs(a-b) for a,b in zip(goal,actual_q))<.035:
+                            return {'accepted':True,'request_id':rid}
+                        if all(abs(a-b)<=limit for a,b,limit in zip(goal,actual_q,INITIAL_ALIGNMENT_SETTLED_GAPS)):
+                            now_s=time.monotonic()
+                            if settled_anchor is None or max(abs(a-b) for a,b in zip(actual_q,settled_anchor))>INITIAL_ALIGNMENT_SETTLED_DRIFT:
+                                settled_anchor=actual_q
+                                settled_at=now_s
+                            elif now_s-settled_at>=INITIAL_ALIGNMENT_SETTLED_S:
+                                return {'accepted':True,'request_id':rid}
+                        else:
+                            settled_anchor=settled_at=None
+                    else:
+                        settled_anchor=settled_at=None
+                    if elapsed>=duration+5:
+                        if actual['valid']:
+                            actual_q=vector(actual['position_rad'])
+                            worst_i=max(range(len(goal)),key=lambda i:abs(actual_q[i]-goal[i]))
+                            raise ValueError(f'整机沿轨迹返回未到位（{JOINT_NAMES[worst_i]}偏差{abs(actual_q[worst_i]-goal[worst_i]):.2f}rad）')
+                        raise ValueError('整机沿轨迹返回未到位')
             raise ValueError('整机回位已取消')
         finally:
             try:driver.finish(rid)

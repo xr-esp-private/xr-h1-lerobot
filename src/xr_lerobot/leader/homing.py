@@ -9,6 +9,8 @@ import uuid
 from ..core import utc
 from .handheld import HANDHELD_LAYOUT
 from .mapping import NATIVE_ANGLE_SOURCE, held_names
+from .gravity import TORQUE_LIMITS_NM
+from .official_gravity import OfficialGravity
 
 TERMINAL=('SUCCEEDED','FAILED','CANCELLED','INTERRUPTED')
 DEFAULT_SPEED_DEG_S=10.
@@ -139,7 +141,7 @@ class Homing:
                 if old:
                     if old['spec']!=spec:raise ValueError('幂等键已用于其他回零参数')
                     return old
-            self.leader.busy()
+            self.leader.busy(allow_held_home=True)
             if spec['confirm'] is not True or spec['supported'] is not True:raise ValueError('请确认已托住示教臂并让开运动范围；结束将卸力')
             v=self.preview(spec['side'],spec['speed_deg_s'],native_zero=spec['profile_version']==NATIVE_ANGLE_SOURCE)
             if not v['available']:raise ValueError('；'.join(v['blockers']))
@@ -185,6 +187,56 @@ class Homing:
             if holding and final=='SUCCEEDED':
                 self.session['message']='J1–J6已回到记录零位并保持受力'
                 self.persist(True)
+
+    def _gravity_effort(self,side,positions,ramp):
+        """回零时叠加静态重力前馈：只靠 Kp 顺不住抬起的手臂，会一直掉在指令下方。"""
+        try:
+            model=self._gravity.get(side) if hasattr(self,'_gravity') else None
+            if model is None:
+                if not hasattr(self,'_gravity'):self._gravity={}
+                model=self._gravity[side]=OfficialGravity(side)
+            values=model.static_effort(positions)
+        except Exception:return None
+        return [max(-limit,min(limit,tau*ramp)) for tau,limit in zip(values,TORQUE_LIMITS_NM)]
+
+    def _hold_in_place(self,reason):
+        """调姿流程（after_return=hold）回零失败时：双臂就地保持，不卸力。
+
+        2026-12-09 用户现场：失败即卸力会让抬起的示教臂直接砸下。只有每侧反馈新鲜、
+        电机均使能时才接管到保持通道；否则仍走原卸力流程。
+        """
+        hold=getattr(self.leader,'capture_hold',None)
+        if hold is None or not hasattr(hold,'adopt') or self.session['spec'].get('after_return')!='hold':return False
+        if self.leader.p.closing.is_set() or hold.error:return False
+        if 'RELEASING' in [a['phase'] for a in self.session['arms'].values()]:return False
+        now=self.clock();plan={}
+        for side,a in self.session['arms'].items():
+            if a['phase'] in ('DONE','UNCERTAIN'):continue
+            token=self.tokens.get(side)
+            if token is None:
+                if a['phase']!='PENDING':return False
+                plan[side]=None;continue
+            rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+            if (not self.leader.arms[side].get('connected')
+                or self.leader.arms[side]['device_id']!=self.session['device_ids'][side]):return False
+            try:
+                for i,j in enumerate(rows,1):
+                    self.guard_sample(j,now,index=i,torque_limit=12. if i<=4 else 4.)
+            except ValueError:return False
+            if not all(j.get('status')==1 and isinstance(j.get('raw_rad'),(int,float)) and math.isfinite(j['raw_rad'])
+                       and 0<=now-j.get('received_monotonic',-1)<=.2 for j in rows):return False
+            plan[side]=(token,[j['raw_rad'] for j in rows])
+        for side,item in plan.items():
+            a=self.session['arms'][side]
+            if item is not None:
+                token,positions=item
+                hold.adopt(side,token,positions)
+                self.tokens.pop(side,None)
+            a.update(phase='DONE',hold_confirmed=item is not None,release_confirmed=item is None)
+        self.session.update(state='FAILED',_desired_state='FAILED',ended_at=utc(),
+                            message=reason+'；示教臂已就地保持，未卸力')
+        self.persist(True)
+        return True
 
     def release_tick(self,side,now):
         a=self.session['arms'][side];t=self.leader.arms[side]['transport'];token=self.tokens.get(side)
@@ -243,7 +295,10 @@ class Homing:
                         raise ValueError(f'J{i}：{exc}') from exc
                 a['current_raw_rad']=[j['raw_rad'] for j in rows]
                 if now>=a['_deadline']:raise ValueError('回零超时，未能确认到位')
-                if a['phase']=='MOVING' and any(abs(old-j['raw_rad'])>.051+math.radians(self.session['spec']['speed_deg_s'])*.05 for old,j in zip(a['command_raw_rad'],rows)):
+                # 2026-12-10 现场：抬臂姿态重力稳态差约 0.05–0.08rad（旧门槛 0.051rad
+                # 比 HOLDING 整定门槛 0.07rad 还紧，切入 MOVING 首拍必败卸力）。放宽到
+                # 0.15rad 容纳重力/手部微阻，仍拦截 ≥0.2rad 的突发外力偏移且不跳目标。
+                if a['phase']=='MOVING' and any(abs(old-j['raw_rad'])>.15+math.radians(self.session['spec']['speed_deg_s'])*.05 for old,j in zip(a['command_raw_rad'],rows)):
                     raise ValueError('反馈位置偏离允许跟踪范围，停止并卸力')
                 if now<a.get('_control_at',-1):return
                 a['_control_at']=now+.02  # Health is checked every read; position TX stays <=50Hz.
@@ -254,12 +309,43 @@ class Homing:
                         # 2026-12-09 用户要求：示教臂已在受力保持时就近回零——接管
                         # 现有回零通道（不 disable、不卸力），从当前保持位以设定
                         # 速度慢慢走到零位，不再"先卸力让它砸下来再重新使能"。
-                        token=hold.arms[side].get('token')
+                        hold_arm=hold.arms[side]
+                        token=hold_arm.get('token')
                         if token is None:raise ValueError('示教臂保持通道无效，请结束本轮后重试')
-                        del hold.arms[side]
                         t.begin_home(token);self.tokens[side]=token
+                        hold_target=hold_arm.get('target')
+                        prev_effort=hold_arm.get('last_effort')
+                        if isinstance(hold_target,list) and len(hold_target)==6 and all(isinstance(v,(int,float)) and math.isfinite(v) for v in hold_target):
+                            g_effort=self._gravity_effort(side,hold_target,1.0)
+                            if isinstance(prev_effort,(list,tuple)) and len(prev_effort)==6:
+                                tau_prev_vec=list(prev_effort)
+                            elif hold_arm.get('hold_gravity') is not None:
+                                try:tau_prev_vec=hold._bounded_effort(hold_arm['hold_gravity'].static_effort(hold_target))
+                                except Exception:tau_prev_vec=[0.0]*6
+                            else:
+                                tau_prev_vec=None
+                            start_cmd=[]
+                            for i,(j,q_hold) in enumerate(zip(rows,hold_target),1):
+                                q_raw=j['raw_rad']
+                                if abs(q_hold-q_raw)>.15:
+                                    start_cmd.append(q_raw)
+                                    continue
+                                kp=40. if i<=4 else 12.
+                                tau_new=g_effort[i-1] if g_effort is not None else 0.0
+                                if tau_prev_vec is not None:
+                                    q_cmd=q_hold+(tau_prev_vec[i-1]-tau_new)/kp
+                                elif (q_hold-q_raw)*tau_new>0:
+                                    shifted=q_hold-tau_new/kp
+                                    lo,hi=min(q_raw,q_hold),max(q_raw,q_hold)
+                                    q_cmd=max(lo,min(hi,shifted))
+                                else:
+                                    q_cmd=q_hold
+                                start_cmd.append(max(q_raw-.14,min(q_raw+.14,q_cmd)))
+                        else:
+                            start_cmd=[j['raw_rad'] for j in rows]
+                        del hold.arms[side]
                         a.update(phase='MOVING',_enable_at=now,_moving_at=now,_last_tick=now,
-                                 command_raw_rad=[j['raw_rad'] for j in rows])
+                                 command_raw_rad=start_cmd)
                     else:
                         a['adopted']=False
                         token=object();t.begin_home(token);self.tokens[side]=token
@@ -284,18 +370,24 @@ class Homing:
                     for i,(q,target) in enumerate(zip(a['current_raw_rad'],a['target_raw_rad']),1):
                         old=a['command_raw_rad'][i-1]
                         if a['phase']=='MOVING':
+                            if abs(old-q)>.3:raise ValueError('实际位置偏离回零轨迹超过0.3rad')
                             command=old+max(-step,min(step,target-old))
-                            lower=max(old-step,q-.05);upper=min(old+step,q+.05)
+                            lower=max(old-step,q-.15);upper=min(old+step,q+.15)
                             if lower>upper:raise ValueError('实际位置偏离允许跟踪范围，停止并卸力')
                             command=max(lower,min(upper,command))
-                            if abs(old-q)>.3:raise ValueError('实际位置偏离回零轨迹超过0.3rad')
                         else:
                             # Hold the pose the arm was caught at. Never chase the zero
                             # target while the servo is still taking over.
                             command=q if a['phase']=='ENABLING' else a['_hold_target'][i-1]
                             if abs(old-q)>.5:raise ValueError('示教臂未能保持，停止并卸力')
                         a['command_raw_rad'][i-1]=command
-                        t.home_command(i,token,command,(40. if i<=4 else 12.)*ramp,(1. if i<=4 else .3)*ramp)
+                    effort=self._gravity_effort(side,a['command_raw_rad'],1.0)
+                    for i,command in enumerate(a['command_raw_rad'],1):
+                        kp,kd=(40. if i<=4 else 12.)*ramp,(1. if i<=4 else .3)*ramp
+                        if effort is None:t.home_command(i,token,command,kp,kd)
+                        else:
+                            try:t.home_command(i,token,command,kp,kd,torque_ff=effort[i-1])
+                            except TypeError:t.home_command(i,token,command,kp,kd)
                     if a['phase']=='HOLDING':
                         settled=all(j['status']==1 and abs(j['raw_rad']-c)<=.07 and abs(j['velocity_rad_s'])<=.06
                                     for j,c in zip(rows,a['command_raw_rad']))
@@ -323,7 +415,8 @@ class Homing:
                     else:a.pop('_settled_at',None)
                 a['_last_tick']=now
             except Exception as exc:
-                self.request_release(side+'：'+str(exc))
+                if not self._hold_in_place(side+'：'+str(exc)):
+                    self.request_release(side+'：'+str(exc))
             self.session['progress']=round(sum(a['progress'] for a in self.session['arms'].values())/len(self.session['arms']))
             self.persist()
 

@@ -33,8 +33,10 @@ class Leader:
         from .capture_hold import CaptureHold
         self.capture_hold=CaptureHold(self)
 
-    def busy(self):
-        if self.capture_hold.active:raise ValueError('示教采集保持中，请先托住并结束本轮采集')
+    def busy(self, *, allow_held_home=False):
+        held_home=(allow_held_home and not self.capture_hold.error
+                   and all(a['phase']=='HELD' and a.get('leased') for a in self.capture_hold.arms.values()))
+        if self.capture_hold.active and not held_home:raise ValueError('示教采集保持中，请先托住并结束本轮采集')
         if self.home.active:raise ValueError("示教回零中，请先停止并确认卸力")
         if self.following: raise ValueError("跟随中请先停止，再修改设备/标定/映射")
         if self.recording: raise ValueError("录制中请先保存或废弃片段，再修改设备/标定/映射")

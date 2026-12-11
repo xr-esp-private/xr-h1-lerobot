@@ -127,6 +127,28 @@ def preview_gripper(state,mapping):
 
 
 NATIVE_ANGLE_SOURCE = 'vendor-handheld-raw-v1'
+
+# Physical motion directions from the existing verified teaching profiles
+# (2026-10-14, 2026-11-05 and 2026-11-18). These are encoder/semantic motion
+# directions, not the abstract frames used to identify gravity torques.
+# Order: shoulder swing/open, upper roll, elbow, forearm roll, wrist pitch.
+_NATIVE_SEMANTIC_DIRECTIONS = {
+    'left': (-1, 1, -1, -1, -1, 1),
+    'right': (1, -1, 1, 1, 1, -1),
+}
+
+
+def native_mirror_ratios():
+    """Same physical posture = same semantic angle, as in legacy _mirror_path.
+
+    Both encoder inputs use radians with a 1:1 transmission. Compute the
+    cross-side travel ratio from known physical directions. Zero offsets come
+    from the current measured HOME, never from another device's old profile.
+    The inverse ratio is identical because every magnitude is one.
+    """
+    return [left/right for left,right in zip(_NATIVE_SEMANTIC_DIRECTIONS['left'],
+                                            _NATIVE_SEMANTIC_DIRECTIONS['right'])]
+
 OFFICIAL_POSITION_ALPHA_100HZ = 0.35
 OFFICIAL_POSITION_TAU_S = -0.01 / math.log(1.0 - OFFICIAL_POSITION_ALPHA_100HZ)
 OFFICIAL_FILTER_RESET_S = 0.25

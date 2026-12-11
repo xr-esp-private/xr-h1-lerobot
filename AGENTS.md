@@ -12,3 +12,4 @@
 - 反馈/限位/坐标绑定、控制权检测、租约停止和人工停止必须保留；双臂一侧失败停止两侧，重启不自动恢复动作。
 - 数据、身份、密钥、模型、日志、环境和 local.json 不入 Git。未明确要求不得 commit/push。
 - 文档入口：README.md、DEPLOY.md、docs/architecture.md、docs/configuration.md、docs/handheld-capture-guide.md。
+- 部署到 3.32：先读 [DEPLOY.md 的“给维护 AI：现场源码补丁部署到 3.32”](DEPLOY.md#给维护-ai现场源码补丁部署到-332)，按实际改动使用 `tools/deploy_patch.py`；含 WSL/SSH、备份、校验、服务健康检查和回滚步骤。

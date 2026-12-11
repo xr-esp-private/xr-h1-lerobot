@@ -19,6 +19,12 @@ from .capture_scope import active_side, apply_scope
 ACTIVE={'STARTING','ACTIVE','STOPPING'}
 INITIAL_ALIGNMENT_SPEED = math.radians(10)
 INITIAL_ALIGNMENT_TOLERANCE = .035
+INITIAL_ALIGNMENT_SETTLED_DRIFT = .008
+INITIAL_ALIGNMENT_SETTLED_S = .5
+# Only the measured elbow/wrist PD droop is tolerated; other axes stay strict.
+INITIAL_ALIGNMENT_SETTLED_GAPS = (.035,.035,.035,.16,.035,.38,.035)*2
+# Allow measured H1 elbow/wrist gravity droop (J4/J6) at replay entry while keeping J1/J2/J3/J5 strict at 0.10rad.
+REPLAY_ENTRY_GAPS = (.10,.10,.10,.18,.10,.40,.10)*2
 
 class Execution:
     def __init__(self,p,factory=None,clock=time.monotonic,recorder_factory=ActionRecorder):
@@ -428,8 +434,13 @@ class Execution:
                     if (replay not in ('work','home','test') or not wired or not live_source or initial_alignment
                         or not s.get('capture_hold') or self.recorder is not None or state.get('contract')!=s['contract']):
                         raise ValueError('原厂有线回放需要先结束录制并保持')
-                    if max(abs(q[i]-current[i]) for i in range(14) if i not in (6,13))>.1:
-                        raise ValueError('前六轴的轨迹接入位置差过大，请先回到同一轨迹附近')
+                    bad=[(i,abs(q[i]-current[i])) for i in range(14) if i not in (6,13) and abs(q[i]-current[i])>REPLAY_ENTRY_GAPS[i]]
+                    if bad:
+                        worst_i,worst_gap=max(bad,key=lambda item:item[1])
+                        raise ValueError(
+                            f'前六轴的轨迹接入位置差过大（{JOINT_NAMES[worst_i]}差{math.degrees(worst_gap):.1f}°，'
+                            f'示教{math.degrees(q[worst_i]):.1f}°/整机{math.degrees(current[worst_i]):.1f}°），请先回到同一轨迹附近'
+                        )
                     goal=vector((body.get('work_pose') or {}).get('position_rad')) if replay=='work' else None
                     if goal is not None and s['joint_limits']:
                         for i in (6,13):
@@ -483,7 +494,13 @@ class Execution:
         selected=active_side(s['spec'].get('active_side'))
         movable=[index for index,side in enumerate(('left','right')) if selected in ('both',side)]
         arm_axes=[side*7+axis for side in movable for axis in range(6)]
-        arms_arrived=goal is not None and all(abs(actual[i]-goal[i])<=.08 for i in arm_axes)
+        # 2026-12-10 现场：镜像侧 J6 停在重力下垂（指令 1.11 / 实测 1.50，差 0.39）。
+        # 统一 0.08 时 arms_arrived 永不成立，J7 指令停在进入回放时的角度，
+        # 采集端又要求 J7 对准到 0.05，于是空等到“轨迹返回未完成…J6 0.39rad”。
+        # 肘/腕与 handheld_capture.ENDPOINT_DROOP_RAD 同一组现场下垂，其余轴仍是 0.08。
+        droop={3:.20,5:.45}
+        arms_arrived=goal is not None and all(
+            abs(actual[i]-goal[i])<=max(.08,droop.get(i%7,0.)) for i in arm_axes)
         for index,i in enumerate((6,13)):
             current=wrists['position_rad'][index]
             name=JOINT_NAMES[i]
@@ -497,8 +514,6 @@ class Execution:
     def _initial_alignment_step(self,s,goal):
         alignment=s['capture_initial_alignment']
         now=self.clock()
-        if now>=alignment['deadline']:
-            raise ValueError('整机限速追齐超时，已停止调姿')
         state=self.snapshot()
         if not state.get('valid') or state.get('contract')!=s['contract']:
             raise ValueError('限速追齐时整机反馈或标定失效')
@@ -508,9 +523,41 @@ class Execution:
         step*=max(0.,min(1.,(now-alignment['began'])/.4))
         alignment['last_step']=now
         actual=vector(state['position_rad'])
-        at_goal=max(abs(a-b) for a,b in zip(actual,goal))<=INITIAL_ALIGNMENT_TOLERANCE
-        if gap<=step and at_goal:
+        actual_gap=max(abs(a-b) for a,b in zip(actual,goal))
+        at_goal=actual_gap<=INITIAL_ALIGNMENT_TOLERANCE
+        # 2026-12-10 现场(job 76471158…, 100Hz)：指令已把左J6从-0.231平滑送到-0.007，
+        # 实测却一直停在-0.231(右J6 +0.197)，末段0.5s漂移只有0.0004rad —— 手臂早就
+        # 落在MIT PD重力稳态点，指令在走、手臂不动。上一版要求“末段必须有实际响应”，
+        # 对这种稳态轴永远不成立，追齐必然超时。改为：残差在该轴允许范围内即算合格，
+        # 真正卡住或被挡的轴残差会超出允许值，由这里直接拒绝。
+        within_allowance=True
+        for q,target,limit in zip(actual,goal,INITIAL_ALIGNMENT_SETTLED_GAPS):
+            if abs(q-target)>limit:
+                within_allowance=False;break
+        # 2026-12-10 现场：原厂 /joint_position_command 为无重力前馈的 MIT PD，
+        # 指令平滑到达零位后，肘/腕（如 J4≈0.13rad、J6≈0.34rad）会停在重力稳态差
+        # 而进不了 0.035rad，旧实现死等到超时退出调姿。指令已贴近目标且实测静止
+        # 稳定（0.5s 漂移≤0.008rad）、残差在允许范围内时，零跳变切入实时跟随。
+        if gap<=max(step,.01) and within_allowance:
+            anchor=alignment.get('settled_anchor')
+            if anchor is None or max(abs(a-b) for a,b in zip(actual,anchor))>INITIAL_ALIGNMENT_SETTLED_DRIFT:
+                alignment['settled_anchor']=actual
+                alignment['settled_at']=now
+        else:
+            alignment.pop('settled_anchor',None)
+            alignment.pop('settled_at',None)
+        settled=(alignment.get('settled_at') is not None
+                 and now-alignment['settled_at']>=INITIAL_ALIGNMENT_SETTLED_S)
+        if gap<=step and (at_goal or settled):
             return goal,'following'
+        if now>=alignment['deadline']:
+            worst_i=max(range(len(goal)),key=lambda i:abs(actual[i]-goal[i]))
+            over=[f'{JOINT_NAMES[i]}{math.degrees(abs(actual[i]-goal[i])):.0f}°>允许{math.degrees(INITIAL_ALIGNMENT_SETTLED_GAPS[i]):.0f}°'
+                  for i in range(len(goal)) if abs(actual[i]-goal[i])>INITIAL_ALIGNMENT_SETTLED_GAPS[i]]
+            detail='超出允许：'+'、'.join(over[:4]) if over else '残差在允许范围内但未静止稳定'
+            raise ValueError(
+                f'整机限速追齐超时（{JOINT_NAMES[worst_i]}实测差{abs(actual[worst_i]-goal[worst_i]):.2f}rad、'
+                f'指令差{abs(command[worst_i]-goal[worst_i]):.2f}rad；{detail}），已停止调姿')
         scale=min(1.,step/max(1e-12,gap))
         return [a+(b-a)*scale for a,b in zip(command,goal)],'aligning'
 

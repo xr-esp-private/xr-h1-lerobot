@@ -902,6 +902,31 @@ def test_trajectory_test_releases_zombie_motors(tmp_path):
     assert ('release','left') in events and 'hold' in events and 'voice:support' in events
 
 
+def test_linked_endpoint_allows_h1_wrist_pd_droop_but_not_a_real_miss():
+    # 2026-12-10 现场：联动测试端点核对统一用 0.15rad，而原厂 MIT PD 无重力前馈下
+    # 左J6在HOME处稳态差0.231rad、作业位0.375rad，两个方向都必然报"整机未到达"。
+    from xr_lerobot.handheld_capture import endpoint_reached
+    from xr_lerobot.action_adapter import JOINT_NAMES
+
+    goal={side:[0.]*6 for side in ('left','right')}
+    def state(offset):
+        position=[0.]*14
+        for index,value in offset.items():position[index]=value
+        return {'valid':True,'position_rad':position}
+
+    # HOME 与作业位实测到的 J6 稳态差都要放行（左J6=index5，右J6=index12）。
+    assert endpoint_reached(state({5:-.231,12:.197}),goal,('left','right'),.15)
+    assert endpoint_reached(state({5:-.375}),goal,('left',),.15)
+    assert endpoint_reached(state({3:-.19}),goal,('left',),.15)      # J4 允许 0.20
+    # 真正没到位仍要拒绝：J6 超出稳态差、以及任何普通轴超过 0.15rad。
+    assert not endpoint_reached(state({5:-.60}),goal,('left',),.15)
+    assert not endpoint_reached(state({1:.40}),goal,('left',),.15)
+    assert not endpoint_reached(state({1:.12}),goal,('left',),.10)   # 卸力路径 0.10rad 不变
+    # 反馈无效或未选中的侧不参与核对。
+    assert not endpoint_reached({'valid':False,'position_rad':[0.]*14},goal,('left',),.15)
+    assert endpoint_reached(state({12:.40}),goal,('left',),.15)
+
+
 def test_trajectory_test_replays_leader_only(tmp_path):
     # 2026-10-28 用户要求:网页按钮仅示教臂回放已录轨迹,不联动整机
     p=platform(tmp_path,'trainer')
@@ -1350,6 +1375,68 @@ def test_start_before_work_pose_ready_is_soft_rejected(tmp_path,monkeypatch):
     assert '尚未回到固定作业姿态' not in (c.error or '')
 
 
+def test_work_pose_reached_accepts_only_elbow_wrist_gravity_droop(tmp_path):
+    # 2026-12-10 现场：镜像侧的存档目标 position_rad 是推导出的理想终点、不含整机
+    # 重力下垂，而整机是无重力前馈的 MIT PD，J6 稳态差随姿态在 0.23~0.39rad。
+    # 统一 0.15rad 判定下必然超时（“轨迹返回未完成…整机最大偏差0.39rad”）。
+    # 逐轴放宽只针对肘/腕，其余轴仍须严格，否则机械阻挡会被吞掉。
+    p=platform(tmp_path,'trainer');now=time.monotonic()
+    p.leader=SimpleNamespace(lock=threading.RLock(),
+        samples={f'{s}_joint_{i}':{'raw_rad':.2,'received_monotonic':now} for s in ('left','right') for i in range(1,7)})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    c.round_pose={'position_rad':[.2]*14,'raw_motor_rad':{'left':[.2]*6,'right':[.2]*6}}
+    robot=[.2]*14
+    c.target=SimpleNamespace(driver_state=lambda:{'valid':True,'position_rad':robot[:]})
+    assert c._work_pose_reached()
+    robot[5]=.2-.39                            # 左腕 J6 下垂 0.39rad：镜像侧正常现象
+    assert c._work_pose_reached()
+    robot[5]=.2-.46                            # 超出 J6 允许值：确实没到位
+    assert not c._work_pose_reached()
+    robot[5]=.2;robot[1]=.2-.30                # J2 不放下垂，0.30rad 必须拒绝
+    assert not c._work_pose_reached()
+    robot[1]=.2;robot[12]=.2-.44               # 右腕 J6 同样按轴放宽
+    assert c._work_pose_reached()
+
+
+def test_replay_announces_and_accepts_start_when_only_j6_droops(tmp_path,monkeypatch):
+    # 现场：示教已对齐，整机 J6 下垂 0.39rad，J7 已在保存角。旧的统一 0.15rad
+    # 会把状态留在 GOING_SAFE，不播报、开始键被拒。下垂放宽后应播报到位点并接受开始。
+    class LiveSamples(dict):
+        def get(self,key,default=None):
+            row=super().get(key,default)
+            if isinstance(row,dict):row['received_monotonic']=time.monotonic()
+            return row
+    p=platform(tmp_path,'trainer')
+    samples=LiveSamples({f'{s}_joint_{i}':{'raw_rad':.2} for s in ('left','right') for i in range(1,7)})
+    said=[]
+    class Hold:
+        error=None
+        def return_to_waypoints(self,*a,**k):raise AssertionError('已在轨迹末端，不应再走点')
+        def public(self):return {'state':'HELD','error':None,'sides':{}}
+    p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),samples=samples)
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda *a:None,status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    goal=[.2]*14
+    feedback=goal[:]
+    feedback[5]-=.39
+    feedback[12]+=.39
+    c.round_pose={'id':'pid','position_rad':goal,'raw_motor_rad':{'left':[.2]*6,'right':[.2]*6},
+        'return_trajectory':{'left':[[0.]*6,[.2]*6],'right':[[0.]*6,[.2]*6],'mirrored':False,'duration_s':1.}}
+    c.config={'target_device_id':'wired-h1','single_side':True,'active_side':'both','task':'pick','cameras':['head']}
+    c.enabled=True;c.token='token';c.sid='sid'
+    c._channel={'holding':True,'generation':0,'position_rad':goal[:]}
+    c.target=SimpleNamespace(
+        driver_state=lambda:{'valid':True,'position_rad':feedback[:]},
+        get=lambda sid:{'state':'ACTIVE','last_ack':{'phase':'aligning','capture_generation':1}})
+    c._say_async=lambda name,current=None:said.append(name)
+    monkeypatch.setattr('xr_lerobot.handheld_capture.direct_enabled',lambda _p:True)
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**k:None)
+    monkeypatch.setattr(c,'control',lambda action,token=None,**kwargs:(c._channel.update(generation=1,holding=action!='resume') or {'spec':{'held_joint_names':[]}}))
+    c.replay_return('token',c.round_pose['return_trajectory'],forward=True)
+    assert c.state=='HOLDING' and c.work_pose_ready is True and c.error is None
+    assert said==['at_start']
+    assert c.command('start')['state']=='STARTING'
+
+
 def test_work_pose_gap_reports_side_and_robot_deltas(tmp_path):
     # 2026-11-04 现场排障:到位核验超时须带逐侧最大偏差关节与整机实际偏差，
     # 旧镜像轨迹姿态(右臂差1.7rad)不再只能靠猜是哪侧哪个关节。
@@ -1365,6 +1452,8 @@ def test_work_pose_gap_reports_side_and_robot_deltas(tmp_path):
     assert '示教left最大偏差0.01rad(J1，反馈过期)' in gap
     assert '示教right最大偏差1.20rad(J4)' in gap
     assert '整机最大偏差0.40rad' in gap
+    assert '整机最大偏差0.40rad(J1，超允许)' in gap   # 2026-12-10：整机侧也点名关节并标出超限
+    assert '整机腕未到位(右J7 0.40rad)' in gap       # J7 不进“最大偏差”，但腕没到必须单独点名
 
 
 def test_replay_timeout_error_carries_work_pose_gap(tmp_path,monkeypatch):
@@ -1639,16 +1728,18 @@ def test_wired_measured_pose_can_be_reused_with_no_manual_profile(tmp_path, scop
         c.enable({'confirm':True,'supported':True})
 
 
-def test_saving_pose_succeeds_even_when_mirror_cannot_be_planned(tmp_path, monkeypatch):
-    # 2026-12-09 现场：没有示教零位/方向适配时镜像算不出来，旧实现把整次
-    # 保存判失败并显示“保存未生效”，用户以为姿态没存上。现在实测姿态照存，
-    # 镜像失败只作为提醒暴露在 status.mirror_error。
+def test_saving_native_pose_automatically_plans_mirror_without_calibration(tmp_path, monkeypatch):
+    # One moving lane automatically produces the other lane using factory
+    # encoder geometry, without any active manual calibration.
     from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
 
     p = platform(tmp_path, 'trainer')
     p.config['ros_direct_wired'] = True
+    from xr_lerobot.leader.calibration import Calibration
+    calibration=Calibration(p)
+    assert calibration.active is None
     p.leader = SimpleNamespace(lock=threading.RLock(), mapping={'id':'map','joints':[{'source':n,'target':n} for n in JOINT_NAMES]},
-        calibration=SimpleNamespace(active=None),
+        calibration=calibration,
         arms={side:{'device_id':side,'connected':True} for side in ('left','right')},
         capture_hold=SimpleNamespace(public=lambda:{'state':'HELD'}))
     c = HandheldCapture(p, voice=SimpleNamespace(status=lambda:{'available':True}))
@@ -1659,25 +1750,33 @@ def test_saving_pose_succeeds_even_when_mirror_cannot_be_planned(tmp_path, monke
             'return_trajectory':{'left':[[.0]*6,[.1]*6],'right':[[.0]*6,[.0]*6],'robot_home_rad':[0.]*14}}
     c.config = {'single_side':True,'active_side':'both','target_device_id':'wired-h1'}
     c.enabled = c.setting_pose = True
+    # Exercise the real sealing branch: one moving lane and one stationary
+    # lane used to invoke native_mirror_gains before the save could happen.
+    c._traj={'left':[[0.]*6,[.1]*6],'right':[[.1]*6],
+             'robot_home_rad':[0.]*14}
     c.token = 'token'; c.job_id = 'following-job'
     c.target = SimpleNamespace(driver_state=lambda:{'valid':True})
     monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.record', lambda *a, **kw: copy.deepcopy(pose))
     monkeypatch.setattr(c, 'ensure_both_held', lambda token: None)
     monkeypatch.setattr(c, '_wait_capture_phase', lambda *a, **kw: None)
     monkeypatch.setattr(c, '_refresh_parked', lambda: None)
+    monkeypatch.setattr(c, '_work_pose_reached', lambda: False)
     monkeypatch.setattr(c, 'control', lambda *a, **kw: None)
     monkeypatch.setattr(c, 'say', lambda *a, **kw: None)
     c.save_following_pose('token')
     assert c.state == 'HOLDING' and c.setting_pose is False
     assert c.start_pose['id'] == 'pose' and c.round_pose['id'] == 'pose'
     assert p.db.get('leader','capture-start-pose')['id'] == 'pose'
-    # 无示教标定时镜像本就不参与（_with_native_mirror 直接返回），不产生错误；
-    # 关键点是保存照常成功、姿态完整落库。
     assert c.mirror_error is None
-    # 2026-12-09 现场补充：镜像算不出来时 round_pose 必须回退成实测姿态，
-    # 否则"是否到位"判定恒为假，整机就没了跟随目标（用户看到"机械臂自己下去"）。
-    assert c.round_pose['raw_motor_rad'] == pose['raw_motor_rad']
-    assert c.work_pose_ready is True
+    saved=p.db.get('leader','capture-start-pose')
+    assert saved['return_trajectory']['left']==[[0.]*6,[.1]*6]
+    assert saved['return_trajectory']['right']==[[.1]*6,[.1]*6]
+    assert saved['return_trajectory']['mirrored'] is False
+    assert c.round_pose['return_trajectory']['mirrored'] is True
+    assert c.round_pose['return_trajectory']['right'][-1]==pytest.approx([0.]*6)
+    assert c._traj is None
+    assert c.start_pose['raw_motor_rad'] == pose['raw_motor_rad']
+    assert c.work_pose_ready is False  # The derived arm has not moved there yet.
 
 
 def test_mirror_failure_keeps_measured_pose_as_round_pose(tmp_path, monkeypatch):
@@ -1756,14 +1855,14 @@ def test_wired_mirror_accepts_vendor_angle_source_pose(tmp_path):
              'return_trajectory':{'left':[[.01]*6,[.21]*6],'right':[[-.02]*6,[-.02]*6],'robot_home_rad':[0.]*14}}
     playback = c._with_native_mirror(saved, 'both')
     assert playback['return_trajectory']['mirrored'] is True
-    assert playback['return_trajectory']['right'][-1] == pytest.approx([-.22]*6)
-    # 标定未应用（没有 active）时仍要给出可执行的提示，而不是静默失败。
+    expected=[-.22]*6
+    assert playback['return_trajectory']['right'][-1] == pytest.approx(expected)
+    # Native encoder mirror uses the factory geometry even without calibration.
     calibration.active = None
-    with pytest.raises(ValueError, match='零位/方向适配'):
-        c._with_native_mirror(saved, 'both')
+    assert c._with_native_mirror(saved, 'both')==playback
 
 
-def test_wired_mirror_reuses_verified_device_profile_without_rewriting_pose(tmp_path, monkeypatch):
+def test_wired_mirror_uses_factory_geometry_without_rewriting_pose_or_profile(tmp_path, monkeypatch):
     from xr_lerobot.core import atomic_json
     from xr_lerobot.leader.calibration import Calibration
     from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
@@ -1804,7 +1903,8 @@ def test_wired_mirror_reuses_verified_device_profile_without_rewriting_pose(tmp_
     archive_before = archived_path.read_bytes()
     playback = c._with_native_mirror(saved, 'both')
     assert playback['return_trajectory']['right'][0] == raw_home['right']
-    assert playback['return_trajectory']['right'][-1] == pytest.approx([-.32]*6)
+    expected=[-.22]*6
+    assert playback['return_trajectory']['right'][-1] == pytest.approx(expected)
     assert playback['return_trajectory']['robot_home_rad'] == robot_home
     assert playback['id'] == saved['id'] and saved == original
     assert p.db.get('leader','capture-start-pose') == original
@@ -1836,7 +1936,7 @@ def test_wired_mirror_reuses_verified_device_profile_without_rewriting_pose(tmp_
     c.save_following_pose('token')
     assert c.state == 'HOLDING' and c.setting_pose is False
     assert p.db.get('leader','capture-start-pose')['device_ids'] == rebound_pose['device_ids']
-    assert c.round_pose['return_trajectory']['right'][-1] == pytest.approx([-.32]*6)
+    assert c.round_pose['return_trajectory']['right'][-1] == pytest.approx(expected)
     assert archived_path.read_bytes() == archive_before
     assert calibration.active == profile
     assert p.db.get('leader-profile',profile['id']) is None  # activate never rewrites history
@@ -1845,11 +1945,9 @@ def test_wired_mirror_reuses_verified_device_profile_without_rewriting_pose(tmp_
     unverified = copy.deepcopy(profile)
     unverified['joints']['right_joint_6']['direction_evidence'] = {}
     atomic_json(archived_path, unverified)
-    with pytest.raises(ValueError,match='配置版本'):
-        c._with_native_mirror(saved, 'both')
+    assert c._with_native_mirror(saved, 'both')==playback
     calibration.activate(unverified)
-    with pytest.raises(ValueError,match='右臂 J6 镜像方向'):
-        c._with_native_mirror(saved, 'both')
+    assert c._with_native_mirror(saved, 'both')==playback
 
 
 @pytest.mark.parametrize('demo', ['left', 'right'])
@@ -1913,6 +2011,7 @@ def test_single_demonstration_saves_converted_counterpart_pose(tmp_path, monkeyp
     monkeypatch.setattr(c,'say',lambda name,token:announcements.append(name))
     c.save_following_pose('token')
     assert not c.work_pose_ready and c.state=='HOLDING'
+    assert c.error is None  # A saved mirror goal being unreached is not an error.
     assert controls==['hold','hold']
     assert 'at_start' not in announcements and 'pose_saved' in announcements
 
@@ -1996,3 +2095,353 @@ def test_button_map_api_preserves_other_settings_and_validates_motion_conflicts(
     bad={**body,'base_motion':{'forward':{'side':'left','bit':3}}}
     assert client.post('/api/v1/leader/handheld-capture/configure',json=bad).status_code==409
     assert client.get('/api/v1/leader/handheld-capture/button-map').json()['toggle']['side']=='right'
+
+
+def test_re_entering_pose_setup_from_zero_gravity_never_releases_power(tmp_path):
+    # 2026-12-10 现场复现：示教臂处于零重力且远离零位时点击重新调姿，旧实现先调
+    # supported_release 卸力导致示教臂直接砸下。现在必须原地无掉电转 HELD 后接管回零。
+    p=platform(tmp_path,'trainer')
+    events=[];state={'capture':'GRAVITY_COMPENSATION','held':set()}
+    hold=SimpleNamespace(active=True,gravity_available=True,
+        holding_sides=lambda:set(state['held']),
+        hold=lambda:events.append('hold') or state.update(capture='HELD',held={'left','right'}),
+        supported_release=lambda:events.append('release') or (_ for _ in ()).throw(AssertionError('零重力重新调姿禁止卸力')),
+        public=lambda:{'state':state['capture'],'error':None})
+    class Home:
+        active=False
+        def preview(self,side='both',*,native_zero=False):
+            assert state['held']=={'left','right'}
+            return {'available':True,'side':side,'speed_deg_s':10.,'profile_version':'p','device_ids':{'left':'l','right':'r'}}
+        def start(self,spec):
+            assert spec['after_return']=='hold'
+            events.append('home')
+        def public(self):return {'state':'SUCCEEDED','message':''}
+    p.leader=SimpleNamespace(home=Home(),capture_hold=hold,lock=threading.RLock(),
+        arms={s:{'connected':True,'confirmed':True} for s in ('left','right')})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda name,current=None:events.append('voice:'+name),status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    c.enabled=True;c.token='token'
+    c.home_leader_to_zero('token')
+    assert events==['hold','home']
+
+@pytest.mark.parametrize('demo',['left','right'])
+def test_physical_mirror_without_profile_enables_and_supplies_both_replay_directions(tmp_path,monkeypatch,demo):
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+    p=platform(tmp_path,'trainer');p.config['ros_direct_wired']=True
+    other='right' if demo=='left' else 'left'
+    mapping={'id':'native','joints':[{'source':n,'target':n} for n in JOINT_NAMES]}
+    homes={'left':[.01]*6,'right':[-.02]*6}
+    travel=[.20,-.15,.30,-.25,.10,.35]
+    end=[h+d for h,d in zip(homes[demo],travel)]
+    path=[homes[demo][:],[h+d*.5 for h,d in zip(homes[demo],travel)],end]
+    expected=[h+d*s for h,d,s in zip(homes[other],travel,[-1]*6)]
+    raw={demo:end,other:homes[other][:]}
+    saved={'id':'single-demo','target_device_id':'wired-h1','leader_angle_source':NATIVE_ANGLE_SOURCE,
+           'leader_profile_version':NATIVE_ANGLE_SOURCE,'mapping_version':'native',
+           'action_contract':{'coordinate_space':'vendor_joint'},
+           'raw_motor_rad':raw,'position_rad':raw['left']+[.4]+raw['right']+[-.3],
+           'return_trajectory':{demo:path,other:[homes[other][:]]*3,'robot_home_rad':[0.]*14,
+                                'duration_s':1.,'mirrored':False,'demonstrated_scope':'both'}}
+    p.leader=SimpleNamespace(lock=threading.RLock(),mapping=mapping,calibration=SimpleNamespace(active=None),
+        arms={s:{'connected':True} for s in homes},home=SimpleNamespace(active=False),following=None,recording=None,
+        samples={f'{s}_joint_{i}':{'raw_rad':v} for s,q in homes.items() for i,v in enumerate(q,1)},
+        capture_hold=SimpleNamespace(error=None,public=lambda:{'state':'RELEASED'}))
+    c=HandheldCapture(p,voice=SimpleNamespace(status=lambda:{'available':True}))
+    c.config={'target_device_id':'wired-h1','active_side':'both','single_side':True}
+    c.start_pose=copy.deepcopy(saved);p.db.put('leader','capture-start-pose',saved)
+    status=c.enable({'confirm':True,'supported':True})
+    assert status['state']=='PREPARING' and status['mirrored_from']==demo
+    assert status['mirror_error'] is None
+    plan=c.round_pose
+    assert plan['return_trajectory'][demo]==path
+    assert plan['return_trajectory'][other][-1]==pytest.approx(expected)
+    assert plan['position_rad'][6]==.4 and plan['position_rad'][13]==-.3
+    environment=c._work_environment()
+    assert environment['robot_return_trajectory'][other]['positions'][-1][:6]==pytest.approx(expected)
+    commands=[]
+    monkeypatch.setattr(c,'call',lambda suffix,body:commands.append(body) or {
+        'capture_generation':1,'last_target_rad':saved['position_rad']})
+    c.control('hold',c.token)
+    assert commands[-1]['work_pose']['robot_return_trajectory']==environment['robot_return_trajectory']
+    forward,_=c._replay_paths(plan['return_trajectory'],'work')
+    assert forward[demo][-1]==end and forward[other][-1]==pytest.approx(expected)
+    for s,q in ((demo,end),(other,expected)):
+        for i,v in enumerate(q,1):p.leader.samples[f'{s}_joint_{i}']['raw_rad']=v
+    backward,_=c._replay_paths(plan['return_trajectory'],'home')
+    assert backward[demo][-1]==homes[demo] and backward[other][-1]==homes[other]
+    assert c.start_pose==saved and p.db.get('leader','capture-start-pose')==saved
+    # Switching to one-arm-only capture preserves the measured stationary side.
+    assert c._with_native_mirror(saved,demo) is saved
+
+
+def test_native_mirror_ratios_match_official_leader_urdf_xz_reflection():
+    from xr_lerobot.leader.gravity import LeaderGravityCompensation, _dot, _mat_mul, _mat_vec
+    from xr_lerobot.leader.mapping import native_mirror_ratios
+
+    lg = LeaderGravityCompensation()
+    assert lg.available
+    # Align damiao_left (+Y_L = -Z_world, +Z_L = +Y_world) and damiao_right (-Y_R = -Z_world, +Z_R = -Y_world).
+    r_world = {
+        'left': ((1., 0., 0.), (0., 0., 1.), (0., -1., 0.)),
+        'right': ((1., 0., 0.), (0., 0., -1.), (0., 1., 0.)),
+    }
+    world_axes = {}
+    for side in ('left', 'right'):
+        model = lg.models[side]
+        link_rot = {model.root_link: ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))}
+        axes = []
+        for edge in model.chain:
+            j_rot = _mat_mul(link_rot[edge['parent']], edge['rot_origin'])
+            if edge['type'] in ('revolute', 'continuous'):
+                axes.append(_mat_vec(r_world[side], _mat_vec(j_rot, edge['axis'])))
+            link_rot[edge['child']] = j_rot
+        world_axes[side] = axes[:6]
+
+    expected = []
+    for left_axis, right_axis in zip(world_axes['left'], world_axes['right']):
+        # Reflection across the sagittal XZ plane transforms an axial vector by (-x, +y, -z).
+        reflected = (-left_axis[0], left_axis[1], -left_axis[2])
+        dot = _dot(reflected, right_axis)
+        assert abs(abs(dot) - 1.) < 1e-3
+        expected.append(round(dot))
+    assert expected == [-1] * 6
+    assert native_mirror_ratios() == pytest.approx([float(v) for v in expected])
+
+
+def test_zombie_enabled_healthy_arm_is_adopted_without_disable_on_pose_setup(tmp_path):
+    from xr_lerobot.leader.capture_hold import CaptureHold
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+    from xr_lerobot.leader.official_gravity import OfficialGravity
+
+    now = [100.]
+    p = platform(tmp_path, 'trainer')
+    events = []
+
+    class FakeTransport:
+        def __init__(self):
+            self.token = None
+            self.cmds = []
+
+        def begin_home(self, token):
+            assert self.token is None
+            self.token = token
+
+        def home_command(self, joint, token, position=None, kp=0., kd=0., *, torque_ff=None):
+            assert token is self.token
+            self.cmds.append((joint, position, kp, kd, torque_ff))
+
+        def end_home(self, token):
+            if token is self.token:
+                self.token = None
+
+    q_left = [0.04, 0.75, -0.30, -1.80, -1.10, -1.50]
+    samples = {}
+    for side, pose, status in (('left', q_left, 1), ('right', [0.] * 6, 1)):
+        for i, q in enumerate(pose, 1):
+            samples[f'{side}_joint_{i}'] = {
+                'raw_rad': q, 'velocity_rad_s': 0., 'torque_nm': 0.,
+                'mos_c': 30., 'rotor_c': 35., 'status': status,
+                'received_monotonic': now[0],
+            }
+    # Simulate a faulted/partially-enabled right arm (J3 status=8, others status=0)
+    for i in range(1, 7):
+        samples[f'right_joint_{i}']['status'] = 8 if i == 3 else 0
+
+    def release(side=None):
+        events.append(('release', side))
+        for s in (('left', 'right') if side is None else (side,)):
+            for i in range(1, 7):
+                samples[f'{s}_joint_{i}']['status'] = 0
+
+    leader = SimpleNamespace(
+        lock=threading.RLock(),
+        layout=HANDHELD_LAYOUT,
+        home=SimpleNamespace(active=False),
+        arms={
+            'left': {'connected': True, 'confirmed': True, 'passive_only': False, 'transport': FakeTransport()},
+            'right': {'connected': True, 'confirmed': True, 'passive_only': False, 'transport': FakeTransport()},
+        },
+        samples=samples,
+        release=release,
+    )
+    hold = CaptureHold(leader, clock=lambda: now[0])
+    leader.capture_hold = hold
+    p.leader = leader
+    c = HandheldCapture(
+        p,
+        voice=SimpleNamespace(say=lambda name, current=None: events.append('voice:' + name), status=lambda: {}, interrupt=lambda: None),
+        target_factory=lambda *a: None,
+    )
+    c.enabled = True
+    c.token = 'token'
+    c.release_zombie_motors('token')
+
+    # Left healthy enabled arm was adopted directly into HELD without calling release/disable.
+    assert hold.is_holding('left')
+    assert hold.arms['left']['phase'] == 'HELD'
+    assert hold.arms['left']['last_effort'] == pytest.approx(hold._bounded_effort(OfficialGravity('left').static_effort(q_left)))
+    assert len(leader.arms['left']['transport'].cmds) == 6
+    assert all(kp > 0 and ff is not None for _, _, kp, _, ff in leader.arms['left']['transport'].cmds)
+    # Only the faulted right arm fell back to release.
+    assert ('release', 'right') in events
+    assert ('release', 'left') not in events and ('release', None) not in events
+    assert not hold.owns('right')
+
+
+@pytest.mark.parametrize('scenario', ['robot_off_home', 'leader_off_home', 'already_aligned'])
+def test_wired_use_saved_pose_auto_homes_both_sides_when_misaligned(tmp_path, monkeypatch, scenario):
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    from xr_lerobot.leader.handheld import HANDHELD_LAYOUT
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    p.config['allow_hardware_execution'] = True
+    p.ros_transport = SimpleNamespace(ensure_wired=lambda did, commands=False: None)
+    p.start_follow_job = lambda spec, token=None: None
+
+    work_left = [-0.35, 0.72, 0.25, -1.90, -1.00, -1.45]
+    work_right = [0.35, -0.72, -0.25, 1.90, 1.00, 1.45]
+    traj = {
+        'left': [[0.] * 6, [-0.18, 0.36, 0.12, -0.95, -0.50, -0.72], work_left[:]],
+        'right': [[0.] * 6, [0.] * 6, [0.] * 6],
+        'duration_s': 2.0,
+        'mirrored': False,
+        'demonstrated_scope': 'both',
+        'robot_home_rad': [0.] * 14,
+    }
+    saved = {
+        'id': 'pose-align-test',
+        'target_device_id': 'wired-h1',
+        'leader_angle_source': NATIVE_ANGLE_SOURCE,
+        'leader_profile_version': NATIVE_ANGLE_SOURCE,
+        'mapping_version': 'identity',
+        'action_contract': {'coordinate_space': 'vendor_joint', 'unit': 'rad'},
+        'raw_motor_rad': {'left': work_left[:], 'right': [0.] * 6},
+        'position_rad': work_left + [0.] + [0.] * 6 + [0.],
+        'gripper_opening': [.5, .5],
+        'return_trajectory': traj,
+    }
+    p.db.put('leader', 'capture-start-pose', saved)
+
+    leader_start = [0., 0., 0., 0., 0., 0.] if scenario != 'leader_off_home' else [-0.20, 0.40, 0., 0., 0., 0.]
+    robot_pos = [0.] * 14
+    if scenario == 'robot_off_home':
+        robot_pos[4] = -1.06
+        robot_pos[9] = 0.85
+
+    now = time.monotonic()
+    samples = {}
+    for side, q in (('left', leader_start), ('right', [0.] * 6)):
+        for i, val in enumerate(q, 1):
+            samples[f'{side}_joint_{i}'] = {
+                'raw_rad': val, 'velocity_rad_s': 0., 'torque_nm': 0.,
+                'mos_c': 30., 'rotor_c': 35., 'status': 1, 'received_monotonic': now,
+            }
+        samples[f'{side}_joint_7'] = {
+            'raw_rad': 0., 'official_j7_rad': 0., 'velocity_rad_s': 0.,
+            'status': None, 'received_monotonic': now, 'source_kind': 'handheld_adc',
+        }
+
+    def leader_state():
+        q14 = [samples[f'{s}_joint_{i}']['raw_rad'] for s in ('left', 'right') for i in range(1, 8)]
+        return {
+            'valid': True, 'control_raw_ready': True, 'source_layout': HANDHELD_LAYOUT,
+            'mapping_version': 'identity', 'leader_profile_version': None,
+            'frame_span_s': .01, 'control_frame_span_s': .01, 'joint_names': JOINT_NAMES,
+            'position_rad': q14,
+            'joints': [{'name': n, 'raw_rad': samples[n]['raw_rad'], 'raw_valid': True,
+                        'received_monotonic': now, 'status': samples[n]['status']} for n in JOINT_NAMES],
+            'arms': {s: {'connected': True, 'confirmed': True} for s in ('left', 'right')},
+        }
+
+    events = []
+    class Target:
+        def prepare_cameras(self, cams): pass
+        def driver_state(self):
+            return {'valid': True, 'stream_protocol': 1,
+                    'contract': {'coordinate_space': 'vendor_joint', 'unit': 'rad'},
+                    'position_rad': robot_pos[:], 'gripper_opening': [.5, .5]}
+        def call(self, path, body=None, **kw):
+            events.append((path, body))
+            if path == 'robot-return-safe':
+                robot_pos[:] = [0.] * 14
+                return {'accepted': True, 'request_id': body['request_id']}
+            return {}
+        def close(self): pass
+
+    p.leader = SimpleNamespace(
+        lock=threading.RLock(),
+        mapping={'id': 'identity', 'joints': [{'source': n, 'target': n, 'ratio': 1, 'offset_rad': 0} for n in JOINT_NAMES]},
+        calibration=SimpleNamespace(active=None),
+        arms={s: {'connected': True, 'confirmed': True, 'device_id': s + '-usb'} for s in ('left', 'right')},
+        home=SimpleNamespace(active=False),
+        following=None,
+        recording=None,
+        samples=samples,
+        state=leader_state,
+        capture_hold=SimpleNamespace(
+            active=True, error=None, owns=lambda s: True,
+            hold=lambda: None, public=lambda: {'state': 'HELD', 'error': None},
+        ),
+    )
+
+    c = HandheldCapture(p, voice=SimpleNamespace(say=lambda *a, **k: None, status=lambda: {'available': True}, interrupt=lambda: None), target_factory=lambda *a: Target())
+    c.config = {'target_device_id': 'wired-h1', 'active_side': 'both', 'single_side': True, 'cameras': ['left'], 'task': 't'}
+    c.enabled = True; c.token = 'token'; c.state = 'PREPARING'
+    c.round_pose = c._with_native_mirror(copy.deepcopy(saved))
+
+    def fake_home_leader(token):
+        events.append(('home_leader', token))
+        for i in range(1, 7):
+            samples[f'left_joint_{i}']['raw_rad'] = 0.
+    monkeypatch.setattr(c, 'home_leader_to_zero', fake_home_leader)
+    monkeypatch.setattr(c, 'return_to_start', lambda token: events.append(('return_to_start', robot_pos[:])))
+    # This case only covers the HOME-convergence step; the wired follow job and
+    # its ROS ack are out of scope here, so accept the start confirmation.
+    real_wait = c.wait
+    def wait(predicate, token, timeout=8, message=None):
+        if message and message.startswith('有线跟随启动超时'):
+            c.sid = 'job-align-test'
+            return True
+        return real_wait(predicate, token, timeout, message)
+    monkeypatch.setattr(c, 'wait', wait)
+
+    c.prepare('token')
+    assert c.park_id is None
+    assert ('return_to_start', [0.] * 14) in events
+    if scenario == 'robot_off_home':
+        assert any(e[0] == 'robot-return-safe' for e in events)
+        assert not any(e[0] == 'home_leader' for e in events)
+    elif scenario == 'leader_off_home':
+        assert any(e[0] == 'home_leader' for e in events)
+        assert not any(e[0] == 'robot-return-safe' for e in events)
+    else:
+        assert not any(e[0] in ('home_leader', 'robot-return-safe') for e in events)
+
+
+def test_wired_robot_park_clears_park_id_when_return_safe_raises(tmp_path, monkeypatch):
+    p = platform(tmp_path, 'trainer')
+    p.config['ros_direct_wired'] = True
+    p.leader = SimpleNamespace(
+        capture_hold=SimpleNamespace(public=lambda: {'state': 'RELEASED'}),
+        home=SimpleNamespace(active=False),
+        calibration=SimpleNamespace(active=None),
+        mapping={},
+    )
+    class Target:
+        def driver_state(self):
+            return {'valid': True, 'position_rad': [.2] * 14}
+        def call(self, path, body=None, **kwargs):
+            assert path == 'robot-return-safe'
+            assert c.park_id == body['request_id']
+            raise ValueError('整机回位已取消')
+    c = HandheldCapture(p, voice=SimpleNamespace(say=lambda *a, **k: None, status=lambda: {}, interrupt=lambda: None), target_factory=lambda *a: Target())
+    c.config = {'target_device_id': 'wired-h1'}
+    c.start_pose = {'return_trajectory': {s: [[0.] * 6, [.2] * 6] for s in ('left', 'right')}}
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate', lambda *a, **kw: None)
+    monkeypatch.setattr(c, '_mapped_trajectory_sides', lambda *a: {s: {'positions': [[.2] * 7, [0.] * 7], 'times': [0., 2.]} for s in ('left', 'right')})
+
+    with pytest.raises(ValueError, match='整机回位已取消'):
+        c.robot_park({})
+    assert c.park_id is None
+    assert c.status()['park_request_id'] is None

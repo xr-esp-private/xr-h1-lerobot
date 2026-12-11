@@ -8,6 +8,7 @@
 - permissions: tools/install_usb_mapping.py自动授予dialout/audio组和指定示教USB/声卡设备权限，install_release.py快照/回滚规则、成员资格和原节点权限。
 - release: .github/workflows/release.yml→tools/build_release.py白名单包；release.json记录标签与提交。
 - docs: DEPLOY.md；docs/configuration.md；docs/releases.md。
+- field patch: tools/deploy_patch.py显式Python文件SSH同步、LF转换、备份/编译/健康/SHA256、失败回滚；3.32连接与命令见DEPLOY.md“给维护AI”。
 
 ## 平台与任务
 - entry: src/xr_lerobot/{cli,app,core,job_management,log_stream,upgrade}.py。
@@ -22,7 +23,7 @@
 
 ## 零重力、保持与回放
 - entry: leader/{official_gravity,capture_hold}.py；handheld_capture.py；capture_pose.py；capture_scope.py；work_trajectory.py；handheld_buttons.py、handheld_base.py。
-- responsibility: 按键采集编排、作业姿态、片段间回位、原轨迹镜像、联动HOME后卸力。
+- responsibility: 按键采集编排、作业姿态、片段间回位、原轨迹镜像、联动HOME后卸力；有线镜像用mapping.native_mirror_ratios按固定物理镜像比（与URDF及已核验标定一致）推导，无需人工标定。
 - boundary: USB租约、实测HOME/标定档案、停止和反馈保护；J7按既有腕角规则处理。
 
 ## 原厂有线ROS

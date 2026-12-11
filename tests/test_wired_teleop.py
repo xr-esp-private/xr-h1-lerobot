@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import pytest
 
 # The wired path publishes without joint soft limits; the OEM driver owns them.
 
@@ -625,6 +626,71 @@ def test_saved_pose_replay_holds_wrist_until_six_axes_arrive(tmp_path):
         target.engine.close()
 
 
+def test_saved_pose_replay_moves_wrists_when_only_j6_has_pd_droop(tmp_path):
+    # 2026-12-10 现场 job 2e6236de：六轴已在作业姿态，镜像侧 J6 实测比理想终点
+    # 下垂 0.39rad。统一 0.08 的腕启动门槛因此永不打开，J7 指令停在 0，
+    # 采集端再等 J7≤0.05，45s 后报“轨迹返回未完成…整机最大偏差0.39rad(J6)”。
+    from test_follow_execution import SPEC, body, platform
+    from xr_lerobot.wired_teleop import WiredTarget
+
+    class Ros:
+        def __init__(self, sag):
+            self.actual = [0.] * 14
+            self.sag = sag
+
+        def ensure_wired(self, did, *, commands=False):
+            assert did == "wired-h1" and commands
+            return 1
+
+        def wired_status(self):
+            return {"commands_ready": True}
+
+        def wired_aux_snapshot(self):
+            return {}
+
+        def wired_snapshot(self):
+            return {"position_rad": self.actual[:], "feedback_age_s": .01}
+
+        def wired_exchange(self, operation, values, *, generation):
+            if operation == "wired_target":
+                command = values["position_rad"][:]
+                self.actual = command[:]
+                for index, delta in self.sag.items():
+                    self.actual[index] += delta
+                return {"delivery": "published", "seq": values["seq"], "position_rad": command}
+            return {"ok": True}
+
+    def run(name, sag):
+        p = platform(tmp_path / name, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
+        p.ros_transport = Ros(sag)
+        target = WiredTarget(p, "wired-h1")
+        now = [100.]
+        target.engine.clock = lambda: now[0]
+        goal = [.32, -.6, -.4, 1.4, .85, .9, -.437] + [0.] * 6 + [.438]
+        saved = {"position_rad": goal, "gripper_opening": [.5, .6]}
+        session = target.begin({**SPEC, "mode": "hardware", "confirm": True, "handheld_capture": True,
+                                "continuous": True, "speed_mode": "source", "velocity_mode": "adaptive",
+                                "action_contract": target.driver_state()["contract"], "work_pose": saved}, "key")
+        sid = session["id"]
+        path = f"follow-sessions/{sid}/capture-control"
+        initial = [0.] * 6 + [goal[6]] + [0.] * 6 + [goal[13]]
+        try:
+            target.call(path, {"action": "resume", "position_rad": initial, "event_id": "replay",
+                               "work_pose": saved, "replay": "work"})
+            now[0] += .02
+            target.update(sid, body(position_rad=goal, phase="aligning", capture_generation=1,
+                                    velocity_rad_s=[0.] * 14))
+            now[0] += .02
+            target.update(sid, body(2, position_rad=goal, phase="aligning", capture_generation=1,
+                                    velocity_rad_s=[0.] * 14))
+            return [p.ros_transport.actual[i] for i in (6, 13)]
+        finally:
+            target.engine.close()
+
+    assert run("droop", {5: -.39, 12: .39}) != [0., 0.]
+    assert run("blocked", {1: -.30}) == [0., 0.]
+
+
 def test_fast_position_follow_does_not_wait_for_slave_feedback_or_integrate_velocity():
     import math
     import pytest
@@ -748,3 +814,163 @@ def test_wired_sender_keeps_current_position_when_velocity_is_unavailable(tmp_pa
     for payload in sent:
         assert payload['position_rad']==payload['leader_observation']['raw_motor_rad']
         assert 'velocity_rad_s' not in payload
+
+
+@pytest.mark.parametrize('stuck_j6',[None,-.3,-.231])
+def test_wired_initial_alignment_completes_when_slave_settles_with_pd_gravity_droop(tmp_path,stuck_j6):
+    # 2026-12-10 现场复现(d2cf76fa)：原厂 /joint_position_command 无重力前馈，
+    # 指令平滑回零后 J4(-0.134rad)/J6(-0.340rad) 停在 MIT PD 重力稳态差，旧实现
+    # 死等 0.035rad 直到超时退出调姿。现在实测静止稳定后零跳变切入实时跟随。
+    # 2026-12-10 现场(job 76471158…)：J6 指令从 -0.231 走到 0，实测始终停在 -0.231
+    # （完全不动），残差仍在允许范围内 —— 稳态轴不会"响应"，故不再要求末段有位移。
+    import pytest
+    from test_follow_execution import SPEC, body, platform
+    from xr_lerobot.action_adapter import JOINT_NAMES
+    from xr_lerobot.follow_execution import INITIAL_ALIGNMENT_SPEED
+    from xr_lerobot.wired_teleop import WiredTarget
+
+    droop = [0., 0., 0., -.134, 0., -.340, 0., 0., 0., 0., 0., 0., 0., 0.]
+
+    class Ros:
+        def __init__(self, *, stuck_j6=None):
+            self.actual = [.009, .652, -.346, -.134, -1.249, -.990, .516,
+                           -.002, .004, -.002, .0, -.008, .001, -.273]
+            self.stuck_j6 = stuck_j6
+            self.published = []
+
+        def ensure_wired(self, did, *, commands=False): return 1
+        def wired_status(self): return {"commands_ready": True, "health_ready": True}
+        def wired_snapshot(self): return {"position_rad": self.actual[:], "feedback_age_s": .01}
+        def wired_aux_snapshot(self): return {}
+
+        def wired_exchange(self, operation, values, *, generation):
+            if operation == "wired_target":
+                cmd = values["position_rad"][:]
+                if self.published:
+                    prev = self.published[-1]
+                    assert max(abs(a-b) for a, b in zip(prev, cmd)) <= INITIAL_ALIGNMENT_SPEED*.02+1e-6
+                self.published.append(cmd)
+                self.actual = [c + d for c, d in zip(cmd, droop)]
+                if self.stuck_j6=='late':
+                    if cmd[5]>-.4:self.actual[5]=-.3
+                elif self.stuck_j6 is not None:
+                    self.actual[5] = self.stuck_j6
+                return {"delivery": "published", "seq": values["seq"], "position_rad": cmd}
+            return {"ok": True}
+
+    p = platform(tmp_path, role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
+    p.ros_transport = Ros(stuck_j6=stuck_j6)
+    target = WiredTarget(p, "wired-h1")
+    now = [100.]
+    target.engine.clock = lambda: now[0]
+    current = p.ros_transport.actual[:]
+    held = ["left_joint_7", "right_joint_7"]
+    goal = [current[i] if name in held else 0. for i, name in enumerate(JOINT_NAMES)]
+    session = target.begin({**SPEC, "mode": "hardware", "confirm": True, "handheld_capture": True,
+                            "continuous": True, "speed_mode": "source", "velocity_mode": "adaptive",
+                            "held_joint_names": held, "action_contract": target.driver_state()["contract"]}, "droop")
+    sid = session["id"]
+    target.call(f"follow-sessions/{sid}/capture-control",
+                {"action": "resume", "position_rad": goal, "event_id": "r1", "align_initial": True})
+    source = [None if name in held else 0. for name in JOINT_NAMES]
+    try:
+        for seq in range(1, 600):
+            now[0] += .02
+            ack = target.update(sid, body(seq, position_rad=goal, capture_generation=1, velocity_rad_s=[0.]*14,
+                                          leader_observation={"seq": seq, "joint_names": JOINT_NAMES,
+                                                              "held_joint_names": held, "position_rad": source,
+                                                              "raw_motor_rad": source, "feedback_age_max_s": .01,
+                                                              "frame_span_s": .01}))
+            if ack["phase"] == "following":
+                assert p.ros_transport.published[-1] == goal
+                break
+        else:
+            pytest.fail("slave with steady-state PD droop should finish initial alignment")
+    finally:
+        target.engine.close()
+
+    # 残差超出该轴允许范围（被挡/卡死）仍必须拒绝，不能静止即冒充跟随。
+    for stuck in (-.99, -.6):
+        p2 = platform(tmp_path / f"stuck{abs(stuck)}", role="trainer", allow_hardware_execution=True, ros_direct_wired=True)
+        p2.ros_transport = Ros(stuck_j6=stuck)
+        target2 = WiredTarget(p2, "wired-h1")
+        now2 = [200.]
+        target2.engine.clock = lambda: now2[0]
+        s2 = target2.begin({**SPEC, "mode": "hardware", "confirm": True, "handheld_capture": True,
+                            "continuous": True, "speed_mode": "source", "velocity_mode": "adaptive",
+                            "held_joint_names": held, "action_contract": target2.driver_state()["contract"]}, "stuck")
+        target2.call(f"follow-sessions/{s2['id']}/capture-control",
+                     {"action": "resume", "position_rad": goal, "event_id": "r2", "align_initial": True})
+        try:
+            with pytest.raises(ValueError, match="left_joint_6"):
+                for seq in range(1, 1000):
+                    now2[0] += .02
+                    target2.update(s2["id"], body(seq, position_rad=goal, capture_generation=1, velocity_rad_s=[0.]*14,
+                                                  leader_observation={"seq": seq, "joint_names": JOINT_NAMES,
+                                                                      "held_joint_names": held, "position_rad": source,
+                                                                      "raw_motor_rad": source, "feedback_age_max_s": .01,
+                                                                      "frame_span_s": .01}))
+        finally:
+            target2.engine.close()
+
+
+
+def test_replay_entry_tolerates_h1_elbow_wrist_droop_and_reports_worst_axis(tmp_path):
+    from test_follow_execution import SPEC, platform
+    from xr_lerobot.follow_driver import FakeDriver
+    from xr_lerobot.follow_execution import Execution
+
+    p = platform(tmp_path, allow_hardware_execution=True)
+    d = FakeDriver()
+    # J4 droops 0.15 rad and J6 droops 0.35 rad under gravity.
+    d.position_rad = [0., 0., 0., -0.15, 0., -0.35, 0.] * 2
+    engine = Execution(p, factory=lambda: d)
+    session = engine.begin({**SPEC, 'transport': 'wired', 'wired_h1': True, 'mode': 'hardware', 'confirm': True,
+                            'continuous': True, 'speed_mode': 'source', 'handheld_capture': True,
+                            'action_contract': d.contract}, 'admin', 'droop-replay')
+    sid = session['id']
+    try:
+        bad = [0.] * 14
+        bad[2] = 0.25  # left_joint_3 gap exceeds strict 0.10 rad limit
+        with pytest.raises(ValueError, match='left_joint_3'):
+            engine.capture_control(sid, {'action': 'resume', 'replay': 'work', 'event_id': 'bad', 'position_rad': bad}, 'admin')
+
+        resumed = engine.capture_control(
+            sid,
+            {'action': 'resume', 'replay': 'work', 'event_id': 'ok', 'position_rad': [0.] * 14,
+             'work_pose': {'position_rad': [0.] * 14}},
+            'admin',
+        )
+        assert resumed['capture_generation'] == 1
+    finally:
+        engine.close()
+
+
+def test_wired_return_path_accepts_settled_h1_elbow_wrist_droop(tmp_path, monkeypatch):
+    from test_follow_execution import platform
+    from xr_lerobot import wired_teleop
+
+    p = platform(tmp_path, allow_hardware_execution=True, ros_direct_wired=True)
+    drooped = [0., 0., 0., -0.13, 0., -0.34, 0.] * 2
+    now = [100.]
+
+    class FakeDriver:
+        def __init__(self, _p): pass
+        def snapshot(self):
+            return {'valid': True, 'position_rad': drooped[:]}
+        def begin(self, rid, start, velocity, ttl): pass
+        def update(self, rid, seq, goal):
+            now[0] += .1
+        def finish(self, rid): pass
+
+    monkeypatch.setattr(wired_teleop, 'WiredDriver', FakeDriver)
+    monkeypatch.setattr(wired_teleop.time, 'monotonic', lambda: now[0])
+    target = wired_teleop.WiredTarget(p, 'wired-h1')
+    # The lane must itself respect the 0.17 rad/s limit: J6 travels 0.34 rad, so
+    # the recorded path needs at least 2 s, not 0.5 s.
+    sides = {
+        s: {'times': [0., 3.], 'positions': [drooped[:7], [0.] * 7]}
+        for s in ('left', 'right')
+    }
+    result = target.return_path({'confirm': True, 'request_id': 'ret-droop', 'velocity': .17, 'sides': sides})
+    assert result == {'accepted': True, 'request_id': 'ret-droop'}
