@@ -4,6 +4,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [官方 H1 环境](official-h1-environment.md) | 官方环境一键部署、激活，以及 CLI 遥操、数采、训练和 rollout |
 | [安装与升级](../DEPLOY.md) | Release 一键安装、源码开发、服务管理、迁移与回退 |
 | [示教采集](handheld-capture-guide.md) | 绑定、调姿、保存姿态、录制和回程 |
 | [左右 USB 绑定](leader-serial-mapping.md) | 网页插拔向导、独立工具、映射与标定的关系 |

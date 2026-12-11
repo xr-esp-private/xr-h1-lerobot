@@ -12,7 +12,7 @@
 
 ## 一键安装
 
-示教机需先完成官方 H1 环境安装：`~/.venvs/h1-lerobot`，对应 torch 2.8、torchvision 0.23、lerobot 0.6.1；并具备 Linux、systemd、`curl`、`tar`、`g++` 和本机 sudo 权限。
+示教机需先完成[官方 H1 环境安装](docs/official-h1-environment.md)：`~/.venvs/h1-lerobot`，对应 torch 2.8、torchvision 0.23、lerobot 0.6.1；并具备 Linux、systemd、`curl`、`tar`、`g++` 和本机 sudo 权限。官方环境的网线共享、一键部署、遥操、数采、训练和 rollout 都在该文档。
 
 安装和后续升级都执行同一条命令：
 
@@ -59,6 +59,7 @@ USB 插口用于通信和左右连接选择。已保存姿态与标定按物理�
 
 | 需要做什么 | 文档 |
 | --- | --- |
+| 先装官方 H1 环境，并用 CLI 遥操、数采、训练、rollout | [官方 H1 环境](docs/official-h1-environment.md) |
 | 安装、升级、管理服务、保留旧数据 | [DEPLOY.md](DEPLOY.md) |
 | 示教、调姿、录制与返回起点 | [示教采集](docs/handheld-capture-guide.md) |
 | 网页左右 USB 绑定与排查 | [USB 绑定](docs/leader-serial-mapping.md) |

@@ -15,6 +15,7 @@ README和安装手册的默认命令始终使用 `releases/latest/download/insta
 - 夹爪标定与原厂一致：松开扳机为闭合，按住扳机到底为张开。
 - 导出任务卡片与页面底色分开。训练集图像可选 640×480、480×360、320×240、224×168（原厂策略输入，高 168×宽 224）或保留相机原始 1600×1200。
 - 单侧示教时，未拖动的一侧按镜像跟随。保存片段不再因原厂合同没有标定哈希而失败。独立前往作业姿态的速度上限为 30°/s，回 HOME 和策略准备仍约 10°/s。
+- 另附 `paligemma_tokenizer_cache.tar.gz` 和 `install_paligemma_tokenizer.sh`。这是 PaliGemma tokenizer 缓存，由发布页额外挂上，不随安装包流程生成，后续标签不会自动带上。安装见 [官方 H1 环境](official-h1-environment.md)。
 
 ## v0.2.5 — 示教工作台界面
 
