@@ -572,7 +572,12 @@ class HandheldCapture:
         拖拽起点),最后一帧=作业姿态(保存时位置)。target='home'→终点traj[s][0];
         'work'→终点traj[s][-1]。就近接入:已在目标端0.1rad内→该侧跳过;否则从
         离当前最近的路径点向目标端截取,绝不造访另一端;双侧共用同一总时长
-        同步到达。"""
+        同步到达。单侧镜像轨迹的对侧不按自己的编码器截段：它没有被拖过，
+        编码器停在 HOME，按它截会把回 HOME 和去作业姿态截成两条不同的路。
+        对侧用被拖一侧的同一段下标。"""
+        if (traj.get('mirrored') and {traj.get('demonstrated_side'), traj.get('mirrored_side')} == {'left', 'right'}
+                and len(traj.get(traj['demonstrated_side']) or []) == len(traj.get(traj['mirrored_side']) or []) >= 2):
+            return self._aligned_mirror_replay(traj, target, max_entry_gap)
         seqs={};samples=getattr(self.leader,'samples',None) or {}
         for side in sides:
             full=traj.get(side) or []
@@ -595,6 +600,35 @@ class HandheldCapture:
         span=max(len(s)-1 for s in seqs.values())
         periods={side:span*(1./TRAJ_HZ)/(len(s)-1) for side,s in seqs.items()}
         return seqs,periods
+
+    def _aligned_mirror_replay(self, traj, target, max_entry_gap):
+        """对侧回放被拖一侧的同一段，方向相反时就是同一条镜像轨迹。"""
+        demo = traj['demonstrated_side']
+        other = traj['mirrored_side']
+        demo_full, other_full = traj[demo], traj[other]
+        samples = getattr(self.leader, 'samples', None) or {}
+
+        def dist(side, waypoint):
+            rows = [samples.get(f'{side}_joint_{i}', {}) for i in range(1, 7)]
+            return max((abs(row.get('raw_rad', 9.) - value) for row, value in zip(rows, waypoint)), default=9.)
+
+        goal = 0 if target == 'home' else len(demo_full) - 1
+        if dist(demo, demo_full[goal]) <= .1:
+            return {}, {}
+        entry = min(range(len(demo_full)), key=lambda index: dist(demo, demo_full[index]))
+        if max_entry_gap is not None and dist(demo, demo_full[entry]) > max_entry_gap:
+            raise ValueError('示教臂离已录轨迹过远，请先回到轨迹附近')
+        indexes = list(range(entry, -1, -1)) if target == 'home' else list(range(entry, len(demo_full)))
+        if len(indexes) < 2:
+            return {}, {}
+        sequences = {demo: [demo_full[index] for index in indexes]}
+        other_seq = [other_full[index] for index in indexes]
+        # 对侧示教臂还停在 HOME 时，不要直线甩到这段起点；整机改由被拖一侧实时镜像。
+        if dist(other, other_seq[0]) <= .15:
+            sequences[other] = other_seq
+        span = max(len(sequence) - 1 for sequence in sequences.values())
+        periods = {side: span * (1. / TRAJ_HZ) / (len(sequence) - 1) for side, sequence in sequences.items()}
+        return sequences, periods
 
     def _deny_voice(self):
         try:self.voice.say('failed')
@@ -660,6 +694,59 @@ class HandheldCapture:
         # Its distance is readiness state, not a save error.
         with self.lock:self.require(token);self.state='HOLDING'
 
+    def teaching_mirror_target(self, channel, mapped):
+        """未拖动的示教臂跟随被拖一侧，算法与整机镜像指令相同。"""
+        if not channel or channel.get('holding') or channel.get('replay') or not channel.get('single_side'):
+            return {}
+        if len(mapped) != 14:
+            return {}
+        parked = channel.get('side_parked') or {}
+        held = [side for side in ('left', 'right') if channel.get('sides_held', {}).get(side)]
+        free = [side for side in ('left', 'right') if side not in held]
+        if len(held) != 1 or len(free) != 1 or held[0] not in parked or free[0] not in parked:
+            return {}
+        from .leader.mapping import native_mirror_ratios
+        ratio = native_mirror_ratios()
+        free_base = 0 if free[0] == 'left' else 7
+        target = [parked[held[0]][i] + (mapped[free_base + i] - parked[free[0]][i]) * ratio[i]
+                  for i in range(6)]
+        if any(not math.isfinite(value) or abs(value) > 12.5 for value in target):
+            return {}
+        return {held[0]: target}
+
+    def track_teaching_mirror(self, channel, mapped):
+        hold = getattr(self.leader, 'capture_hold', None)
+        if hold is None:
+            return
+        targets = self.teaching_mirror_target(channel, mapped)
+        clear = getattr(hold, 'clear_mirror_goals', None)
+        if clear:
+            clear()
+        setter = getattr(hold, 'set_mirror_goal', None)
+        if not setter:
+            return
+        for side, target in targets.items():
+            setter(side, target)
+
+    def _anchor_replay_mirror(self, trajectory, robot_q):
+        """回放时整机对侧继续按拖拽那套镜像跟着被拖示教臂，不读停在 HOME 的那条编码器。"""
+        if not (self._native_source and (trajectory or {}).get('mirrored')):
+            return
+        demo = trajectory.get('demonstrated_side')
+        other = trajectory.get('mirrored_side')
+        if {demo, other} != {'left', 'right'} or len(robot_q) != 14:
+            return
+        demo_raw = self._raw_waypoint(demo)
+        if demo_raw is None:
+            return
+        demo_base = 0 if demo == 'left' else 7
+        other_base = 0 if other == 'left' else 7
+        self._sides_held = {demo: False, other: True}
+        self._side_parked = {
+            demo: demo_raw + [float(robot_q[demo_base + 6])],
+            other: [float(value) for value in robot_q[other_base:other_base + 7]],
+        }
+
     def _raw_waypoint(self, side):
         now=time.monotonic()
         rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
@@ -679,14 +766,20 @@ class HandheldCapture:
         if self._stationary_trajectory(traj) and not self._work_pose_reached():
             raise ValueError('已存轨迹只记录了静止作业姿态，无法自动前往。请从 HOME 重新示教到作业姿态并保存')
 
+    def _adjust_sample(self):
+        """拖拽侧和正在镜像跟随的那一侧一起采样，回放才能沿跟随轨迹倒回去。"""
+        with self.leader.lock:
+            hold=self.leader.capture_hold
+            is_free=getattr(hold,'is_free',lambda s:not hold.owns(s))
+            mirroring=set(getattr(hold,'mirroring_sides',lambda:[])())
+            return {side:self._raw_waypoint(side) for side in ('left','right')
+                    if is_free(side) or side in mirroring}
+
     def _trajectory_sampler(self):
-        """5Hz采样当前卸力侧的J1–J6原始角，直到离开调姿。"""
+        """5Hz采样卸力侧和镜像跟随侧的J1–J6原始角，直到离开调姿。"""
         period=1./TRAJ_HZ
         while not self.shutdown.wait(period) and not self.p.closing.is_set():
-            with self.leader.lock:
-                is_free=getattr(self.leader.capture_hold,'is_free',lambda s:not self.leader.capture_hold.owns(s))
-                sampled={side:self._raw_waypoint(side) for side in ('left','right')
-                         if is_free(side)}
+            sampled=self._adjust_sample()
             with self.lock:
                 traj=self._traj
                 if self.state!='ADJUSTING' or not self.config.get('single_side') or traj is None:break
@@ -771,8 +864,8 @@ class HandheldCapture:
                                                'demonstrated_side': demo, 'mirrored_side': other})
         self._validate_native_mirror_limits(playback, playback.get('robot_joint_limits'))
         playback['raw_motor_rad'][other] = mirrored[-1][:]
-        base = 0 if other == 'left' else 7
-        playback['position_rad'][base:base+6] = mirrored[-1]
+        # 整机这一侧若已在调姿中实时镜像，position_rad 里就是当时的实测角（含下垂）。
+        # 不再用理想镜像角覆盖，到位判断才能和示教侧一样用实测对实测。
         return playback
 
     def trajectory_test(self,body:dict):
@@ -935,8 +1028,24 @@ class HandheldCapture:
             current = capture_pose.validate_robot_pose(robot['position_rad'],robot)
             if any(self._raw_waypoint(side) is None for side in sides):
                 raise ValueError('示教臂反馈陈旧，不能接入轨迹')
-            paths, periods = self._replay_paths(trajectory, 'work' if forward else 'home', sides,
-                                                max_entry_gap=HOME_ENTRY_TOLERANCE_RAD if home_release else None)
+            off_path_home = False
+            try:
+                paths, periods = self._replay_paths(trajectory, 'work' if forward else 'home', sides,
+                                                    max_entry_gap=HOME_ENTRY_TOLERANCE_RAD if home_release else None)
+            except ValueError as exc:
+                # 离已录轨迹远不再拒绝。先对齐到整机当前姿态，再沿已有安全回 HOME 路径一起慢速回去。
+                if not home_release or '离已录轨迹过远' not in str(exc):
+                    raise
+                if not self._native_source:
+                    robot = self._align_pair_at_home_if_needed(token, target, trajectory, robot, until_home=True)
+                    if self.leader.capture_hold.public()['state'] == 'GRAVITY_COMPENSATION':
+                        self.ensure_both_held(token)
+                    self._release_at_linked_home(token, target, robot_at_goal, trajectory)
+                    return
+                self._match_teaching_to_robot(token, robot)
+                robot = target.driver_state()
+                paths, periods = self._safe_home_teaching_paths(trajectory, robot)
+                off_path_home = True
             if home_release and self._native_source and any(
                     abs(q) > HOME_TOLERANCE_RAD for side in sides for q in trajectory[side][0]):
                 raise ValueError('作业轨迹的起点离 HOME 过远，请从 HOME 重新示教')
@@ -969,6 +1078,8 @@ class HandheldCapture:
                 self.state='GOING_SAFE' if forward else 'RETURNING'
                 self._replay=True
                 self._sides_held={arm:arm not in sides for arm in ('left','right')}
+                if not off_path_home:
+                    self._anchor_replay_mirror(trajectory, current)
             self.control('resume',token,replay='home' if home_release else 'test')
             if paths:
                 with self.lock:
@@ -1198,6 +1309,10 @@ class HandheldCapture:
 
     def control(self,action,token=None,*,replay=None):
         if token is not None:self.require(token)
+        if action=='hold':
+            hold=getattr(self.leader,'capture_hold',None)
+            clear=getattr(hold,'clear_mirror_goals',None)
+            if clear:clear()
         event=uuid.uuid4().hex
         body={'action':action,'event_id':event,'scope_ready':self.linked_test is not None or self.work_pose_ready and not self.setting_pose}
         if action=='resume':
@@ -1283,7 +1398,7 @@ class HandheldCapture:
             capture_pose.validate(self.round_pose,self.leader,self.config['target_device_id'],robot)
             if (direct_enabled(self.p) and self.config.get('single_side')
                     and traj and len(traj.get('left') or [])>=2 and len(traj.get('right') or [])>=2):
-                robot=self._align_pair_at_home_if_needed(token,target,traj,robot)
+                robot=self._approach_work_independently(token,target,traj,robot)
         if self.setting_pose:
             # 2026-10-27 用户要求：进入跟随调姿前示教臂先回到记录零位并保持，
             # 整机从零位附近开始跟随，避免直接跟随任意姿态窜入错误位置。
@@ -1354,12 +1469,16 @@ class HandheldCapture:
                 self.require(token);self.work_pose_ready=True;self.state='HOLDING'
             self._say_async('at_start',lambda:self.current(token) and self.state=='HOLDING')
             return
+        paths,periods=self._replay_paths(traj,'work' if forward else 'home')
         with self.lock:
-            self.require(token);self.state='GOING_SAFE' if forward else 'RETURNING';self._replay=True
+            self.require(token)
+            if paths:self.state='GOING_SAFE' if forward else 'RETURNING'
+            self._replay=True
             self.work_pose_ready=False
             self._sides_held={side:side not in capture_sides(self.config) for side in ('left','right')}
-        self.say('going_safe' if forward else 'returning',token)
-        paths,periods=self._replay_paths(traj,'work' if forward else 'home')
+        # 启用已存姿态时，双方已先各自沿轨迹到位。这里没有剩余路程就不再播
+        # 「即将前往」，否则人已经到了才听到这句。
+        if paths:self.say('going_safe' if forward else 'returning',token)
         wired=direct_enabled(self.p)
         if wired:
             session=self.control('resume',token,replay='work' if forward else 'home')
@@ -1486,8 +1605,91 @@ class HandheldCapture:
         self.wait(lambda:all(samples.get(f'{side}_joint_{i}',{}).get('status',0)==0 for side in remaining for i in range(1,7)),
             token,5,message='示教臂失能确认超时：请托住后重试')
 
-    def _align_pair_at_home_if_needed(self,token,target,traj,robot):
-        """方案1：当示教臂与整机当前脱节时，先各自沿安全路径回到HOME(0°)汇合，再联动前往作业姿态。"""
+    def _approach_work_independently(self,token,target,traj,robot):
+        """示教臂与整机各自从最近的已录点走向作业姿态，整机不跟随示教臂。"""
+        from .work_trajectory import (mapped_trajectory, nearest_work_trajectory,
+                                      playback_trajectory, WORK_APPROACH_VELOCITY)
+        self.require(token)
+        self.say('going_safe',token)
+        paths,periods=self._replay_paths(traj,'work')
+        with self.lock:
+            self.require(token)
+            self.leader.capture_hold.hold()
+        self.wait(lambda:self.leader.capture_hold.public()['state']=='HELD',token,
+                  message='示教臂保持确认超时')
+        if paths:
+            with self.leader.lock:
+                self.require(token)
+                self.leader.capture_hold.return_to_waypoints(paths,period=1./TRAJ_HZ,periods=periods)
+        native=(robot.get('contract') or {}).get('coordinate_space')=='vendor_joint'
+        recorded=mapped_trajectory(traj,self.leader.calibration.active or {},self.leader.mapping,
+                                   robot['position_rad'],robot.get('joint_limits'),native=native)
+        sides=playback_trajectory(nearest_work_trajectory(
+            recorded,robot['position_rad'],WORK_APPROACH_VELOCITY,match_recorded_pace=False))
+        rid='ret-'+uuid.uuid4().hex[:12]
+        with self.lock:
+            self.require(token)
+            self.park_id=rid
+        try:
+            result=target.return_safe(sides,rid,velocity=WORK_APPROACH_VELOCITY)
+            if result.get('accepted') is not True:
+                raise ValueError('整机沿轨迹前往作业姿态未确认，请检查后重试')
+        finally:
+            with self.lock:
+                if self.park_id==rid:self.park_id=None
+        self.wait(self.hold_settled,token,300,message='示教臂沿轨迹前往作业姿态超时')
+        robot=target.driver_state()
+        if not robot.get('valid'):
+            raise ValueError('整机前往作业姿态后反馈未就绪')
+        return robot
+
+    def _safe_home_teaching_paths(self, trajectory, robot):
+        """已有安全回 HOME 路径的六轴途经点，节拍按准备速度，不从远处直接跳到录制点。"""
+        sides = self._mapped_trajectory_sides(trajectory, robot, PREPARATION_VELOCITY)
+        if not sides:
+            return {}, {}
+        paths, periods = {}, {}
+        for side, lane in sides.items():
+            points = [row[:6] for row in lane['positions']]
+            if len(points) < 2:
+                continue
+            paths[side] = points
+            periods[side] = max(lane['times'][1] - lane['times'][0], .02)
+        return paths, periods
+
+    def _match_teaching_to_robot(self, token, robot):
+        """示教臂按准备速度对齐到整机当前六轴，机器人先不动。对齐后才能一起回放。"""
+        from .follow_driver import vector
+        from .follow_execution import REPLAY_ENTRY_GAPS
+        robot_q = vector(robot['position_rad'])
+        paths, periods = {}, {}
+        for side, base in (('left', 0), ('right', 7)):
+            current = self._raw_waypoint(side)
+            if current is None:
+                raise ValueError('示教臂反馈陈旧，不能接入轨迹')
+            goal = [float(robot_q[base + i]) for i in range(6)]
+            if all(abs(a - b) <= REPLAY_ENTRY_GAPS[base + i] for i, (a, b) in enumerate(zip(current, goal))):
+                continue
+            if max(abs(a - b) for a, b in zip(current, goal)) > math.pi:
+                raise ValueError(side+'：与整机姿态相差超过180°，请先手动靠近')
+            paths[side] = [current, goal]
+            periods[side] = max(max(abs(a - b) for a, b in zip(current, goal)) / PREPARATION_VELOCITY, .02)
+        if not paths:
+            return
+        with self.lock:
+            self.require(token)
+            self.leader.capture_hold.hold()
+        self.wait(self.hold_settled, token, 15, message='示教臂保持确认超时')
+        with self.lock:
+            self.require(token)
+            self.leader.capture_hold.return_to_waypoints(paths, periods=periods)
+        self.wait(self.hold_settled, token, 300, message='示教臂与整机对齐超时')
+
+    def _align_pair_at_home_if_needed(self,token,target,traj,robot,until_home=False):
+        """方案1：当示教臂与整机当前脱节时，先各自沿安全路径回到HOME(0°)汇合，再联动前往作业姿态。
+
+        until_home：回 HOME 卸力时即使两侧已经对齐、但不在 HOME，也要走完这段汇合。
+        """
         from .follow_driver import vector
         from .follow_execution import REPLAY_ENTRY_GAPS
 
@@ -1497,7 +1699,7 @@ class HandheldCapture:
 
         leader_q=self._preview()['position_rad']
         robot_q=vector(robot['position_rad'])
-        if aligned(leader_q,robot_q):
+        if aligned(leader_q,robot_q) and not until_home:
             return robot
         if max(abs(leader_q[i]) for i in range(14) if i not in (6,13))>.08:
             self.home_leader_to_zero(token)
@@ -1510,7 +1712,7 @@ class HandheldCapture:
         robot=target.driver_state()
         if not robot.get('valid'):
             raise ValueError('整机反馈未就绪，不能准备跟随')
-        if aligned(leader_q,vector(robot['position_rad'])):
+        if aligned(leader_q,vector(robot['position_rad'])) and not until_home:
             return robot
         sides=self._mapped_trajectory_sides(traj,robot,PREPARATION_VELOCITY)
         if sides is not None:

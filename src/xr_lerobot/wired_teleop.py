@@ -158,9 +158,10 @@ class WiredTarget:
     def cancel_preparation(self,rid):
         return self.call('robot-park-stop',{'request_id':rid})
 
-    def return_safe(self,sides,rid=None):
+    def return_safe(self,sides,rid=None,velocity=None):
         from .work_trajectory import PREPARATION_VELOCITY
-        return self.return_path({'confirm':True,'sides':sides,'velocity':PREPARATION_VELOCITY,
+        return self.return_path({'confirm':True,'sides':sides,
+                                  'velocity':PREPARATION_VELOCITY if velocity is None else velocity,
                                   'request_id':rid or 'ret-'+os.urandom(6).hex()})
 
     def prepare_cameras(self,cameras):
@@ -240,7 +241,8 @@ class WiredTarget:
         try:
             state=driver.snapshot()
             velocity=finite(body['velocity'])
-            if not 0<velocity<=.1745329252:raise ValueError('回位速度超限')
+            from .work_trajectory import WORK_APPROACH_VELOCITY
+            if not 0<velocity<=WORK_APPROACH_VELOCITY+1e-9:raise ValueError('回位速度超限')
             for side,offset in (('left',0),('right',7)):
                 lane=sides[side]
                 if (not isinstance(lane,dict) or len(lane.get('times',()))<2

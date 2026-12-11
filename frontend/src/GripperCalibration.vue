@@ -29,12 +29,12 @@ onMounted(load)
     <div class="gripper-side-head"><h3>{{title(s)}}</h3><span class="pill">{{saved[s]?.enabled?'已启用':'未启用'}}{{dirty(s)&&loaded?' · 未保存':''}}</span></div>
     <p :class="fresh(s)?'live':'error'" role="status">{{fresh(s)?'手持输入在线':'等待新鲜手持反馈，暂不能采集'}}<template v-if="fresh(s)&&state.handheld[s].joy_changed===false">。尚未观察到扳机变化，请松开再按压确认</template></p>
     <div class="capture-step">
-      <div class="capture-copy"><span class="step-number">1</span><div><strong>松开扳机</strong><small>对应夹爪完全张开</small></div></div>
-      <div class="capture-action"><span class="capture-value">{{rows[s].open_raw??'待采集'}}</span><button class="secondary" :disabled="busy||!loaded||!!lockReason||!fresh(s)" @click="capture(s,'open_raw')">{{rows[s].open_raw==null?'采集张开位置':'重新采集张开'}}</button></div>
+      <div class="capture-copy"><span class="step-number">1</span><div><strong>松开扳机</strong><small>对应夹爪完全闭合</small></div></div>
+      <div class="capture-action"><span class="capture-value">{{rows[s].closed_raw??'待采集'}}</span><button class="secondary" :disabled="busy||!loaded||!!lockReason||!fresh(s)" @click="capture(s,'closed_raw')">{{rows[s].closed_raw==null?'采集闭合位置':'重新采集闭合'}}</button></div>
     </div>
     <div class="capture-step">
-      <div class="capture-copy"><span class="step-number">2</span><div><strong>按住扳机到底</strong><small>对应夹爪完全闭合</small></div></div>
-      <div class="capture-action"><span class="capture-value">{{rows[s].closed_raw??'待采集'}}</span><button class="secondary" :disabled="busy||!loaded||!!lockReason||!fresh(s)||rows[s].open_raw==null" @click="capture(s,'closed_raw')">{{rows[s].closed_raw==null?'采集闭合位置':'重新采集闭合'}}</button></div>
+      <div class="capture-copy"><span class="step-number">2</span><div><strong>按住扳机到底</strong><small>对应夹爪完全张开</small></div></div>
+      <div class="capture-action"><span class="capture-value">{{rows[s].open_raw??'待采集'}}</span><button class="secondary" :disabled="busy||!loaded||!!lockReason||!fresh(s)||rows[s].closed_raw==null" @click="capture(s,'open_raw')">{{rows[s].open_raw==null?'采集张开位置':'重新采集张开'}}</button></div>
     </div>
     <div class="opening-preview"><strong>开度预览 {{opening(s)==null?'—':opening(s)+'%'}}</strong><progress :value="opening(s)??0" max="100" :aria-label="title(s)+'开度预览'"></progress><small>闭合 0%，张开 100%。仅预览。</small></div>
     <p v-if="rows[s].open_raw!=null&&rows[s].closed_raw!=null&&!valid(s)" class="error" role="alert">两次读数太接近，请确认扳机确实变化后重新采集。输入 0 本身是合法读数。</p>

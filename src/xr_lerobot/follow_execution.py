@@ -439,7 +439,7 @@ class Execution:
                         worst_i,worst_gap=max(bad,key=lambda item:item[1])
                         raise ValueError(
                             f'前六轴的轨迹接入位置差过大（{JOINT_NAMES[worst_i]}差{math.degrees(worst_gap):.1f}°，'
-                            f'示教{math.degrees(q[worst_i]):.1f}°/整机{math.degrees(current[worst_i]):.1f}°），请先回到同一轨迹附近'
+                            f'回放指令{math.degrees(q[worst_i]):.1f}°/整机{math.degrees(current[worst_i]):.1f}°），请先回到同一轨迹附近'
                         )
                     goal=vector((body.get('work_pose') or {}).get('position_rad')) if replay=='work' else None
                     if goal is not None and s['joint_limits']:

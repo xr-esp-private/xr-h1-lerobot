@@ -351,3 +351,42 @@ def test_adopt_enabled_takes_over_live_motors_with_torque_matching_preload():
     leader.samples["right_joint_4"]["received_monotonic"] = now[0] - 0.5
     assert hold.adopt_enabled("right") is False
     assert leader.arms["right"]["transport"].token is None
+
+
+def test_hold_adopts_enabled_motors_reported_as_float_status():
+    # 2026-12-11 现场：零重力下关节 status=1.0，轨迹测试按“必须先卸力”拒绝。
+    now = [30.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=lambda: now[0])
+    leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1.0)
+    leader.set_pose("right", [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4], status=1.0)
+    state = hold.hold()
+    assert state["state"] == "HELD" and state["error"] is None
+    assert leader.arms["left"]["transport"].disabled == []
+    assert leader.arms["right"]["transport"].disabled == []
+
+
+def test_hold_still_rejects_a_partially_enabled_arm():
+    now = [30.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=lambda: now[0])
+    leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1.0)
+    leader.samples["left_joint_2"]["status"] = 0
+    leader.set_pose("right", [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4], status=0)
+    with pytest.raises(ValueError, match="电机状态异常"):
+        hold.hold()
+    assert "left" not in hold.arms
+
+
+def test_adopt_reuses_an_existing_control_token_without_disabling():
+    now = [30.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=lambda: now[0])
+    leader.set_pose("left", [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], status=1.0)
+    token = object()
+    transport = leader.arms["left"]["transport"]
+    transport.token = token
+    transport._home_token = token
+    assert hold.adopt_enabled("left") is True
+    assert hold.arms["left"]["token"] is token
+    assert transport.disabled == []

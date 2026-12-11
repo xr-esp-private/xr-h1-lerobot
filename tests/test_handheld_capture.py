@@ -634,6 +634,41 @@ def test_capture_hold_per_side_release_and_rehold(controller):
     assert h.owns('left') and h.public()['state']=='HELD'
 
 
+def test_held_teaching_arm_tracks_a_small_mirror_step_and_slews_a_large_one(controller):
+    import math
+    _, leader, clock = controller
+    hold = CaptureHold(leader, lambda: clock[0])
+    leader.capture_hold = hold
+
+    def tick(count=1):
+        for _ in range(count):
+            clock[0] += .02
+            for sample in leader.samples.values():
+                sample['received_monotonic'] = clock[0]
+            hold.tick('left')
+            hold.tick('right')
+
+    hold.hold()
+    tick(80)
+    assert hold.set_mirror_goal('right', [.2] * 6)
+    tick(1)
+    assert hold.arms['right']['target'] == pytest.approx([.2] * 6)
+    assert hold.set_mirror_goal('right', [1.2] * 6)
+    before = hold.arms['right']['target'][:]
+    tick(1)
+    assert hold.arms['right']['target'][0] == pytest.approx(before[0] + math.radians(30) * .02, abs=1e-4)
+    assert hold.arms['right']['target'][0] < 1.2
+    left = hold.arms['left']['target'][:]
+    hold.clear_mirror_goals()
+    hold.move_side_to('right', [1.] * 6)
+    assert hold.arms['right']['phase'] == 'RETURNING'
+    assert hold.arms['left']['target'] == left
+    tick(10)
+    assert hold.arms['right']['phase'] == 'RETURNING'
+    assert hold.arms['left']['phase'] == 'HELD'
+    assert hold.arms['left']['target'] == left
+
+
 def test_single_side_configure_validation_and_toggle(tmp_path,monkeypatch):
     from xr_lerobot.action_adapter import JOINT_NAMES
     p=platform(tmp_path,'trainer');p.leader=SimpleNamespace(capture_hold=SimpleNamespace(active=False,public=lambda:{'state':'RELEASED'}))
@@ -1075,15 +1110,39 @@ def test_linked_home_release_follows_both_and_unpowers_only_after_home(controlle
             events.append('hold-teacher')
 
         def return_to_waypoints(self, paths, **kwargs):
-            assert paths == {'left':path[::-1],'right':path[::-1]}
-            events.append('reverse')
-            if scenario == 'stop_return':
-                c.end_session()
+            recorded = {'left':path[::-1],'right':path[::-1]}
+            if paths == recorded:
+                events.append('reverse')
+                if scenario == 'stop_return':
+                    c.end_session()
+                    return
+                for name, row in leader.samples.items():
+                    if not name.endswith('_joint_7'):row['raw_rad'] = 0.
+                if scenario != 'robot_wait':
+                    robot['position_rad'] = [0.]*6+[.32]+[0.]*6+[.32]
                 return
+            if all(len(lane) == 2 for lane in paths.values()):
+                events.append('align')
+                for side, lane in paths.items():
+                    assert lane[-1] == [robot['position_rad'][0 if side=='left' else 7]]*6
+                    pace = kwargs['periods'][side]
+                    gap = max(abs(a-b) for a,b in zip(lane[0], lane[1]))
+                    assert pace >= gap / .1745 - 1e-6
+                    for index, value in enumerate(lane[-1], 1):
+                        row = leader.samples[f'{side}_joint_{index}']
+                        row['raw_rad'] = value
+                        row['received_monotonic'] = time.monotonic()
+                return
+            events.append('slow-home')
+            for side, lane in paths.items():
+                assert max(abs(value) for value in lane[0]) > .2
+                assert max(abs(value) for value in lane[-1]) < 1e-6
+                pace = kwargs['periods'][side]
+                for left, right in zip(lane, lane[1:]):
+                    assert max(abs(a-b) for a,b in zip(left, right)) <= .1745 * pace + 1e-3
             for name, row in leader.samples.items():
                 if not name.endswith('_joint_7'):row['raw_rad'] = 0.
-            if scenario != 'robot_wait':
-                robot['position_rad'] = [0.]*6+[.32]+[0.]*6+[.32]
+            robot['position_rad'] = [0.]*6+[.32]+[0.]*6+[.32]
 
         def cancel_return(self):
             pass
@@ -1144,11 +1203,13 @@ def test_linked_home_release_follows_both_and_unpowers_only_after_home(controlle
     elif scenario=='already_home':
         assert events==['release-left','release-right']
         assert outcome['result']=='completed'
+    elif scenario.startswith('off_path'):
+        assert '离已录轨迹过远' not in (outcome['error'] or '')
+        assert outcome['result']=='completed'
+        assert events==['hold-teacher','align','hold-teacher','connect','resume','slow-home','hold','release-left','release-right']
     else:
         assert 'release-right' not in events and outcome['result']!='completed'
-        if scenario.startswith('off_path'):
-            assert 'reverse' not in events and '离已录轨迹过远' in outcome['error']
-        elif scenario=='robot_wait':
+        if scenario=='robot_wait':
             assert 'release-left' not in events and '整机未到达' in outcome['error']
         else:
             assert outcome['result']=='stopped' and 'cancel-release' in events
@@ -1318,6 +1379,62 @@ def test_forward_to_safe_and_command_gate(tmp_path,monkeypatch):
     with pytest.raises(ValueError,match='不接受'):c.command('traj_forward')
     c.state='HOLDING';status=c.command('traj_forward')
     assert status['state']=='GOING_SAFE'
+
+
+def test_far_arms_go_to_work_on_separate_paths(tmp_path,monkeypatch):
+    # 示教臂和整机差得很远时，各自从最近轨迹点去作业姿态，不先回 HOME，也不开跟随。
+    p=platform(tmp_path,'trainer');events=[]
+    class Hold:
+        def hold(self):events.append('hold')
+        def public(self):return {'state':'HELD','error':None,'sides':{}}
+        def return_to_waypoints(self,paths,period=None,periods=None):events.append(('waypoints',sorted(paths)))
+    p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),
+        calibration=SimpleNamespace(active={}),mapping={'id':'m','joints':[]},
+        samples={f'{s}_joint_{i}':{'raw_rad':1.5} for s in ('left','right') for i in range(1,7)})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda name,*a:events.append('voice:'+name),status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    c.enabled=True;c.token='token'
+    traj={'left':[[0.]*6,[.2]*6],'right':[[0.]*6,[.2]*6],'duration_s':1.}
+    recorded={'left':{'positions':[[0.]*7,[.2]*7],'times':[0.,1.]},
+              'right':{'positions':[[0.]*7,[.2]*7],'times':[0.,1.]}}
+    monkeypatch.setattr('xr_lerobot.work_trajectory.mapped_trajectory',lambda *a,**k:recorded)
+    monkeypatch.setattr(c,'home_leader_to_zero',lambda token:events.append('home'))
+    class Target:
+        def return_safe(self,sides,rid=None,velocity=None):
+            events.append(('robot',sides['left']['times'][0],sides['left']['positions'][-1][:6],velocity))
+            return {'accepted':True}
+        def driver_state(self):return {'valid':True,'position_rad':[.2]*14}
+    robot={'valid':True,'position_rad':[1.]*14,'contract':{'coordinate_space':'vendor_joint'}}
+    out=c._approach_work_independently('token',Target(),traj,robot)
+    assert 'home' not in events and ('waypoints',['left','right']) in events
+    assert events.index('voice:going_safe')<events.index(('waypoints',['left','right']))
+    assert events[-1][0]=='robot' and events[-1][1]==0. and events[-1][3]> .5 and out['position_rad']==[.2]*14
+
+
+def test_replay_skips_departing_prompt_when_already_at_work_pose(tmp_path,monkeypatch):
+    p=platform(tmp_path,'trainer');events=[]
+    class Hold:
+        error=None
+        def return_to_waypoints(self,*a,**k):events.append('waypoints')
+        def public(self):return {'state':'HELD','error':None,'sides':{}}
+    p.leader=SimpleNamespace(capture_hold=Hold(),lock=threading.RLock(),
+        samples={f'{s}_joint_{i}':{'raw_rad':.2} for s in ('left','right') for i in range(1,7)})
+    c=HandheldCapture(p,voice=SimpleNamespace(say=lambda name,*a:events.append('voice:'+name),status=lambda:{},interrupt=lambda:None),target_factory=lambda *a:None)
+    c._say_async=lambda name,current=None: events.append('voice:'+name)
+    c._refresh_parked=lambda:None
+    c._work_pose_reached=lambda:True
+    c.enabled=True;c.token='token'
+    c.round_pose={'id':'pid','leader_profile_version':'p','mapping_version':'m','target_device_id':'wired-h1',
+        'device_ids':{'left':'l','right':'r'},'position_rad':[.2]*14,'action_contract':{'id':'r'},
+        'return_trajectory':{'left':[[0.]*6,[.2]*6],'right':[[0.]*6,[.2]*6],'duration_s':1.}}
+    c.config={'target_device_id':'wired-h1','single_side':True}
+    class Target:
+        def driver_state(self):return {'valid':True,'contract':{'id':'r'},'position_rad':[.2]*14}
+        def get(self,sid):return {'state':'ACTIVE','last_ack':{'phase':'aligning','capture_generation':1}}
+    monkeypatch.setattr(c,'control',lambda *a,**k:{'spec':{'held_joint_names':['left_joint_7','right_joint_7']}})
+    monkeypatch.setattr('xr_lerobot.handheld_capture.capture_pose.validate',lambda *a,**k:None)
+    c.target=Target();c.sid='sid';c._channel={'holding':True,'generation':1,'position_rad':[.2]*14}
+    c.replay_return('token',c.round_pose['return_trajectory'],forward=True)
+    assert 'voice:going_safe' not in events and 'waypoints' not in events and 'voice:at_start' in events
 
 
 def test_replay_return_flow(tmp_path,monkeypatch):
@@ -1681,7 +1798,7 @@ def test_native_single_demonstration_replays_measured_and_mirrored_lanes(tmp_pat
     assert playback['gripper_opening']==saved['gripper_opening']
     assert playback['position_rad'][6]==.4 and playback['position_rad'][13]==-.3
     outgoing = portable_trajectory(playback,profile,mapping)
-    assert outgoing[other]['positions'][-1][:6]==pytest.approx(expected)
+    assert outgoing[other]['positions'][-1][:6]==pytest.approx(playback['position_rad'][base:base+6])
     assert outgoing[other]['positions'][0][:6]==robot_home[base:base+6]
     for side, home in raw_home.items():
         p.leader.samples.update({f'{side}_joint_{axis}':{'raw_rad':value}
@@ -1857,6 +1974,7 @@ def test_wired_mirror_accepts_vendor_angle_source_pose(tmp_path):
     assert playback['return_trajectory']['mirrored'] is True
     expected=[-.22]*6
     assert playback['return_trajectory']['right'][-1] == pytest.approx(expected)
+    assert playback['position_rad'] == saved['position_rad']
     # Native encoder mirror uses the factory geometry even without calibration.
     calibration.active = None
     assert c._with_native_mirror(saved, 'both')==playback
@@ -2156,7 +2274,8 @@ def test_physical_mirror_without_profile_enables_and_supplies_both_replay_direct
     assert plan['return_trajectory'][other][-1]==pytest.approx(expected)
     assert plan['position_rad'][6]==.4 and plan['position_rad'][13]==-.3
     environment=c._work_environment()
-    assert environment['robot_return_trajectory'][other]['positions'][-1][:6]==pytest.approx(expected)
+    mirror_base = 0 if other=='left' else 7
+    assert environment['robot_return_trajectory'][other]['positions'][-1][:6]==pytest.approx(plan['position_rad'][mirror_base:mirror_base+6])
     commands=[]
     monkeypatch.setattr(c,'call',lambda suffix,body:commands.append(body) or {
         'capture_generation':1,'last_target_rad':saved['position_rad']})
@@ -2367,6 +2486,10 @@ def test_wired_use_saved_pose_auto_homes_both_sides_when_misaligned(tmp_path, mo
                 robot_pos[:] = [0.] * 14
                 return {'accepted': True, 'request_id': body['request_id']}
             return {}
+        def return_safe(self, sides, rid=None, velocity=None):
+            events.append(('return_safe', sides['left']['times'][0], sides['left']['positions'][-1][:6]))
+            robot_pos[:] = saved['position_rad'][:]
+            return {'accepted': True, 'request_id': rid}
         def close(self): pass
 
     p.leader = SimpleNamespace(
@@ -2382,6 +2505,7 @@ def test_wired_use_saved_pose_auto_homes_both_sides_when_misaligned(tmp_path, mo
         capture_hold=SimpleNamespace(
             active=True, error=None, owns=lambda s: True,
             hold=lambda: None, public=lambda: {'state': 'HELD', 'error': None},
+            return_to_waypoints=lambda *a, **k: events.append('leader_path'),
         ),
     )
 
@@ -2408,15 +2532,10 @@ def test_wired_use_saved_pose_auto_homes_both_sides_when_misaligned(tmp_path, mo
 
     c.prepare('token')
     assert c.park_id is None
-    assert ('return_to_start', [0.] * 14) in events
-    if scenario == 'robot_off_home':
-        assert any(e[0] == 'robot-return-safe' for e in events)
-        assert not any(e[0] == 'home_leader' for e in events)
-    elif scenario == 'leader_off_home':
-        assert any(e[0] == 'home_leader' for e in events)
-        assert not any(e[0] == 'robot-return-safe' for e in events)
-    else:
-        assert not any(e[0] in ('home_leader', 'robot-return-safe') for e in events)
+    assert ('return_to_start', saved['position_rad']) in events
+    assert 'leader_path' in events
+    assert any(isinstance(e, tuple) and e[0] == 'return_safe' and e[1] == 0. for e in events)
+    assert not any(e[0] == 'home_leader' for e in events if isinstance(e, tuple))
 
 
 def test_wired_robot_park_clears_park_id_when_return_safe_raises(tmp_path, monkeypatch):

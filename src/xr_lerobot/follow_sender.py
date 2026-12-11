@@ -629,9 +629,11 @@ def run(p,job,target_factory=None,policy_factory=LivePolicy):
                 last_source_seq=state['seq']
                 if capture_channel and capture_channel['holding']:goals=[capture_channel['position_rad'][:]]
                 elif capture_channel and capture_channel.get('single_side'):
-                    # 单条示教：卸力侧实时跟随，保持侧锚定在切换时的位置（含起步偏移）。
+                    # 单条示教：卸力侧整机跟被拖示教臂；对侧示教臂按同一镜像角跟着动。
                     # 注意不得复用外层held（J7保持名单），否则跟随帧构造观测时报"保持关节合同错误"。
                     goals=[capture_positions(mapped['position_rad'],offsets,capture_channel)]
+                    if not capture_channel.get('replay'):
+                        p.handheld_capture.track_teaching_mirror(capture_channel, mapped['position_rad'])
             elif spec['source']=='policy':
                 if replanner is not None:
                     prediction=None

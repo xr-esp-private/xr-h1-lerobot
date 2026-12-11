@@ -110,7 +110,7 @@ const nextHint=computed(()=>{
  if(!calibrated.value)return `${missingCalibration.value}尚未完成按键标定，方向图仅为默认示意；请${status.value.enabled?'先结束本轮，再':''}到“示教标定与运动测试 → 按键标定”核对`
  if(!status.value.enabled)return poseReady.value?'选择采集范围后，点击“使用已存作业姿态 · 启用本轮”；需要重设时点击“重新跟随调姿 · 设置作业姿态”':'选择采集范围并完成声音与承托确认后，点击“进入跟随调姿 · 设置作业姿态”；启用后再按手柄键'
  if(st==='PREPARING'&&status.value.setting_pose&&wiredTarget.value)return '示教臂先回零，整机再从当前位置限速跟到示教姿态。请托住示教臂并让开整机运动区域。'
- if(st==='PREPARING'&&!status.value.setting_pose&&wiredTarget.value)return '正在核对双方位置并前往固定作业姿态（若双方脱节将先各自安全回 HOME 再联动前往）。请托住示教臂并让开整机运动区域。'
+ if(st==='PREPARING'&&!status.value.setting_pose&&wiredTarget.value)return '示教臂和整机各自从最近的轨迹点前往作业姿态，互不跟随。请让开运动区域。'
  if(AUTO_STATES.includes(st))return '自动流程进行中，请托住示教臂等待（可随时点“结束会话”）'
  if(st==='ADJUSTING')return `${singleSide.value?switchHint.value+'；':''}摆好姿态后长按【${saveKey.value}】1秒保存作业姿态与轨迹`
  if(st==='HOLDING')return status.value.work_pose_ready?`长按【${startKey.value}】1秒开始本段录制`:'尚未回到固定作业姿态，请点击“回作业姿态”'
@@ -280,8 +280,8 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
     <label class="check capture-motion-option"><input type="checkbox" v-model="motionButtons" :disabled="busy" @change="changeMotionButtons">采集时启用底盘运动按键</label>
     <div v-if="status.start_pose?.return_trajectory" class="inline-row traj-test-row">
       <select v-model="testDirection" class="traj-dir" :disabled="status.trajectory_test?.active"><option value="return">方向：回HOME</option><option value="forward">方向：去作业姿态</option></select>
-      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||!!status.park_request_id||!!status.unpower?.busy||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD'&&status.holding.state!=='FAULT')" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
-      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||!!status.park_request_id||!!status.unpower?.busy||(status.holding&&status.holding.state!=='RELEASED'&&status.holding.state!=='HELD')||!confirmed||!target||!poseReady" @click="testLinkedTrajectory">测试轨迹（联动整机 · 方向随下拉）</button>
+      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||!!status.park_request_id||!!status.unpower?.busy||(status.holding&&!['RELEASED','HELD','FAULT','GRAVITY_COMPENSATION'].includes(status.holding.state))" @click="perform(()=>api(path+'/trajectory-test','POST',{direction:testDirection}))">测试轨迹（仅示教臂 · 到位后可换向连测）</button>
+      <button class="secondary" :disabled="busy||status.enabled||status.trajectory_test?.active||!!status.park_request_id||!!status.unpower?.busy||(status.holding&&!['RELEASED','HELD','GRAVITY_COMPENSATION'].includes(status.holding.state))||!confirmed||!target||!poseReady" @click="testLinkedTrajectory">测试轨迹（联动整机 · 方向随下拉）</button>
       <template v-if="status.trajectory_test?.active">
         <span role="status">{{status.trajectory_test.direction==='return'?'正在测试回 HOME':'正在测试去作业姿态'}}</span>
         <button class="danger" :disabled="busy" @click="perform(()=>api(path+'/end-session','POST',{}))">停止轨迹测试</button>

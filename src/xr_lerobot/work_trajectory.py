@@ -1,12 +1,15 @@
 """Portable HOME→work trajectories. Raw teaching motor angles never reach H1."""
 import copy
+import math
 from bisect import bisect_right
 from .action_adapter import JOINT_NAMES, finite
 from .follow_driver import vector
 from .leader.mapping import NATIVE_ANGLE_SOURCE
 
-# Same bounded trajectory speed already used by teaching's robot return path.
+# HOME and policy preparation stay at this pace. Independent travel to a saved
+# work pose is faster: it no longer has to match a slow teaching drag.
 PREPARATION_VELOCITY = .1745
+WORK_APPROACH_VELOCITY = math.radians(30)
 
 
 def robot_trajectory_limits(bounds):
@@ -145,15 +148,20 @@ def _trajectory_rows(trajectory):
     return [(t,trajectory_target(trajectory,t)) for t in timeline]
 
 
-def synchronized_preparation(trajectory,current,velocity=.10):
-    """Stretch both arms on one clock, preserving the recorded joint path."""
+def synchronized_preparation(trajectory,current,velocity=.10,*,match_recorded_pace=True):
+    """Stretch both arms on one clock, preserving the recorded joint path.
+
+    match_recorded_pace keeps a slow drag from being sped up. Independent travel
+    to a saved work pose turns that off and uses the requested speed instead.
+    """
     current=vector(current);velocity=finite(velocity)
     if velocity<=0:raise ValueError('准备轨迹速度必须为正')
     out={side:{'positions':[current[base:base+7]],'times':[0.]} for side,base in (('left',0),('right',7))}
     previous=current;scheduled=0.;previous_time=None
     for t,combined in _trajectory_rows(trajectory):
         interval=.08 if previous_time is None else max(.02,t-previous_time)
-        scheduled+=max(interval,max(abs(a-b) for a,b in zip(combined,previous))/velocity)
+        travel=max(abs(a-b) for a,b in zip(combined,previous))/velocity
+        scheduled+=max(interval,travel) if match_recorded_pace else max(.02,travel)
         for side,base in (('left',0),('right',7)):
             out[side]['positions'].append(combined[base:base+7]);out[side]['times'].append(scheduled)
         previous=combined;previous_time=t
@@ -224,7 +232,7 @@ def playback_trajectory(sides,period=.02,max_points=300):
     return out
 
 
-def nearest_work_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
+def nearest_work_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY,*,match_recorded_pace=True):
     """Explicit nearest-entry mode: join the closest path segment, then go forward.
 
     This constructs a bounded joint-space connection, not a collision-free plan.
@@ -248,7 +256,7 @@ def nearest_work_trajectory(trajectory,current,velocity=PREPARATION_VELOCITY):
     if len(rows)==1:rows.append((.02,point[:]))
     tail={side:{'positions':[row[base:base+7] for _,row in rows],
                 'times':[t for t,_ in rows]} for side,base in (('left',0),('right',7))}
-    result=synchronized_preparation(tail,current,velocity)
+    result=synchronized_preparation(tail,current,velocity,match_recorded_pace=match_recorded_pace)
     for side in ('left','right'):
         result[side]['positions'][-1]=trajectory[side]['positions'][-1][:]
     return result

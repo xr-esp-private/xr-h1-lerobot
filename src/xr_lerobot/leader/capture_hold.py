@@ -57,7 +57,7 @@ class CaptureHold:
             if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):
                 return False
             transport = arm.get('transport')
-            if transport is None or getattr(transport, '_home_token', None) is not None:
+            if transport is None:
                 return False
             rows = [self.leader.samples.get(f'{side}_joint_{i}', {}) for i in range(1, 7)]
             now = self.clock()
@@ -80,11 +80,15 @@ class CaptureHold:
                 else:
                     delta = 0.0
                 targets.append(q + delta)
-            token = object()
-            try:
-                transport.begin_home(token)
-            except Exception:
-                return False
+            # 零重力或上一轮保持留下的通道还在时直接沿用，不能先卸力再重使能。
+            token = getattr(transport, '_home_token', None)
+            created = token is None
+            if created:
+                token = object()
+                try:
+                    transport.begin_home(token)
+                except Exception:
+                    return False
             state = {
                 'phase': 'HELD',
                 'target': targets,
@@ -99,10 +103,11 @@ class CaptureHold:
             try:
                 self._position_commands(transport, state, 1.0, effort)
             except Exception:
-                try:
-                    transport.end_home(token)
-                except Exception:
-                    pass
+                if created:
+                    try:
+                        transport.end_home(token)
+                    except Exception:
+                        pass
                 return False
             self.arms[side] = state
             return True
@@ -142,6 +147,15 @@ class CaptureHold:
                 if not arm.get('connected') or not arm.get('confirmed') or arm.get('passive_only'):
                     raise ValueError(side+'：示教USB连接不可用')
                 rows = [self.leader.samples.get(f'{side}_joint_{i}', {}) for i in range(1, 7)]
+                # 零重力或已受力时 status=1 是正常使能。会话没登记这条臂时直接接管，
+                # 不能要求先卸力，否则轨迹测试会报电机状态异常。
+                if existing is None and all(row.get('status') == 1 for row in rows):
+                    if self.adopt_enabled(side):
+                        continue
+                    for i, row in enumerate(rows, 1):
+                        Homing.guard_sample(row, now, initial=False, index=i,
+                                            torque_limit=12. if i <= 4 else 4.)
+                    raise ValueError(side+'：已使能示教臂无法接管，请托住后重试')
                 for i, row in enumerate(rows, 1):
                     limit = (12. if i <= 4 else 4.) if existing else None
                     Homing.guard_sample(row, now, initial=existing is None, index=i, torque_limit=limit)
@@ -268,6 +282,52 @@ class CaptureHold:
                     return_at=now,last_step=now,deadline=now+total/math.radians(5)+45,
                     **({'period':pace} if pace else {}))
                 a.pop('settled',None)
+                a.pop('mirror_goal',None)
+                a.pop('mirror_pace',None)
+
+    def set_mirror_goal(self, side, target):
+        """Hold this arm on the live mirror of the arm being dragged."""
+        if side not in ('left','right'):return False
+        if (len(target)!=6 or any(isinstance(v,bool) or not isinstance(v,(int,float))
+                                  or not math.isfinite(v) or abs(v)>12.5 for v in target)):
+            return False
+        with self.leader.lock:
+            arm=self.arms.get(side)
+            if not arm or arm['phase']!='HELD':return False
+            if max(abs(a-b) for a,b in zip(target, arm['target']))>math.pi:return False
+            arm['mirror_goal']=[float(v) for v in target]
+            return True
+
+    def clear_mirror_goals(self):
+        with self.leader.lock:
+            for arm in self.arms.values():
+                arm.pop('mirror_goal',None)
+
+    def mirroring_sides(self):
+        with self.leader.lock:
+            return [side for side, arm in self.arms.items() if arm.get('mirror_goal')]
+
+    def move_side_to(self, side, goal):
+        """Slew one held arm to a pose. The other arm stays where it is."""
+        if side not in ('left','right'):raise ValueError('请指定左臂或右臂')
+        with self.leader.lock:
+            if self.error:raise ValueError(self.error)
+            arm=self.arms.get(side)
+            if not arm or arm['phase']!='HELD':raise ValueError('请先等待该侧示教臂保持确认')
+            if (len(goal)!=6 or any(isinstance(v,bool) or not isinstance(v,(int,float))
+                                    or not math.isfinite(v) or abs(v)>12.5 for v in goal)):
+                raise ValueError('镜像目标无效')
+            if max(abs(a-b) for a,b in zip(goal, arm['target']))>math.pi:
+                raise ValueError('距离镜像姿态超过180°，请先手动靠近')
+            now=self.clock()
+            distance=max(abs(a-b) for a,b in zip(goal, arm['target']))
+            arm.pop('mirror_goal',None)
+            arm.update(phase='RETURNING',goal=[float(v) for v in goal],return_at=now,last_step=now,
+                       deadline=now+distance/math.radians(30)+45,mirror_pace=True)
+            arm.pop('settled',None)
+            arm.pop('path',None)
+            arm.pop('period',None)
+            arm.pop('wp',None)
 
     def cancel_return(self,clear_error=False):
         with self.leader.lock:
@@ -415,12 +475,23 @@ class CaptureHold:
                             desired=[u+frac*(v-u) for u,v in zip(p0,p1)]
                         else:desired=a['path'][-1]
                     else:
-                        step=math.radians(5)*dt*min(1.,max(0,now-a['return_at']))
+                        pace=math.radians(30) if a.get('mirror_pace') else math.radians(5)
+                        step=pace*dt*min(1.,max(0,now-a['return_at']))
                         desired=a['goal']
                     a['target']=[q+max(-step,min(step,d-q)) for q,d in zip(a['target'],desired)]
                     if not a.get('period') and all(abs(g-q)<1e-6 for g,q in zip(a['goal'],a['target'])) and a.get('path') is not None and a['wp']+1<len(a['path']):
                         a['wp']+=1;a['goal']=a['path'][a['wp']]  # 当前途经点到达，推进下一点
                     a['last_step']=now
+                if a['phase']=='HELD' and a.get('mirror_goal'):
+                    goal=a['mirror_goal']
+                    gap=max(abs(d-q) for q,d in zip(a['target'],goal))
+                    if gap>.35:
+                        dt=min(.05,max(0.,now-a.get('mirror_step',now)))
+                        step=math.radians(30)*dt
+                        a['target']=[q+max(-step,min(step,d-q)) for q,d in zip(a['target'],goal)]
+                    else:
+                        a['target']=[float(v) for v in goal]
+                    a['mirror_step']=now
                 if a['phase']=='GRAVITY_PENDING':
                     transport.begin_home(a['token']); a['leased']=True; a['phase']='GRAVITY_COMPENSATION'; a['began']=now; a['gravity_at']=now
                     for i,q in enumerate(a['target'],1):
@@ -466,7 +537,9 @@ class CaptureHold:
                     loose=all(j['status']==1 and abs(j['raw_rad']-q)<.15 and abs(j['velocity_rad_s'])<.02 for j,q in zip(rows,a['target']))
                     if reached and ramp==1 and (strict or loose):
                         a.setdefault('settled',now)
-                        if now-a['settled']>=(.3 if strict else 2.): a['phase']='HELD'
+                        if now-a['settled']>=(.3 if strict else 2.):
+                            a['phase']='HELD'
+                            a.pop('mirror_pace',None)
                     else: a.pop('settled',None)
             except Exception as exc:
                 # Do not blindly disable a suspended arm on a hold fault.

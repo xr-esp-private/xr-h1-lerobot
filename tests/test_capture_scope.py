@@ -87,6 +87,100 @@ def test_three_rounds_refresh_parked_targets_to_work_pose(tmp_path,monkeypatch):
         assert capture_positions([.2]*14,[0.]*14,channel)==[.2]*14
 
 
+def test_idle_teaching_arm_target_is_the_mirror_of_the_dragged_arm(tmp_path, monkeypatch):
+    """拖左臂时，右示教臂的目标是左臂各轴乘 −1，不是停在 HOME 的右臂编码器。"""
+    c, _ = coordinator(tmp_path, monkeypatch)
+    channel = {'holding': False, 'single_side': True,
+               'sides_held': {'left': False, 'right': True},
+               'side_parked': {'left': [0.] * 7, 'right': [0.] * 7}}
+    mapped = [-1.672] * 6 + [.1] + [.0035] * 6 + [0.]
+    assert c.teaching_mirror_target(channel, mapped)['right'] == pytest.approx([1.672] * 6)
+    assert c.teaching_mirror_target({**channel, 'replay': True}, mapped) == {}
+    assert c.teaching_mirror_target({**channel, 'holding': True}, mapped) == {}
+
+
+def test_mirrored_replay_follows_the_dragged_segment_not_the_idle_encoder(tmp_path, monkeypatch):
+    """右示教臂停在 HOME 时，回 HOME 不能改走另一条路，整机仍镜像左臂这段回放。"""
+    c, _ = coordinator(tmp_path, monkeypatch)
+    c._native_source = True
+    now = time.monotonic()
+    c.leader.samples = {
+        f'{side}_joint_{index}': {
+            'raw_rad': -1.672 if side == 'left' else .0035,
+            'received_monotonic': now,
+        }
+        for side in ('left', 'right') for index in range(1, 7)
+    }
+    trajectory = {'mirrored': True, 'demonstrated_side': 'left', 'mirrored_side': 'right',
+                  'left': [[0.] * 6, [-.836] * 6, [-1.672] * 6],
+                  'right': [[0.] * 6, [.836] * 6, [1.672] * 6]}
+    home, _ = c._replay_paths(trajectory, 'home')
+    work, _ = c._replay_paths(trajectory, 'work')
+    assert [row[0] for row in home['left']] == [-1.672, -.836, 0.]
+    assert 'right' not in home and work == {}
+    for index in range(1, 7):
+        c.leader.samples[f'right_joint_{index}']['raw_rad'] = 1.672
+    home, _ = c._replay_paths(trajectory, 'home')
+    assert [row[0] for row in home['right']] == [1.672, .836, 0.]
+    for index in range(1, 7):
+        c.leader.samples[f'left_joint_{index}']['raw_rad'] = 0.
+        c.leader.samples[f'right_joint_{index}']['raw_rad'] = 0.
+        c.leader.samples[f'left_joint_{index}']['received_monotonic'] = time.monotonic()
+    forward, _ = c._replay_paths(trajectory, 'work')
+    assert [row[0] for row in forward['left']] == [0., -.836, -1.672]
+    assert [row[0] for row in forward['right']] == [0., .836, 1.672]
+    robot = [-1.672] * 6 + [.1] + [1.674] * 6 + [.2]
+    for index in range(1, 7):
+        c.leader.samples[f'left_joint_{index}']['raw_rad'] = -1.672
+        c.leader.samples[f'left_joint_{index}']['received_monotonic'] = time.monotonic()
+    c._anchor_replay_mirror(trajectory, robot)
+    channel = c.channel()
+    channel['holding'] = False
+    mapped = [-1.672] * 6 + [.1] + [.0035] * 6 + [0.]
+    assert capture_positions(mapped, [0.] * 14, channel)[7:13] == pytest.approx(robot[7:13])
+    followed = [-1.472] * 6 + [.1] + [.0035] * 6 + [0.]
+    assert capture_positions(followed, [0.] * 14, channel)[10] == pytest.approx(robot[10] - .2)
+
+
+def test_followed_arm_is_recorded_and_replay_home_retraces_that_path(tmp_path, monkeypatch):
+    """仅示教臂回 HOME 要倒放跟随轨迹本身，不能换成另一条推算线路。"""
+    from xr_lerobot.leader.mapping import NATIVE_ANGLE_SOURCE
+
+    c, _ = coordinator(tmp_path, monkeypatch)
+    now = time.monotonic()
+    c.leader.samples = {
+        f'{side}_joint_{index}': {'raw_rad': .4 if side == 'left' else -.25, 'received_monotonic': now}
+        for side in ('left', 'right') for index in range(1, 7)
+    }
+    c.leader.capture_hold = SimpleNamespace(is_free=lambda side: side == 'left', mirroring_sides=lambda: ['right'])
+    assert c._adjust_sample()['left'] == [.4] * 6
+    assert c._adjust_sample()['right'] == [-.25] * 6
+    left = [[0.] * 6, [.2, 0, 0, 0, 0, 0], [.5, .1, 0, 0, 0, 0]]
+    right = [[0.] * 6, [-.15, .05, 0, 0, 0, 0], [-.4, -.3, .1, 0, 0, 0]]
+    for index, value in enumerate(left[-1], 1):
+        c.leader.samples[f'left_joint_{index}']['raw_rad'] = value
+    for index, value in enumerate(right[-1], 1):
+        c.leader.samples[f'right_joint_{index}']['raw_rad'] = value
+    pose = {'leader_angle_source': NATIVE_ANGLE_SOURCE, 'return_trajectory': {
+        'left': left, 'right': right, 'mirrored': False, 'demonstrated_scope': 'both'}}
+    playback = c._with_native_mirror(pose)
+    assert playback['return_trajectory']['right'] == right
+    paths, _ = c._replay_paths(playback['return_trajectory'], 'home')
+    assert paths['left'] == left[::-1]
+    assert paths['right'] == right[::-1]
+
+
+def test_single_side_held_arm_tracks_the_live_mirror_of_the_free_arm():
+    channel={'holding':False,'single_side':True,
+             'sides_held':{'left':False,'right':True},
+             'side_parked':{'left':[0.]*7,'right':[.1]*7}}
+    mapped=[.4,-.2,.1,0,0,.3,.9]+[8.]*7
+    q=capture_positions(mapped,[0.]*14,channel)
+    assert q[:7]==mapped[:7]
+    assert q[7:13]==pytest.approx([.1-.4,.1+.2,.1-.1,.1,.1,.1-.3])
+    assert q[13]==.1
+
+
 def test_nearest_endpoint_still_connects_current_pose_to_goal(tmp_path,monkeypatch):
     c,current=coordinator(tmp_path,monkeypatch)
     for row in c.leader.samples.values():row['raw_rad']=2.5

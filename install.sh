@@ -2,7 +2,7 @@
 # Install into the official H1 environment; existing installations upgrade in place.
 set -euo pipefail
 REPO="xr-esp-private/xr-h1-lerobot"
-INSTALLER_VERSION="v0.2.5"
+INSTALLER_VERSION="v0.2.6"
 ASSET="xr-h1-lerobot-trainer.tar.gz"
 PY="${H1_LEROBOT_VENV:-$HOME/.venvs/h1-lerobot}/bin/python"
 DEST="${XR_H1_ROOT:-$HOME/xr-h1-lerobot}"

@@ -156,6 +156,18 @@ def test_collector_home_uses_portable_reverse_path_and_zeroes_all_seven_axes(tmp
     assert client.post('/api/v1/robot-home',json={'model_id':'m','confirm':True}).status_code==404
 
 
+def test_independent_work_approach_ignores_a_slow_recorded_pace():
+    from xr_lerobot.work_trajectory import WORK_APPROACH_VELOCITY, nearest_work_trajectory
+    rows=[[0.]*7,[1.,0,0,0,0,0,0]]
+    trajectory={s:{'positions':rows,'times':[0.,20.]} for s in ('left','right')}
+    path=nearest_work_trajectory(trajectory,[0.]*14,WORK_APPROACH_VELOCITY,match_recorded_pace=False)
+    duration=path['left']['times'][-1]
+    assert duration<20./5
+    for lane in path.values():
+        for a,b,t0,t1 in zip(lane['positions'],lane['positions'][1:],lane['times'],lane['times'][1:]):
+            assert max(abs(x-y) for x,y in zip(a,b))/(t1-t0)<=WORK_APPROACH_VELOCITY+1e-6
+
+
 def test_nearest_entry_joins_segment_and_preserves_forward_corners_and_speed():
     from xr_lerobot.work_trajectory import nearest_work_trajectory
     rows=[[0.]*7,[.6,0,0,0,0,0,0],[.6,.6,0,0,0,0,0],[1.,.6,0,0,0,0,0]]

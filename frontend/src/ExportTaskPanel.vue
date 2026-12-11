@@ -16,6 +16,7 @@ function created(j:Item){showExport.value=false;exportBusy.value=false;emit('cre
 <template>
   <div class="transfer-workspace">
     <section class="transfer-intro"><div><p class="transfer-lead">把本机示教片段整理为训练集。</p><p class="transfer-subtitle">原始录制保留，导出任务在后台运行。</p></div><div class="transfer-create"><button :disabled="loading" @click="showExport=true">＋ 生成训练集</button></div></section>
+    <div class="transfer-list">
     <div class="transfer-filters"><input v-model="search" placeholder="搜索任务"><select v-model="status"><option value="all">全部状态</option><option value="active">进行中</option><option value="attention">需要处理</option><option value="done">已完成</option><option value="stopped">已停止</option></select></div>
     <article v-for="j in visible" :key="j.id" class="transfer-card">
       <div class="transfer-card-heading"><h3>{{title(j)}}</h3><span>{{taskStatus(j)}}</span></div>
@@ -25,6 +26,7 @@ function created(j:Item){showExport.value=false;exportBusy.value=false;emit('cre
       <div class="transfer-actions"><button class="secondary" @click="emit('log',j)">日志</button><button v-if="taskGroup(j)==='active'" class="danger" :disabled="busy" @click="emit('cancel',j)">停止</button><button v-if="['attention','stopped'].includes(taskGroup(j))" :disabled="busy" @click="emit('retry',j)">重新导出</button><template v-if="j.state==='SUCCEEDED'&&output(j)"><button @click="emit('train',j.dataset_id||j.id)">去训练</button><button class="secondary" @click="emit('data',j.dataset_id||j.id)">查看训练集</button></template><button v-if="taskGroup(j)!=='active'" class="secondary" :disabled="busy" @click="emit('remove',j)">删除任务记录</button></div>
     </article>
     <p v-if="!visible.length" class="transfer-empty">暂无导出任务。</p>
+    </div>
     <Modal v-if="showExport" title="生成训练集" @close="!exportBusy&&(showExport=false)"><DemonstrationExportPanel local-only :records="datasets" @busy="exportBusy=$event" @launched="created"/></Modal>
   </div>
 </template>

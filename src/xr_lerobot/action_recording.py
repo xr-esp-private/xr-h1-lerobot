@@ -12,6 +12,14 @@ from .policy_schema import POLICY_NAMES,feedback,grippers
 from .follow_driver import vector
 
 
+def calibration_version(contract):
+    """有线原厂合同不再带自造的标定哈希，封存时不能因此失败。"""
+    version=(contract or {}).get('calibration_sha256')
+    if version:return version
+    if (contract or {}).get('coordinate_space')=='vendor_joint':return 'vendor_joint'
+    raise ValueError('动作合同缺少标定版本')
+
+
 class ActionRecorder:
     def __init__(self,p,session,snapshot,camera=None,ros_feed=None):
         self.p=p;self.session=session;self.snapshot=snapshot;self.camera=camera;self.lock=threading.Lock()
@@ -194,7 +202,7 @@ class ActionRecorder:
                     'device_id':self.p.device_id,'created_at':self.job['created_at'],'ended_at':utc(),'task':spec['task'],
                     'samples':len(rows),'fps':spec['fps'],'cameras':spec['cameras'],'joint_names':JOINT_NAMES,
                     'joint_space':self.session['contract'].get('coordinate_space','logical_joint'),'joint_unit':'rad','robot_model':'xr-aih1','action_contract':self.session['contract'],
-                    'calibration_version':self.session['contract']['calibration_sha256'],'leader_profile_version':spec['leader_profile_version'],
+                    'calibration_version':calibration_version(self.session['contract']),'leader_profile_version':spec['leader_profile_version'],
                     'mapping_version':spec['mapping_version'],'start_mode':spec.get('start_mode','absolute'),'held_joint_names':spec.get('held_joint_names',[]),'synthetic':spec['mode']!='hardware','quality':quality,
                     'files':[{'path':str(f.relative_to(self.folder)),'size':f.stat().st_size,'sha256':digest(f)} for f in sorted(self.folder.rglob('*')) if f.is_file() and f.name!='manifest.json']}
                 if self.wired:

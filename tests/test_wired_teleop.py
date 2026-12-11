@@ -275,6 +275,18 @@ def test_wired_policy_reads_local_cameras_and_can_open_position_session(tmp_path
     target.engine.close()
 
 
+def test_vendor_recording_seals_without_retired_calibration_hash():
+    from xr_lerobot.action_recording import calibration_version
+    assert calibration_version({"coordinate_space": "vendor_joint"}) == "vendor_joint"
+    assert calibration_version({"coordinate_space": "vendor_joint", "calibration_sha256": "a" * 64}) == "a" * 64
+    try:
+        calibration_version({"coordinate_space": "logical_joint"})
+    except ValueError as exc:
+        assert "标定版本" in str(exc)
+    else:
+        raise AssertionError("logical contract must keep a calibration version")
+
+
 def test_direct_recording_uses_published_positions_in_local_dataset(tmp_path, monkeypatch):
     import base64
     import time
@@ -306,7 +318,7 @@ def test_direct_recording_uses_published_positions_in_local_dataset(tmp_path, mo
     state = {"valid": True, "feedback_age_s": .002, "position_rad": [.04] * 14,
              "gripper_opening": [.5, .6], "gripper_valid": [True, True], "gripper_feedback_age_s": [.01, .01]}
     session = {"id": "direct",
-               "contract": {"coordinate_space": "vendor_joint", "calibration_sha256": "a" * 64,
+               "contract": {"coordinate_space": "vendor_joint",
                             "joint_names": JOINT_NAMES, "unit": "rad", "representation": "absolute",
                             "robot_model": "xr-aih1"},
                "spec": {"wired_h1": True, "mode": "hardware", "source": "leader", "handheld_capture": True,
@@ -330,6 +342,7 @@ def test_direct_recording_uses_published_positions_in_local_dataset(tmp_path, mo
         recorder.finish(wait=True)
 
     manifest, runs = inspect(folder)
+    assert manifest["calibration_version"] == "vendor_joint"
     assert manifest["action_delivery"] == "published"
     assert manifest["cameras"] == cameras
     assert sum(len(run) for run in runs) >= 3
