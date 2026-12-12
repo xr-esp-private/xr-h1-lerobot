@@ -14,7 +14,7 @@ defineEmits<{data:[device:string]}>()
 const props=defineProps<{view:'workspace'|'diagnostics'}>()
 const wiredLink = ref<Item|null>(null)
 const wiredPeers = computed(() => wiredLink.value?.enabled ? [wiredLink.value] : [])
-const wiredCaptureLocked = ref(false), showButtonCalibration = ref(false), showGripperCalibration = ref(false)
+const wiredCaptureLocked = ref(false), wiredCaptureLockKind = ref<''|'session'|'holding'>(''), showButtonCalibration = ref(false), showGripperCalibration = ref(false)
 const usbBindingActive=ref(false),baseMotionLocked=ref(false),buttonCalibrationSource=ref('')
 const capturePanel=ref<InstanceType<typeof HandheldCapturePanel>|null>(null)
 const state=ref<Item>({joints:[],arms:{}}), inventory=ref<Inventory>({devices:[],config:{}}), calibration=ref<Item>({draft:{joints:{}},history:[],semantics:{}})
@@ -33,7 +33,7 @@ async function api(path:string,method='GET',body?:any){const response=await fetc
 const manualBaud=ref<Record<Side,boolean>>({left:false,right:false})
 const manualPort=ref<Record<Side,boolean>>({left:false,right:false}),connectionError=ref<Record<Side,string>>({left:'',right:''})
 const pendingPort=ref<{side:Side;action:string}|null>(null)
-const lockReason=computed(()=>usbBindingActive.value?'左右 USB 绑定进行中，请完成或退出绑定':deviceLocked.value?'示教、保持或采集占用设备，请先结束当前流程':'')
+const lockReason=computed(()=>usbBindingActive.value?'左右 USB 绑定进行中，请完成或退出绑定':wiredCaptureLockKind.value==='holding'?'示教臂仍在受力保持/零重力中，请先在下方勾选「已托住示教臂」并点「仅示教臂卸力」或「联动回 HOME 并卸力」后再断开':wiredCaptureLockKind.value==='session'?'示教采集会话进行中，请先在下方点击「结束会话」并完成卸力后再断开':deviceLocked.value?'示教、保持或采集占用设备，请先结束当前流程':'')
 const portStatus=(side:Side)=>connectionStatus(side,inventory.value,state.value,selected.value,connectionError.value[side],pendingPort.value?.side===side?pendingPort.value.action:'')
 const blocked=(side:Side)=>connectBlocker(side,inventory.value,state.value,selected.value)
 const optionConflict=(side:Side,device:Port)=>portConflict(side,device,inventory.value,state.value,selected.value)
@@ -142,7 +142,7 @@ onUnmounted(()=>{events?.close();clearInterval(timer)})
       </section>
 
     </div>
-    <HandheldCapturePanel ref="capturePanel" v-show="view==='workspace'&&!usbBindingActive" :state="state" :peers="wiredPeers" wired-only @enabled="wiredCaptureLocked=$event" @calibration="buttonCalibrationSource=$event" @data="$emit('data',$event)"/>
+    <HandheldCapturePanel ref="capturePanel" v-show="view==='workspace'&&!usbBindingActive" :state="state" :peers="wiredPeers" wired-only @enabled="wiredCaptureLocked=$event" @lock-state="wiredCaptureLockKind=$event" @calibration="buttonCalibrationSource=$event" @data="$emit('data',$event)"/>
 
 
     <div v-show="view==='diagnostics'"><section class="panel"><div class="section-title"><h3>示教输入诊断</h3><span>{{streamStatus}} · {{validAxes}} / 14 维有效采集输入</span></div>

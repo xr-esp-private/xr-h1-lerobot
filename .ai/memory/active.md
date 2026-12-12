@@ -1,11 +1,132 @@
 # Active Context
 
-## 2026-12-11 11:30 采集语音文案已按当前流程重录（本机已替换，3.32 未连上）
+## 2026-12-12 17:05 修复示教采集会话结束与零重力下无法卸力/断开的问题（awaiting-confirmation）
+- 现象：进入示教采集后左/右示教臂断开按钮被锁；且在零重力模式（或单臂切换 `TRANSITION` 态）结束会话后，顶部「断开左臂/右臂」、顶部「卸力」与底部折叠「仅示教臂卸力」全部变灰，导致无法卸力也无法断开。
+- 根因：`CaptureHold.cancel_return()` 未将 `GRAVITY_PENDING`/`GRAVITY_ENTERING`/`GRAVITY_COMPENSATION` 收拢回保持态，`HandheldCapture.disable()` 与前端 `HandheldCapturePanel.vue` 也仅接受 `HELD`/`FAULT` 状态，且断开锁未区分“会话进行中”与“已结束会话、尚待托住卸力”。
+- 修正：
+  - `src/xr_lerobot/leader/capture_hold.py`：`cancel_return()` 将已使能零重力通道无掉电转为 `ENABLING`→`HELD`（保留重力前馈，不发 `disable`），移除未租用 `GRAVITY_PENDING` 并清理 `mirror_goal`。
+  - `src/xr_lerobot/handheld_capture.py`：`disable()` 允许先调用 `cancel_return()` 将零重力/回放态收敛到 `HELD` 再执行慢卸力。
+  - `frontend/src/HandheldCapturePanel.vue` & `frontend/src/LeaderPage.vue`：将「仅示教臂卸力」从折叠区移至退出操作栏并支持任意非 `RELEASED` 持力态触发；区分 `session`/`holding` 锁定提示，明确引导先托住并卸力后再断开。
+- 17:12 已部署 3.32（此时远端处于 `DISABLED`/`RELEASED`、双臂未连接）：
+  - 后端补丁（`tools/deploy_patch.py`）：同步 `src/xr_lerobot/handheld_capture.py`（SHA256 `5ee1e7b989dd42c25ef36ef2ca2f410c556eba39c2ec2f4c00c36de35ea6a8a4`）与 `src/xr_lerobot/leader/capture_hold.py`（SHA256 `e754f6676b5c37ac931170e9272688db97bca2174364e0a3d88fc27f32ff3ecc`）；备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261212171137386599/original.tgz`。
+  - 前端包：同步 `index.html`（SHA256 `ab384f57...`）与 `index-B0bt_i5v.js` / `index-BOmcS23U.css`，备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/frontend-dist-20261212171200.tgz`。
+  - 服务校验：`xr-lerobot` 为 `active`，`/api/v1/health` 返回 `ok: true`（`service_instance: 4095212a8bd55d022b139d15bb9635fe`），页面与新静态资源均 HTTP 200。未发真机动作，未 commit/push。
+- 待现场确认：刷新网页后，进入零重力/示教会话再点「结束会话」时，示教臂是否平滑保持且不再卸力下坠；随后勾选「已托住示教臂」并点「仅示教臂卸力」，是否可正常卸力并恢复「断开左臂/右臂」可点击。
+
+## 2026-12-11 18:20 PaliGemma tokenizer 从 Release 安装（awaiting-confirmation）
+- 3.32 的 `~/.cache/huggingface/hub/models--google--paligemma-3b-pt-224` 是 blobs 加 snapshot 符号链接。压缩包与该布局一致。
+- 脚本 `tools/install_paligemma_tokenizer.sh` 从 v0.2.6 下载并装到同一路径。文档改为走 Release，不再写从 Hugging Face 现下。
+- 18:16 文档和脚本已提交 `1d53b67` 并推到 GitHub `main`。Release 附件此前已挂上。
+- 待确认：Release 上能否下到压缩包和脚本，解压后的符号链接是否与 3.32 一致。
+
+## 2026-12-11 18:10 官方 H1 环境 SOP 写入文档（awaiting-confirmation）
+- 新增 `docs/official-h1-environment.md`，收录官方环境安装、激活，以及 CLI 遥操、数采、训练、rollout。
+- `README.md` 一键安装前提和文档表、`docs/README.md` 索引已引用该文。未部署，未提交。
+- 待确认：文档入口和正文是否符合预期。
+
+## 2026-12-11 17:56 导出增加原厂策略尺寸 224×168（awaiting-confirmation）
+- 原厂 `camera_shapes` 是高×宽×通道 `[168,224,3]`，对应宽 224、高 168，与 1600×1200 同为 4:3。导出值用 `224x168`，避免按 168×224 拉变形。
+- 320×240 上一档已在列表中，保留。
+- 17:56 已同步 3.32 页面 `index-BG9WdivD.js`。18:02 版本文件补丁后 health `version` 为 `0.2.6`，`release_version` 仍是已安装包 `v0.2.5`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211175837977686/original.tgz`。未发真机动作。
+- 提交 `90c8c86` 已推到 GitHub `main`，正式 Release `v0.2.6` 由 Actions 48759830756 发布。
+- 待现场确认：选原厂策略尺寸导出后，info.json 图像 shape 是否为高 168、宽 224。
+
+## 2026-12-11 17:50 导出图像尺寸增加更快的档（awaiting-confirmation）
+- 原厂相机 1600×1200。导出默认仍是 640×480。新增 480×360、320×240；原始片段不改，只能缩小。
+- 17:50 已构建并同步 3.32，网页资源 `index-BQBMeaGd.js`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/frontend-dist-20261211175031.tgz`。服务未重启，未发真机动作，未 commit/push。数据中心导出区已看到四个尺寸选项，默认仍是 640×480。
+- 待现场确认：生成训练集时能否选到更小尺寸。
+
+## 2026-12-11 17:45 导出任务卡片和页面底色分开（awaiting-confirmation）
+- 现场：导出任务列表没有套上白底容器，任务内容和页面底色 `#f3f5f1` 贴在一起。
+- 修正：搜索和任务放进已有的 `.transfer-list` 白底圆角框。
+- 17:45 已构建并同步 3.32，网页资源 `index-C4ZDmkVj.js`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/frontend-dist-20261211174500.tgz`（上一包 `index-DhbngPyk.js`）。服务未重启，未发真机动作，未 commit/push。浏览器确认导出页任务在白底卡片里。
+- 待现场确认：刷新后任务卡片是否和页面底色分开。
+
+## 2026-12-11 17:35 夹爪标定文案与原厂扳机方向对齐（awaiting-confirmation）
+- 现场：张合标定把松开扳机写成张开、按住扳机到底写成闭合，和原厂相反。
+- 修正：松开扳机对应完全闭合并采集闭合位置；按住扳机到底对应完全张开并采集张开位置。开度仍是闭合 0%、张开 100%。采集说明同步改了一句。
+- 17:37 已构建并同步 3.32 的 `frontend/dist`。网页资源 `index-DhbngPyk.js`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/frontend-dist-20261211173700.tgz`（旧包 `index-DWCYdmpC.js`）。服务保持 active，未重启，未发真机动作，未 commit/push。同一页面包也带上零重力下轨迹测试按钮可点。
+- 已按旧文案保存的两端读数需要按新文案重新采集并保存。
+- 待现场确认：刷新后两步说明和按钮是否与原厂一致。
+
+## 2026-12-11 17:25 联动回 HOME 离轨迹远时先对齐再一起回放（awaiting-confirmation）
+- 现场：示教臂不在已录轨迹附近时，联动回 HOME 并卸力被「示教臂离已录轨迹过远」直接拒绝。
+- 修正：这条距离检查不再挡住回 HOME。先把示教臂按约 10°/s 对齐到整机当前姿态，再走原来的联动回放一起回 HOME，到位后仍按原卸力。仍在轨迹附近时不插入对齐。
+- 修正补充：对齐后的一起回 HOME 走已有安全回 HOME 路径，节拍不超过约 10°/s，不按 30°/s 甩向最近录制点。
+- 测试：`test_linked_home_release_follows_both_and_unpowers_only_after_home` 7 passed。离轨迹的两种姿态都是先对齐到整机、再联动慢速回 0 并卸力。
+- 17:27 已部署 3.32：`handheld_capture.py` `abf131d7d2abc1c28238d2c293adf477eb25d8f699a2abf9502cf3b85740a545`、`leader/capture_hold.py` `e9684e0bdb762c1b793ea93a034507dcdd5b35633032a7273da8128ed83511ee`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211172700039787/original.tgz`。服务 active，health ok，实例 `302dc95ebd97f3714ce1a5988ce89b53`。未发真机动作，未 commit/push。同一补丁带上尚未部署的零重力使能接管。
+- 待现场确认：换一个不在轨迹上的姿态，点联动回 HOME 并卸力，是否不再被这句拦住，而是先对齐再一起慢速回去并卸力。
+
+## 2026-12-11 17:15 零重力下轨迹测试不再把使能当成电机异常（awaiting-confirmation）
+- 现场：零重力/已受力时点轨迹测试，报「电机状态异常(关节1 status=1.0)」。
+- 原因：status=1 是电机正在使能。接手一条还没登记在当前会话里的臂时，只接受卸力（status=0）。
+- 修正：六个关节都已使能时直接接管到受力保持，沿用已有控制通道，不先卸力。半使能仍拒绝。轨迹测试按钮在零重力下可点。
+- 测试：gravity/homing/handheld 189 passed。17:27 已随回 HOME 补丁部署到 3.32（`leader/capture_hold.py`）。未发真机动作，未 commit/push。
+- 待现场确认：零重力下再点轨迹测试，是否不再报这句，并且示教臂被托住后沿轨迹走。
+
+## 2026-12-11 17:10 整机独立去作业姿态提速到 30°/s（awaiting-confirmation）
+- 现场：使用已存作业姿态时整机自己沿轨迹过去，太慢。
+- 原因：节拍取示教拖拽的原时长和 10°/s 里更慢的那个。慢拖会让整机也慢走。
+- 修正：只有这条独立去作业姿态改为固定 30°/s，不再跟着慢节拍。回 HOME 和策略准备仍是 10°/s。
+- 测试：慢节拍重定时、就近接入、独立前往 通过。已部署 3.32：`work_trajectory.py`、`wired_teleop.py`、`handheld_capture.py`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211170608657266/original.tgz`。服务 active，health ok，实例 `31ededde020e37303447d8aaacd435cd`。未发真机动作，未 commit/push。
+- 待现场确认：再点使用已存作业姿态，整机是否明显快于刚才，且仍沿原轨迹。
+
+## 2026-12-11 17:05 已存姿态前往作业位的播报改到动之前（awaiting-confirmation）
+- 现场：使用已存作业姿态时，示教臂和整机各自沿已录轨迹去作业姿态，整机不跟随示教臂。人已经到了才听到「即将沿轨迹前往作业姿态」。
+- 原因：这句在双方已经各自到位之后的回放步骤里播。独立前往那段本身没有播报。
+- 修正：独立前往之前先播这句，再动。已经到位、没有剩余路程时不再补播。
+- 测试：approach/replay 相关 5 passed。已部署 3.32，只更新 `handheld_capture.py`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211170239268646/original.tgz`。服务 active，health ok，实例 `ec4e838e08a481acb4354c34a986f30c`。未发真机动作，未 commit/push。
+- 待现场确认：再点「使用已存作业姿态」，是否在双臂开始动之前听到这句，到位后不再重复。
+
+## 2026-12-11 16:52 保存片段因缺少 calibration_sha256 失败（awaiting-confirmation）
+- 现场：保存片段时执行会话结束，日志 `FAILED：capture_fault:'calibration_sha256'`。之前能保存，是因为当时合同里还有这个字段。
+- 原因：有线原厂合同已不再带自造的标定哈希，封存清单仍用 `contract['calibration_sha256']`。KeyError 被记成采集故障，整段保存失败。
+- 修正：`action_recording.calibration_version` 在原厂合同没有该字段时记为 `vendor_joint`；逻辑关节合同仍必须有标定版本。已有哈希的合同照旧使用。
+- 测试：`test_vendor_recording_seals_without_retired_calibration_hash`、`test_direct_recording_uses_published_positions_in_local_dataset` 2 passed。
+- 16:52 已部署 3.32，只更新 `action_recording.py`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211165209342994/original.tgz`。SHA256 `ae40c42defe6c866fc089ecb0357ce16022fd617270d85d4cdf157ba88d5054e`。服务 active，health ok，实例 `f2479a4059e059b94a6c79f0e53cf288`。未发真机动作，未 commit/push。
+- 待现场确认：重新录一段并保存，片段是否能封存成功。
+
+## 2026-12-11 16:35 仅示教臂回 HOME 倒放跟随轨迹（awaiting-confirmation）
+- 现场：拖左示教臂时右示教臂镜像跟随是对的。停止会话后「测试轨迹回 HOME（仅示教臂）」，被拖一侧沿拖拽轨迹回去，没被拖的一侧没有沿刚才的跟随轨迹回去，而是另走一条线路。
+- 原因：采样只记了卸力的那一侧。跟随侧的实际轨迹没落盘，回放时用推算镜像或直线代替。
+- 修正：调姿采样同时记录正在镜像跟随的那条示教臂的编码器。两条都在动时不再用推算轨迹覆盖。仅示教臂回 HOME 按各自录到的点倒放。已保存、里面没有跟随轨迹的旧姿态不会变，需要重新拖一次并记录。
+- 测试：handheld/scope 122 passed。16:35 已部署 3.32：`handheld_capture.py`、`leader/capture_hold.py`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211163526081466/original.tgz`。服务 active，health ok，实例 `1242e3d1c67d90d733d695b292222e81`。未发真机动作，未 commit/push。
+- 待现场确认：重新拖一侧并记录后，仅示教臂回 HOME，没被拖的那侧是否沿刚才的跟随轨迹倒回去。旧的已存姿态不含这段跟随轨迹，不会变。
+
+## 2026-12-11 16:20 单侧调姿时对侧示教臂跟随被拖一侧（awaiting-confirmation）
+- 现象：只拖一侧后点联动回 HOME / 测试轨迹，报 right_joint_4 差约 95°（示教 0.2° / 整机 95.9°）。对侧示教臂停在 HOME，整机对侧已按被拖示教臂镜像。
+- 调姿中：未拖动的示教臂按与整机相同的镜像式跟随被拖一侧（六轴比例 −1）。小步直接跟上，超过 0.35rad 时按 30°/s 趋近。整机指令仍来自被拖示教臂，不改成读整机自身角度。
+- 已经录好、对侧仍在 HOME 的姿态：联动回放在接入检查前先把该示教臂以 30°/s 送到被拖一侧的镜像角，再按两侧示教臂重算回放路径。保持时停止继续追镜像目标。
+- 测试：`tests/test_capture_scope.py`、`tests/test_handheld_capture.py` 121 passed。未发真机动作，未 commit/push。
+- 16:16 曾部署对侧示教臂直线补位。现场反馈：拖拽时另一侧是对的，回放录制轨迹才错，回 HOME 和去作业姿态不是同一条镜像轨迹。
+- 原因：回放按对侧示教臂自己的编码器截段。它停在 HOME，回 HOME 被当成已经到位而跳过，去作业姿态却从 HOME 走出整段，两条路不一样。
+- 修正：镜像回放的对侧使用被拖一侧的同一段下标；对侧示教臂离这段起点远时不再直线甩过去。整机对侧在回放中继续按拖拽时的镜像比例跟随被拖示教臂。已去掉直线补位。
+- 测试：handheld/scope 121 passed。16:25 已部署 3.32，只更新 `handheld_capture.py`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211162517580387/original.tgz`。服务 active，health ok，实例 `807282b2494dd009795563a8a5e33a70`。未发真机动作，未 commit/push。
+- 待现场确认：同一条已录轨迹，回 HOME 和去作业姿态的另一侧是否互为反向、并与拖拽时看到的镜像一致。被拖一侧保持原轨迹。
+
+## 2026-12-11 15:57 部署当前示教端到 3.32（awaiting-confirmation）
+- 与现场逐文件比对后，只同步有差异的运行文件。未改 `config/local.json`、`var/` 数据、`release.json`，未发真机动作，未 commit/push。
+- Python：`capture_scope.py`、`capture_voice.py`、`handheld_capture.py`。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/patch-20261211155642017928/original.tgz`。服务 active，health ok，实例 `faaad1d9d6007de14d637c07ea4ed1ac`。
+- 语音：11 条已换新录音；删除已无播放点的 `dual_ack`、`quality`、`traj_guide`。网页：新包 `index-DWCYdmpC.js` / `index-B4mNTFqm.css`，含“各自从最近的轨迹点前往作业姿态”。备份 `/home/xrrobot/xr-h1-lerobot/var/upgrades/ui-voice-20261211155710682542/original.tgz`。首页和两个新资源 HTTP 200，提示词 wav 齐全。
+- 部署前相关测试 218 passed。待现场确认：刷新网页后，启用已存姿态是否各自就近沿轨迹过去；单侧调姿对侧是否实时镜像且保存为实测角；新语音是否与当前步骤一致。
+
+## 2026-12-11 12:00 去作业姿态改为双方各自沿轨迹就近接入（已随 15:57 部署，awaiting-confirmation）
+- 启用已存姿态时不再因为角度差大先回 HOME。示教臂用原有 `return_to_waypoints`，整机用已有的 `nearest_work_trajectory` + `return_safe`。
+- 录制前的跟随会话仍会在双方到位后启动，接入检查还在。差得很大时先各自走到作业姿态，不再被这一步挡住。
+- 测试：handheld/trajectory/wired/scope 166 passed。未部署。
+
+## 2026-12-11 11:50 单条调姿时对侧整机实时镜像，保存保留实测角（已随 15:57 部署，awaiting-confirmation）
+- 提交 `9da7a73` 记下改动前的示教采集实现。新改动尚未提交。
+- 调姿时只有一侧卸力：对侧整机 J1–J6 按该侧相对 HOME 的实时镜像角跟随，J7 仍停在锁定位置。
+- `_with_native_mirror` 仍生成对侧示教轨迹，但不再覆盖 `position_rad`。保存下来的整机角就是当时的实测角。
+- 测试：capture_scope、handheld_capture、wired_teleop 共 142 passed。未部署、未推远程。
+
+## 2026-12-11 11:30 采集语音文案已按当前流程重录（已随 15:57 部署，awaiting-confirmation）
 - 改了仍在播放、但和当前步骤不符的句子：prepare、setup、adjusting、single_mode、traj_done、traj_skipped、support、ready、returning、going_safe、at_start。
 - 单条调姿改为：切换键卸力、从 HOME 拖到作业姿态并自动记轨迹、再锁定、长按记录键保存。启用已存姿态改为让开运动区域。开录成功后的 ready 改为「录制已经开始」。卸力不再说「跟随期间请勿离开」。
 - 已无播放点的 dual_ack、traj_guide、quality 从播报列表移除，并删除对应旧 wav。
 - 音频：edge-tts zh-CN-XiaoxiaoNeural，22050 Hz 单声道 16 bit，峰值 -2.5 dB，已覆盖 assets/capture-voice。
-- 3.32 SSH 连接超时，语音文件还没同步到示教机。未 commit/push。
+- 15:57 已同步到示教机，并删除这三条旧 wav。未 commit/push。
 
 ## 2026-12-10 17:59 去作业姿态不播报、开始键被拒（awaiting-confirmation）
 - 现象：人已在作业姿态，不播报“已到达”；开始键报“正在沿轨迹前往作业姿态，请等待到位”。约 45s 后：`轨迹返回未完成（…示教left/right最大偏差0.01rad(J1)；整机最大偏差0.39rad(J6)）`。文案没有“超允许”。

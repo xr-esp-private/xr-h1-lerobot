@@ -390,3 +390,49 @@ def test_adopt_reuses_an_existing_control_token_without_disabling():
     assert hold.adopt_enabled("left") is True
     assert hold.arms["left"]["token"] is token
     assert transport.disabled == []
+
+
+def test_cancel_return_transitions_gravity_and_mixed_states_to_held_without_disable():
+    now = [40.]
+    leader = FakeLeader(lambda: now[0])
+    hold = CaptureHold(leader, clock=lambda: now[0])
+
+    # Hold both arms first, then put left into GRAVITY_COMPENSATION (mixed TRANSITION state).
+    hold.hold()
+    for _ in range(45):
+        now[0] += .02
+        leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
+        leader.set_pose("right", [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4], status=1)
+        hold.tick("left")
+        hold.tick("right")
+    hold.gravity_comp_side("left")
+    for _ in range(20):
+        now[0] += .01
+        leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
+        hold.tick("left")
+    assert hold.public()["state"] == "TRANSITION"
+    assert hold.public()["sides"] == {"left": "GRAVITY_COMPENSATION", "right": "HELD"}
+
+    # Cancelling return on session end must transition left back to ENABLING -> HELD without disabling.
+    hold.cancel_return()
+    assert leader.arms["left"]["transport"].disabled == []
+    assert hold.arms["left"]["phase"] == "ENABLING"
+    assert hold.arms["right"]["phase"] == "HELD"
+
+    for _ in range(45):
+        now[0] += .02
+        leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
+        leader.set_pose("right", [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4], status=1)
+        hold.tick("left")
+        hold.tick("right")
+    assert hold.public()["state"] == "HELD"
+    assert leader.arms["left"]["transport"].disabled == []
+
+    # Unleased GRAVITY_PENDING is discarded cleanly.
+    del hold.arms["left"]
+    leader.arms["left"]["transport"].token = None
+    leader.set_pose("left", [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=0)
+    hold.gravity_comp_side("left")
+    assert hold.arms["left"]["phase"] == "GRAVITY_PENDING"
+    hold.cancel_return()
+    assert "left" not in hold.arms

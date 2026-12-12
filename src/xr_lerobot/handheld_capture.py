@@ -1984,7 +1984,7 @@ class HandheldCapture:
                 # Dead USB leases may be retired only after support confirmation.
                 discard=getattr(hold,'discard_disconnected',None)
                 disconnected=discard() if discard else []
-                if hold.error or any(a.get('phase')=='FAULT' for a in hold.arms.values()):
+                if hold.error or any(a.get('phase') in ('FAULT','RETURNING','GRAVITY_PENDING','GRAVITY_ENTERING','GRAVITY_COMPENSATION') for a in hold.arms.values()):
                     with self.leader.lock:hold.cancel_return(clear_error=True)
                 pub=hold.public()
                 if hold.active and pub['state']!='HELD':

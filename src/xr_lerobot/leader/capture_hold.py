@@ -331,13 +331,27 @@ class CaptureHold:
 
     def cancel_return(self,clear_error=False):
         with self.leader.lock:
-            for side,a in self.arms.items():
+            now=self.clock()
+            for side,a in list(self.arms.items()):
+                a.pop('mirror_goal',None)
+                if a['phase']=='GRAVITY_PENDING' and not a.get('leased'):
+                    del self.arms[side]
+                    continue
+                rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
+                fresh=all(isinstance(j.get('raw_rad'),(int,float)) and math.isfinite(j['raw_rad'])
+                          and 0<=now-j.get('received_monotonic',-1)<=.2 for j in rows)
+                if a['phase'] in ('GRAVITY_ENTERING','GRAVITY_COMPENSATION','GRAVITY_PENDING'):
+                    positions=[j['raw_rad'] for j in rows] if fresh else list(a['target'])
+                    a.update(phase='ENABLING',target=positions,began=now,next=now,
+                             hold_gravity=a.get('gravity'),hold_from=a.get('last_effort',(0.,)*6))
+                    a.pop('settled',None)
+                    a.pop('goal',None)
+                    continue
                 # FAULT侧一并恢复:回放超时/故障被上层就地取消后,该侧要能重新
                 # 受力保持继续本轮,不能永远停在FAULT卡死后续切换/结束。
                 if a['phase'] not in ('RETURNING','FAULT'):continue
                 a.update(phase='HELD');a.pop('goal',None)
-                rows=[self.leader.samples.get(f'{side}_joint_{i}',{}) for i in range(1,7)]
-                if all(isinstance(j.get('raw_rad'),(int,float)) and math.isfinite(j['raw_rad']) and 0<=self.clock()-j.get('received_monotonic',-1)<=.2 for j in rows):
+                if fresh:
                     a['target']=[j['raw_rad'] for j in rows]
             if clear_error:self.error=None  # 恢复性取消：就地保持是有效状态，清掉故障显示
 

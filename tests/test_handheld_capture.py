@@ -2564,3 +2564,69 @@ def test_wired_robot_park_clears_park_id_when_return_safe_raises(tmp_path, monke
         c.robot_park({})
     assert c.park_id is None
     assert c.status()['park_request_id'] is None
+
+
+def test_end_session_and_disable_from_gravity_compensation_allows_disconnect(tmp_path):
+    from test_leader_gravity import FakeLeader
+    from xr_lerobot.leader.reader import Leader
+
+    now = [100.]
+    leader = FakeLeader(lambda: now[0])
+    leader.following = False
+    leader.recording = None
+    leader.busy = Leader.busy.__get__(leader)
+    hold = CaptureHold(leader, clock=lambda: now[0])
+    leader.capture_hold = hold
+
+    p = platform(tmp_path, 'trainer')
+    p.leader = leader
+    c = HandheldCapture(
+        p,
+        voice=SimpleNamespace(say=lambda *a, **k: None, status=lambda: {'available': True}, interrupt=lambda: None),
+        target_factory=lambda *a: None,
+    )
+    c.config = {'target_device_id': 'wired-h1'}
+
+    # Enter GRAVITY_COMPENSATION on left and HELD on right (mixed TRANSITION state) inside a session.
+    hold.hold()
+    for _ in range(45):
+        now[0] += .02
+        leader.set_pose('left', [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
+        leader.set_pose('right', [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4], status=1)
+        hold.tick('left')
+        hold.tick('right')
+    hold.gravity_comp_side('left')
+    for _ in range(20):
+        now[0] += .01
+        leader.set_pose('left', [0.3, 0.8, -0.5, -1.1, 0.4, 0.6], status=1)
+        hold.tick('left')
+    assert hold.public()['state'] == 'TRANSITION'
+
+    c.enabled = True
+    c.state = 'HOLDING'
+    with pytest.raises(ValueError, match='示教采集保持中'):
+        leader.busy()
+
+    # End session transitions gravity side back into ENABLING -> HELD without dropping power.
+    c.end_session()
+    c.cleanup_thread.join(2)
+    assert c.enabled is False
+    assert hold.arms['left']['phase'] == 'ENABLING'
+
+    # Explicit disable waits for HELD and then slow-releases both arms to RELEASED, unlocking disconnect.
+    c.disable({'supported': True})
+    for _ in range(500):
+        now[0] += .02
+        for side, pose in (('left', [0.3, 0.8, -0.5, -1.1, 0.4, 0.6]), ('right', [-0.7, 1.4, 0.9, 0.5, -0.8, -0.4])):
+            st = 0 if leader.arms[side]['transport'].disabled else 1
+            leader.set_pose(side, pose, status=st)
+            hold.tick(side)
+        if not c.unpower_busy and not hold.active:
+            break
+        time.sleep(.02)
+
+    assert c.unpower_busy is False
+    assert c.unpower_error is None
+    assert hold.active is False
+    assert hold.public()['state'] == 'RELEASED'
+    leader.busy()  # Disconnect is now permitted.

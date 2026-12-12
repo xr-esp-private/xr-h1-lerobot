@@ -4,7 +4,7 @@ import {api,type Item} from './platform-api'
 import CaptureCameraPreview from './CaptureCameraPreview.vue'
 import GripDiagram from './GripDiagram.vue'
 const props=defineProps<{state:Item;peers:Item[];wiredOnly?:boolean}>()
-const emit=defineEmits<{enabled:[value:boolean],data:[device:string],calibration:[source:string]}>()
+const emit=defineEmits<{enabled:[value:boolean],lockState:[kind:''|'session'|'holding'],data:[device:string],calibration:[source:string]}>()
 const status=ref<Item>({state:'DISABLED',voice:{},holding:{state:'RELEASED'}})
 const task=ref('苹果按颜色分类'),target=ref(''),cameras=ref(['left','right','head']),startSide=ref('left'),startBit=ref(0),stopSide=ref('left'),stopBit=ref(1),saveSide=ref('left'),saveBit=ref(2),activeHigh=ref(true),singleSide=ref(props.wiredOnly===true),toggleBit=ref(3),showMap=ref(false),gravityComp=ref(true)
 const activeSide=ref('both'),toggleSide=ref('left')
@@ -212,7 +212,7 @@ watch(fixedTarget, robot => {
 }, {immediate:true})
 const path='leader/handheld-capture'
 async function refresh(){if(loading)return;loading=true;try{
- status.value=await api(path);emit('calibration',status.value.button_calibration_source||'saved');if(status.value.enabled)motionButtons.value=!!status.value.motion_buttons_enabled;if(!showMap.value){const motion=status.value.config?.base_motion||{};linearSpeed.value=motion.linear_speed_m_s??.1;angularSpeed.value=motion.angular_speed_rad_s??.4;publishHz.value=motion.publish_hz??10;for(const name of MOTIONS){const b=motion[name];motionBindings.value[name]={side:b?.side||'',direction:b?glyphOf(b.side,b.bit):'上'};if(b)motionBits.value[name]=b.bit}};emit('enabled',status.value.enabled||status.value.holding?.state!=='RELEASED')
+ status.value=await api(path);emit('calibration',status.value.button_calibration_source||'saved');if(status.value.enabled)motionButtons.value=!!status.value.motion_buttons_enabled;if(!showMap.value){const motion=status.value.config?.base_motion||{};linearSpeed.value=motion.linear_speed_m_s??.1;angularSpeed.value=motion.angular_speed_rad_s??.4;publishHz.value=motion.publish_hz??10;for(const name of MOTIONS){const b=motion[name];motionBindings.value[name]={side:b?.side||'',direction:b?glyphOf(b.side,b.bit):'上'};if(b)motionBits.value[name]=b.bit}};const holdingState=status.value.holding?.state||'RELEASED';emit('enabled',!!status.value.enabled||holdingState!=='RELEASED');emit('lockState',status.value.enabled?'session':holdingState!=='RELEASED'?'holding':'')
  if(!initialized){const c=status.value.config
   if(c?.task){activeSide.value=c.active_side||'both';task.value=c.task;if(!props.wiredOnly)target.value=c.target_device_id;cameras.value=c.cameras;startSide.value=c.start.side;startBit.value=c.start.bit;stopSide.value=c.stop.side;stopBit.value=c.stop.bit;activeHigh.value=c.start.active_high;if(c.save){saveSide.value=c.save.side;saveBit.value=c.save.bit};singleSide.value=props.wiredOnly===true||!!c.single_side;if(c.toggle){toggleSide.value=c.toggle.side||'left';toggleBit.value=c.toggle.bit};gravityComp.value=c.gravity_compensation!==undefined?!!c.gravity_compensation:!!status.value.holding?.gravity_available;syncDirsFromBits()}
   else chooseInitialTarget.value=true
@@ -305,14 +305,14 @@ onMounted(()=>{void refresh();timer=setInterval(()=>void refresh(),750)});onUnmo
       <template v-else>
        <label class="check"><input type="checkbox" v-model="supported">已托住示教臂</label>
        <button class="danger" :disabled="busy||!supported||status.enabled||!target||!poseReady||!status.start_pose?.return_trajectory||status.unpower?.busy||!!status.park_request_id||!['HELD','RELEASED','GRAVITY_COMPENSATION'].includes(status.holding?.state)" @click="linkedHomeRelease">联动回 HOME 并卸力</button>
+       <button v-if="!status.enabled" class="secondary" :disabled="busy||!supported||!!status.park_request_id||status.unpower?.busy||!status.holding?.state||status.holding.state==='RELEASED'" @click="perform(()=>api(path+'/disable','POST',{supported:true}))">仅示教臂卸力</button>
       </template>
       <button v-if="status.park_request_id" class="danger" :disabled="stoppingPark" @click="stopRobotReturn">{{stoppingPark?'正在请求停止…':'停止整机回位（保持）'}}</button>
      </div>
      <details v-if="!status.enabled&&!status.home_release?.active" class="hint">
-      <summary>单独回位或卸力</summary>
+      <summary>单独整机回位</summary>
       <div class="exit-actions">
        <button class="secondary" :disabled="busy||!target||!!status.park_request_id||status.unpower?.busy" @click="returnRobotHome">仅整机回 HOME</button>
-       <button class="secondary" :disabled="busy||!supported||!!status.park_request_id||status.unpower?.busy||!['HELD','FAULT'].includes(status.holding?.state)" @click="perform(()=>api(path+'/disable','POST',{supported:true}))">仅示教臂卸力</button>
       </div>
      </details>
     </div>
