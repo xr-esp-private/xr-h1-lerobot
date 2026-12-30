@@ -3,11 +3,11 @@
 当前架构：单机有线示教、采集、训练与模型运行；整机仅运行原厂ROS驱动。先读本表和`.ai/memory/active.md`。
 
 ## 安装、配置与发布
-- entry: install.sh（镜像测速/切换/官方摘要校验）；tools/install_release.py（停服/快照/原目录切换/健康检查/回滚）；tools/{setup,install_ml,service}.py；configuration.py。
+- entry: install.sh（镜像测速/切换/官方摘要校验）；tools/install_release.py（停服/快照/原目录切换/健康检查/回滚）；tools/install_paligemma_tokenizer.sh（Release 上的 PaliGemma tokenizer 装到 ~/.cache/huggingface/hub）；tools/{setup,install_ml,service}.py；configuration.py。
 - data: config/default.json→config/local.json；官方~/.venvs/h1-lerobot；用户服务xr-lerobot。
 - permissions: tools/install_usb_mapping.py自动授予dialout/audio组和指定示教USB/声卡设备权限，install_release.py快照/回滚规则、成员资格和原节点权限。
 - release: .github/workflows/release.yml→tools/build_release.py白名单包；release.json记录标签与提交。
-- docs: DEPLOY.md；docs/configuration.md；docs/releases.md。
+- docs: DEPLOY.md；docs/official-h1-environment.md（官方环境 SOP，先于本项目安装）；docs/configuration.md；docs/releases.md。
 - field patch: tools/deploy_patch.py显式Python文件SSH同步、LF转换、备份/编译/健康/SHA256、失败回滚；3.32连接与命令见DEPLOY.md“给维护AI”。
 
 ## 平台与任务
@@ -54,6 +54,6 @@
 - shared: GripDiagram.vue（图内按键标注/高亮，旧标定图兼容）；RecordGroup、DatasetBatchDelete、dataset-batch/time、CameraMjpeg、mjpeg、training-metrics。
 
 ## 当前文档与验证
-- docs: docs/README.md；架构/配置/示教/USB/训练/排查/发布各独立现行手册。
+- docs: docs/README.md；官方环境/架构/配置/示教/USB/训练/排查/发布各独立现行手册。
 - tests: tests/test_workstation_install.py、test_wired_teleop.py及示教、数据、训练回归；frontend/tests。
 - history: 已移除旧course、docs历史/交接/任务目录与根问题清单，按Git历史追溯；.ai保留内部工程记忆。有线跟随ELF合同和现场验收边界保留在docs/wired-follow-timing.md。

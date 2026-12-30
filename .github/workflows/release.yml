@@ -60,14 +60,13 @@ jobs:
           else
             flags+=(--prerelease=false --latest=true)
           fi
-          notes="本版本补齐示教回位、夹爪标定和训练集尺寸：
-          - 示教臂离已录轨迹较远时，联动回 HOME 先慢速对齐整机，再沿安全路径一起回去并卸力。
-          - 零重力下轨迹测试接管已使能电机，不再把使能状态报成电机异常。
-          - 夹爪标定与原厂一致：松开扳机为闭合，按住扳机到底为张开。
-          - 导出图像可选 640×480、480×360、320×240、224×168（原厂策略输入）或保留 1600×1200。导出任务卡片与页面底色分开。
-          - 单侧示教时未拖动的一侧按镜像跟随。原厂合同缺少标定哈希时仍可保存片段。独立去作业姿态上限 30°/s。
+          notes="示教会话结束后的卸力与断开
 
-          保留已有单键交替左右示教臂、长按底盘控制、镜像下载校验和原目录升级回滚能力。先完成官方 H1 环境（source ~/h1_env.sh），再执行：
+          - 修复示教臂处于零重力或两侧保持状态不一致时，结束采集会话后无法卸力和断开连接的问题。
+          - 将「仅示教臂卸力」移到退出操作栏。结束会话后若示教臂仍在保持，请先托住示教臂，确认后卸力，再断开连接。
+          - 补充[官方 H1 环境安装指南](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/docs/official-h1-environment.md)。PaliGemma tokenizer 安装脚本和缓存仍从 [v0.2.6](https://github.com/${GITHUB_REPOSITORY}/releases/tag/v0.2.6) 下载。
+
+          请先完成官方 H1 环境配置（source ~/h1_env.sh），再运行以下命令。
 
           curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh | bash -s -- --tag ${GITHUB_REF_NAME}
 
